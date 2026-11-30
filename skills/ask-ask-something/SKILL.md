@@ -36,7 +36,7 @@ app/agent-service/.data/
    - **Inside AskAsk* Agent:** Call `import_xlsx_suite(xlsx_path=..., suite_name=..., env=...)` (or `create_or_update_eval_suite` + `upsert_eval_cases`).
    - **Via CLI:** Run `xlsx_to_uat.py import <file.xlsx> --db <ask_workbench.db> --project <project_id> --env dev --suite-name "My Suite"`.
    - Never transcribe 50+ Excel rows by hand.
-3. **Configure endpoint & rubric:** Inspect the target agent's chat route and configure the Eval Suite's `config` (`endpoint`, `auth`, `request`, `response`, `judge`) and domain `rubric_md` in SQLite via `create_or_update_eval_suite`.
+3. **Configure endpoint & rubric:** Inspect the target agent's chat route and configure the Eval Suite's `config` (`endpoint`, `auth`, `request`, `response`, `judge`, `concurrency: 100`) and domain `rubric_md` in SQLite via `create_or_update_eval_suite` (default/recommended `concurrency` is `100`).
 4. **Smoke-test:** Run `run_eval_check(limit=1)` (or `--limit 1` via CLI) before running the full suite.
 
 ## Mandatory Eval Debug & Regression Loop

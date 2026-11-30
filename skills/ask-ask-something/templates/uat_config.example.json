@@ -25,6 +25,6 @@
     "model": "gemini-4-argon",
     "rubric_file": "judge_rubric.md"
   },
-  "concurrency": 5,
+  "concurrency": 100,
   "timeout_seconds": 180.0
 }

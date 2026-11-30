@@ -55,7 +55,7 @@ def _cached_getaddrinfo(*args: Any, **kwargs: Any) -> Any:
 
 socket.getaddrinfo = _cached_getaddrinfo  # type: ignore[assignment]
 
-DEFAULT_CONCURRENCY = 5
+DEFAULT_CONCURRENCY = 100
 DEFAULT_JUDGE_MODEL = "gemini-4-argon"
 DEFAULT_JUDGE_LOCATION = "global"
 DEFAULT_TIMEOUT_SECONDS = 180.0
@@ -991,7 +991,11 @@ async def run_batch(
     results_by_index: dict[int, dict[str, Any]] = {}
 
     timeout_cfg = httpx.Timeout(connect=30.0, read=timeout_s, write=30.0, pool=30.0)
-    async with httpx.AsyncClient(timeout=timeout_cfg) as http_client:
+    limits_cfg = httpx.Limits(
+        max_connections=max(120, concurrency + 20),
+        max_keepalive_connections=max(40, min(concurrency, 120)),
+    )
+    async with httpx.AsyncClient(timeout=timeout_cfg, limits=limits_cfg) as http_client:
 
         async def _process_item(idx: int, item: dict[str, Any]) -> None:
             q_id = item.get("id", f"Q-{idx:03d}")
