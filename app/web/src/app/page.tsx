@@ -3,19 +3,20 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AuthLoginModal, useAgentWorkbench, type ToolSummarizer, type WorkbenchTheme } from "@ag-workbench/index";
 import { AgentWidget, type WidgetMode } from "@/components/AgentWidget";
-import { DeployModal } from "@/components/DeployModal";
 import { EvalDashboard } from "@/components/EvalDashboard";
-import { GitDiffPanel } from "@/components/GitDiffPanel";
+import { GitDeployModal } from "@/components/GitDeployModal";
 import { HeaderBar } from "@/components/HeaderBar";
 import { ImportXlsxModal } from "@/components/ImportXlsxModal";
-import { ProjectModal } from "@/components/ProjectModal";
+import {
+  ProjectConfigModal,
+  type ProjectConfigSavePayload,
+} from "@/components/ProjectConfigModal";
 import { SuiteModal } from "@/components/SuiteModal";
 import { apiUrl } from "@/lib/basePath";
 import type {
   EnvName,
   EvalOverview,
   ProjectSummary,
-  TargetEnv,
   WorkspaceGitInfo,
 } from "@/lib/types";
 
@@ -131,9 +132,8 @@ export default function WorkbenchPage() {
   const [gitInfoByEnv, setGitInfoByEnv] = useState<
     Partial<Record<EnvName, WorkspaceGitInfo>>
   >({});
-  const [gitDrawerEnv, setGitDrawerEnv] = useState<EnvName>("dev");
   const [gitLoading, setGitLoading] = useState(false);
-  const [gitDrawerOpen, setGitDrawerOpen] = useState(false);
+  const [gitDeployOpen, setGitDeployOpen] = useState(false);
 
   const [projectModalState, setProjectModalState] = useState<{
     open: boolean;
@@ -147,9 +147,6 @@ export default function WorkbenchPage() {
   }>({ open: false, mode: "create" });
 
   const [importXlsxOpen, setImportXlsxOpen] = useState(false);
-
-  const [deployModalOpen, setDeployModalOpen] = useState(false);
-  const [deployTargetEnv, setDeployTargetEnv] = useState<TargetEnv>("dev");
 
   const [evalRunning, setEvalRunning] = useState(false);
   const [evalLogs, setEvalLogs] = useState<string[]>([]);
@@ -258,7 +255,6 @@ export default function WorkbenchPage() {
 
   useEffect(() => {
     if (!activeProject) return;
-    setGitDrawerEnv(activeEnv);
     setEvalLogs([]);
     setActiveSuiteId("");
     void loadOverview(activeProject.id, activeEnv);
@@ -328,13 +324,8 @@ export default function WorkbenchPage() {
       .catch(() => {});
   };
 
-  const handleSaveProject = async (payload: {
-    projectId?: string;
-    name: string;
-    environments: Partial<Record<EnvName, string>>;
-    active_env: EnvName;
-  }) => {
-    const isEdit = Boolean(payload.projectId);
+  const handleSaveProjectConfig = async (payload: ProjectConfigSavePayload) => {
+    const isEdit = payload.mode === "edit" && Boolean(payload.projectId);
     const url = isEdit
       ? apiUrl(`/api/projects/${encodeURIComponent(payload.projectId!)}`)
       : apiUrl("/api/projects");
@@ -349,7 +340,119 @@ export default function WorkbenchPage() {
     });
     const data = await res.json();
     if (!res.ok) throw new Error(data.detail || "Failed to save project");
-    await loadProjects(data.project?.id, data.project?.active_env);
+    const savedProj = data.project as ProjectSummary;
+
+    // Sync eval suite configs & endpoints across configured environments
+    const { sharedSuite, envSuiteConfigs } = payload;
+    for (const env of savedProj.configured_envs) {
+      const envCfg = envSuiteConfigs[env];
+      if (!envCfg) continue;
+
+      const shouldApplyShared =
+        sharedSuite.applyToAllEnvs || env === activeEnv || env === payload.active_env;
+      const existingExtra = envCfg.extraConfig || {};
+
+      if (envCfg.suiteId) {
+        const nextConfig: Record<string, unknown> = shouldApplyShared
+          ? {
+              ...existingExtra,
+              endpoint: envCfg.endpoint,
+              auth: {
+                ...((existingExtra.auth as Record<string, unknown>) || {}),
+                mode: sharedSuite.authMode,
+              },
+              response: {
+                ...((existingExtra.response as Record<string, unknown>) || {}),
+                mode: sharedSuite.responseMode,
+              },
+              judge: {
+                ...((existingExtra.judge as Record<string, unknown>) || {}),
+                model: sharedSuite.judgeModel,
+                location: sharedSuite.judgeLocation,
+                ...(sharedSuite.judgeProjectId
+                  ? { project_id: sharedSuite.judgeProjectId }
+                  : {}),
+              },
+            }
+          : {
+              ...existingExtra,
+              endpoint: envCfg.endpoint,
+            };
+
+        const patchBody: Record<string, unknown> = {
+          config: nextConfig,
+        };
+        if (env === activeEnv || env === payload.active_env) {
+          patchBody.name = sharedSuite.name;
+        }
+        if (shouldApplyShared) {
+          patchBody.rubric_md = sharedSuite.rubricMd;
+        }
+
+        const sRes = await fetch(
+          apiUrl(
+            `/api/projects/${encodeURIComponent(
+              savedProj.id
+            )}/eval/suites/${encodeURIComponent(envCfg.suiteId)}`
+          ),
+          {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(patchBody),
+          }
+        );
+        if (!sRes.ok) {
+          const sErr = await sRes.json().catch(() => ({}));
+          throw new Error(
+            sErr.detail || `Failed to save ${env.toUpperCase()} suite config`
+          );
+        }
+      } else if (
+        envCfg.endpoint ||
+        ((env === payload.active_env || env === activeEnv) &&
+          (sharedSuite.rubricMd.trim() || sharedSuite.name.trim()))
+      ) {
+        const createConfig: Record<string, unknown> = {
+          endpoint: envCfg.endpoint,
+          auth: { mode: sharedSuite.authMode },
+          response: { mode: sharedSuite.responseMode },
+          judge: {
+            model: sharedSuite.judgeModel,
+            location: sharedSuite.judgeLocation,
+            ...(sharedSuite.judgeProjectId
+              ? { project_id: sharedSuite.judgeProjectId }
+              : {}),
+          },
+        };
+        const sRes = await fetch(
+          apiUrl(
+            `/api/projects/${encodeURIComponent(savedProj.id)}/eval/suites`
+          ),
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              env,
+              name: envCfg.suiteName || sharedSuite.name || "Default Eval Suite",
+              config: createConfig,
+              rubric_md: shouldApplyShared ? sharedSuite.rubricMd : "",
+              is_default: true,
+            }),
+          }
+        );
+        if (!sRes.ok) {
+          const sErr = await sRes.json().catch(() => ({}));
+          throw new Error(
+            sErr.detail || `Failed to create ${env.toUpperCase()} suite config`
+          );
+        }
+      }
+    }
+
+    const nextEnv = savedProj.active_env;
+    await loadProjects(savedProj.id, nextEnv);
+    await loadOverview(savedProj.id, nextEnv, activeSuiteIdRef.current);
+    await loadAllGitDiffs(savedProj);
   };
 
   const handleDeleteProject = async (projectId: string) => {
@@ -476,29 +579,28 @@ export default function WorkbenchPage() {
     ];
   }, [activeProject?.name, activeEnv]);
 
+  const activeRepoPath =
+    activeProject?.environments?.[activeEnv] || activeProject?.path || "";
+  const activeBranch =
+    activeProject?.env_git?.[activeEnv]?.branch ?? activeProject?.branch ?? null;
+
   return (
     <div className="flex h-screen flex-col overflow-hidden bg-bea-canvas text-bea-text-primary">
       <HeaderBar
         projects={projects}
         activeProjectId={activeProjectId}
         activeEnv={activeEnv}
-        activeEndpoint={overview?.active_suite?.endpoint}
         onSelectProject={handleSelectProject}
         onSelectEnv={(env) => void handleSelectEnv(env)}
         onOpenNewProject={() =>
           setProjectModalState({ open: true, mode: "create" })
         }
-        onOpenEditProject={() =>
+        onOpenConfig={() =>
           setProjectModalState({ open: true, mode: "edit" })
         }
-        onOpenGitDiff={(env) => {
-          setGitDrawerEnv(env || activeEnv);
+        onOpenGitDeploy={() => {
           if (activeProject) void loadAllGitDiffs(activeProject);
-          setGitDrawerOpen(true);
-        }}
-        onOpenDeploy={(env) => {
-          setDeployTargetEnv(env);
-          setDeployModalOpen(true);
+          setGitDeployOpen(true);
         }}
       />
 
@@ -507,6 +609,8 @@ export default function WorkbenchPage() {
         projectId={activeProjectId}
         projectName={activeProject?.name || "Project"}
         activeEnv={activeEnv}
+        activeRepoPath={activeRepoPath}
+        activeBranch={activeBranch}
         activeSuiteId={activeSuiteId}
         overview={overview}
         overviewVersion={overviewVersion}
@@ -528,16 +632,12 @@ export default function WorkbenchPage() {
         onOpenCreateSuite={() =>
           setSuiteModalState({ open: true, mode: "create" })
         }
-        onOpenEditSuite={(sid) =>
-          setSuiteModalState({ open: true, mode: "edit", suiteId: sid })
-        }
         onOpenImportXlsx={() => setImportXlsxOpen(true)}
       />
 
-      {/* Bottom-Right Floating AGY Agent Widget */}
+      {/* Bottom-Right Floating Ask[Project] Widget */}
       <AgentWidget
         project={activeProject}
-        activeEnv={activeEnv}
         widgetMode={widgetMode}
         onChangeWidgetMode={setWidgetMode}
         conversations={wb.conversations}
@@ -588,14 +688,19 @@ export default function WorkbenchPage() {
         }}
       />
 
-      <ProjectModal
+      <ProjectConfigModal
         open={projectModalState.open}
         mode={projectModalState.mode}
         project={activeProject}
+        activeEnv={activeEnv}
+        activeSuiteId={activeSuiteId}
         onClose={() =>
           setProjectModalState((prev) => ({ ...prev, open: false }))
         }
-        onSaveProject={handleSaveProject}
+        onSwitchMode={(nextMode) =>
+          setProjectModalState({ open: true, mode: nextMode })
+        }
+        onSaveConfig={handleSaveProjectConfig}
         onDeleteProject={handleDeleteProject}
       />
 
@@ -639,26 +744,14 @@ export default function WorkbenchPage() {
         }}
       />
 
-      <GitDiffPanel
-        open={gitDrawerOpen}
-        onClose={() => setGitDrawerOpen(false)}
+      <GitDeployModal
+        open={gitDeployOpen}
+        onClose={() => setGitDeployOpen(false)}
         project={activeProject}
-        activeEnv={gitDrawerEnv}
-        onChangeEnv={setGitDrawerEnv}
+        activeEnv={activeEnv}
         gitInfoByEnv={gitInfoByEnv}
         loading={gitLoading}
         onRefresh={() => void loadAllGitDiffs(activeProject)}
-        onOpenDeploy={(env) => {
-          setDeployTargetEnv(env);
-          setDeployModalOpen(true);
-        }}
-      />
-
-      <DeployModal
-        open={deployModalOpen}
-        project={activeProject}
-        initialTargetEnv={deployTargetEnv}
-        onClose={() => setDeployModalOpen(false)}
         onDeployed={() => {
           void loadProjects(activeProjectId, activeEnv);
           void loadAllGitDiffs(activeProject);

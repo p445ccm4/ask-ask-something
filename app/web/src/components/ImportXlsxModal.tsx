@@ -48,7 +48,7 @@ export function ImportXlsxModal({
     setInspectData(null);
     setError(null);
     setSuiteName("");
-    setTargetSuiteMode(activeSuiteId ? "new" : "new");
+    setTargetSuiteMode(activeSuiteId ? "active" : "new");
     setReplaceAll(true);
     setSheet("");
     setHeaderRow(1);
