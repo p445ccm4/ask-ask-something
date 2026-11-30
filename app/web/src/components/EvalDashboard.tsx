@@ -2,6 +2,7 @@
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  Activity,
   AlertTriangle,
   Bot,
   Check,
@@ -13,9 +14,13 @@ import {
   FileText,
   FlaskConical,
   FoldVertical,
+  GitCompare,
+  History,
   MessageSquare,
   PanelLeftClose,
   PanelLeftOpen,
+  Pin,
+  PinOff,
   Play,
   Plus,
   RefreshCw,
@@ -23,6 +28,8 @@ import {
   Search,
   SlidersHorizontal,
   Sparkles,
+  Square,
+  Trash2,
   UnfoldVertical,
   User,
   Wrench,
@@ -35,6 +42,7 @@ import type {
   EvalCaseDetail,
   EvalCaseSummary,
   EvalOverview,
+  EvalRunCompareResult,
   EvalRunRecord,
 } from "@/lib/types";
 
@@ -45,12 +53,15 @@ interface EvalDashboardProps {
   activeRepoPath?: string;
   activeBranch?: string | null;
   activeSuiteId: string;
+  selectedJobId?: string;
+  activeJobId?: string | null;
   overview: EvalOverview | null;
   overviewVersion: number;
   loading: boolean;
   runningLogs: string[];
   isEvalRunning: boolean;
   onSelectSuite: (suiteId: string) => void;
+  onSelectJobId?: (jobId: string) => void;
   onRefresh: () => void;
   onStartRun: (req: {
     suite_id?: string;
@@ -58,6 +69,7 @@ interface EvalDashboardProps {
     turn?: number;
     runs?: number;
   }) => void;
+  onCancelRun?: (jobId?: string) => void;
   onDiagnoseCase: (prompt: string, shouldFix: boolean) => void;
   onOpenCreateSuite: () => void;
   onOpenImportXlsx: () => void;
@@ -65,8 +77,14 @@ interface EvalDashboardProps {
 
 type StatusValue = "FAIL" | "PARTIAL" | "PASS" | "PENDING";
 const ALL_STATUSES: StatusValue[] = ["FAIL", "PARTIAL", "PASS", "PENDING"];
+const RUN_PRESETS = [1, 3, 5, 10] as const;
 type TurnFilter = "ALL" | "MULTI" | "SINGLE";
 type SortBy = "ORDER" | "STATUS" | "ID";
+
+function clampRunCount(val: number): number {
+  if (!Number.isFinite(val)) return 1;
+  return Math.max(1, Math.min(1000, Math.round(val)));
+}
 
 function formatRelativeTime(epochSec: number | null | undefined): string {
   if (!epochSec) return "Never";
@@ -128,14 +146,18 @@ export function EvalDashboard({
   activeRepoPath,
   activeBranch,
   activeSuiteId,
+  selectedJobId = "",
+  activeJobId = null,
   overview,
   overviewVersion,
   loading,
   runningLogs,
   isEvalRunning,
   onSelectSuite,
+  onSelectJobId,
   onRefresh,
   onStartRun,
+  onCancelRun,
   onDiagnoseCase,
   onOpenCreateSuite,
   onOpenImportXlsx,
@@ -146,6 +168,10 @@ export function EvalDashboard({
   const [sidebarFilterOpen, setSidebarFilterOpen] = useState(false);
   const [detailRunMenuOpen, setDetailRunMenuOpen] = useState(false);
   const [detailAgyMenuOpen, setDetailAgyMenuOpen] = useState(false);
+
+  // Arbitrary N-run controls (never hardcoded to 5x)
+  const [suiteRunCount, setSuiteRunCount] = useState<number>(1);
+  const [caseRunCount, setCaseRunCount] = useState<number>(1);
 
   const exportMenuRef = useRef<HTMLDivElement | null>(null);
   const runMenuRef = useRef<HTMLDivElement | null>(null);
@@ -196,19 +222,28 @@ export function EvalDashboard({
   const [casesHasMore, setCasesHasMore] = useState(false);
   const [casesLoading, setCasesLoading] = useState(false);
 
-  // Selected case detail
+  // Selected case detail & active iteration index (for multi-run inspection)
   const [selectedCaseId, setSelectedCaseId] = useState<string>("");
   const [caseDetail, setCaseDetail] = useState<EvalCaseDetail | null>(null);
+  const [selectedIterRun, setSelectedIterRun] = useState<number | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
   const [detailError, setDetailError] = useState<string | null>(null);
 
-  // Logs & History modal
+  // Logs, History & Compare modal
   const [logsModalOpen, setLogsModalOpen] = useState(false);
+  const [historyTab, setHistoryTab] = useState<"logs" | "compare">("logs");
   const [selectedHistoricalRun, setSelectedHistoricalRun] = useState<{
     run: EvalRunRecord;
     lines: string[];
   } | null>(null);
   const [loadingRunLogs, setLoadingRunLogs] = useState(false);
+  const [mutatingRunId, setMutatingRunId] = useState<string | null>(null);
+  const [compareBaseJobId, setCompareBaseJobId] = useState<string>("");
+  const [compareTargetJobId, setCompareTargetJobId] = useState<string>("");
+  const [compareResult, setCompareResult] =
+    useState<EvalRunCompareResult | null>(null);
+  const [compareLoading, setCompareLoading] = useState(false);
+  const [compareError, setCompareError] = useState<string | null>(null);
 
   // Legacy import status
   const [importingLegacy, setImportingLegacy] = useState(false);
@@ -486,6 +521,7 @@ export function EvalDashboard({
           offset: String(offset),
         });
         if (debouncedSearch) params.set("search", debouncedSearch);
+        if (selectedJobId) params.set("job_id", selectedJobId);
         const res = await fetch(
           apiUrl(
             `/api/projects/${encodeURIComponent(
@@ -515,6 +551,7 @@ export function EvalDashboard({
       projectId,
       resolvedSuiteId,
       activeEnv,
+      selectedJobId,
       statusFilters,
       turnFilter,
       sortBy,
@@ -530,19 +567,22 @@ export function EvalDashboard({
   useEffect(() => {
     if (!projectId || !resolvedSuiteId || !selectedCaseId) {
       setCaseDetail(null);
+      setSelectedIterRun(null);
       setDetailError(null);
       return;
     }
     let active = true;
     setDetailLoading(true);
     setDetailError(null);
+    const params = new URLSearchParams({ env: activeEnv });
+    if (selectedJobId) params.set("job_id", selectedJobId);
     fetch(
       apiUrl(
         `/api/projects/${encodeURIComponent(
           projectId
         )}/eval/suites/${encodeURIComponent(
           resolvedSuiteId
-        )}/cases/${encodeURIComponent(selectedCaseId)}?env=${activeEnv}`
+        )}/cases/${encodeURIComponent(selectedCaseId)}?${params.toString()}`
       )
     )
       .then(async (res) => {
@@ -551,7 +591,19 @@ export function EvalDashboard({
         return data.case as EvalCaseDetail;
       })
       .then((detail) => {
-        if (active) setCaseDetail(detail);
+        if (!active) return;
+        setCaseDetail(detail);
+        const iters = detail.iterations || [];
+        if (iters.length > 0) {
+          const firstFail = iters.find(
+            (it) =>
+              it.eval_review?.status === "FAIL" ||
+              it.eval_review?.status === "PARTIAL"
+          );
+          setSelectedIterRun(firstFail ? firstFail.run_index : iters[0].run_index);
+        } else {
+          setSelectedIterRun(null);
+        }
       })
       .catch((err) => {
         if (active) setDetailError(err instanceof Error ? err.message : String(err));
@@ -562,19 +614,20 @@ export function EvalDashboard({
     return () => {
       active = false;
     };
-  }, [projectId, resolvedSuiteId, selectedCaseId, activeEnv, overviewVersion]);
+  }, [projectId, resolvedSuiteId, selectedCaseId, activeEnv, selectedJobId, overviewVersion]);
 
   const buildPromptForCase = (detail: EvalCaseDetail, shouldFix: boolean) => {
     const status = detail.eval_review?.status || "PENDING";
     const comment = detail.eval_review?.comment || "";
     const firstQ = detail.turns[0]?.question || "";
+    const jobClause = selectedJobId ? `, job_id="${selectedJobId}"` : "";
     if (shouldFix) {
       return (
         `Fix failing Eval case ${detail.id} in project '${projectName}' (${activeEnv.toUpperCase()} environment, suite '${
           activeSuite?.name || resolvedSuiteId
         }'). ` +
         `Current status: ${status}. Judge note: "${comment}". Question: "${firstQ}". ` +
-        `Use \`get_eval_case_detail(case_id="${detail.id}", env="${activeEnv}", suite_id="${resolvedSuiteId}")\` ` +
+        `Use \`get_eval_case_detail(case_id="${detail.id}", env="${activeEnv}", suite_id="${resolvedSuiteId}"${jobClause})\` ` +
         `to inspect retrieved sources, expected answer/behavior, and actual answer; inspect the relevant code in the ${activeEnv.toUpperCase()} repo; apply a targeted fix; ` +
         `then run \`run_eval_check(case_ids="${detail.id}", env="${activeEnv}", suite_id="${resolvedSuiteId}")\` to verify. Do NOT write to scripts/uat/.`
       );
@@ -584,7 +637,7 @@ export function EvalDashboard({
         activeSuite?.name || resolvedSuiteId
       }') in read-only mode. ` +
       `Current status: ${status}. Judge note: "${comment}". ` +
-      `Call \`get_eval_case_detail(case_id="${detail.id}", env="${activeEnv}", suite_id="${resolvedSuiteId}")\` ` +
+      `Call \`get_eval_case_detail(case_id="${detail.id}", env="${activeEnv}", suite_id="${resolvedSuiteId}"${jobClause})\` ` +
       `and inspect the ${activeEnv.toUpperCase()} codebase to identify root causes and propose concrete edits without modifying files.`
     );
   };
@@ -603,6 +656,115 @@ export function EvalDashboard({
       setLoadingRunLogs(false);
     }
   };
+
+  const handleTogglePinRun = async (run: EvalRunRecord) => {
+    if (!projectId || !resolvedSuiteId) return;
+    setMutatingRunId(run.job_id);
+    try {
+      const res = await fetch(
+        apiUrl(
+          `/api/projects/${encodeURIComponent(
+            projectId
+          )}/eval/suites/${encodeURIComponent(
+            resolvedSuiteId
+          )}/runs/${encodeURIComponent(run.job_id)}`
+        ),
+        {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ pinned: !run.pinned }),
+        }
+      );
+      if (res.ok) {
+        onRefresh();
+      }
+    } finally {
+      setMutatingRunId(null);
+    }
+  };
+
+  const handleDeleteRun = async (run: EvalRunRecord) => {
+    if (!projectId || !resolvedSuiteId || run.status === "running") return;
+    setMutatingRunId(run.job_id);
+    try {
+      const res = await fetch(
+        apiUrl(
+          `/api/projects/${encodeURIComponent(
+            projectId
+          )}/eval/suites/${encodeURIComponent(
+            resolvedSuiteId
+          )}/runs/${encodeURIComponent(run.job_id)}`
+        ),
+        { method: "DELETE" }
+      );
+      if (res.ok) {
+        if (selectedHistoricalRun?.run.job_id === run.job_id) {
+          setSelectedHistoricalRun(null);
+        }
+        if (selectedJobId === run.job_id) {
+          onSelectJobId?.("");
+        }
+        onRefresh();
+      }
+    } finally {
+      setMutatingRunId(null);
+    }
+  };
+
+  const handleCompareRuns = useCallback(
+    async (baseId: string, targetId: string) => {
+      if (!projectId || !resolvedSuiteId || !baseId || !targetId) return;
+      setCompareLoading(true);
+      setCompareError(null);
+      try {
+        const params = new URLSearchParams({
+          base_job_id: baseId,
+          target_job_id: targetId,
+        });
+        const res = await fetch(
+          apiUrl(
+            `/api/projects/${encodeURIComponent(
+              projectId
+            )}/eval/suites/${encodeURIComponent(
+              resolvedSuiteId
+            )}/runs/compare?${params.toString()}`
+          )
+        );
+        const data = await res.json();
+        if (!res.ok) {
+          throw new Error(data.detail || "Failed to compare runs");
+        }
+        setCompareResult(data as EvalRunCompareResult);
+      } catch (err) {
+        setCompareError(err instanceof Error ? err.message : String(err));
+        setCompareResult(null);
+      } finally {
+        setCompareLoading(false);
+      }
+    },
+    [projectId, resolvedSuiteId]
+  );
+
+  // Initialize default compare selectors when runs load
+  useEffect(() => {
+    const completedRuns = (overview?.runs || []).filter(
+      (r) => r.status !== "running"
+    );
+    if (completedRuns.length >= 2) {
+      if (
+        !compareTargetJobId ||
+        !completedRuns.some((r) => r.job_id === compareTargetJobId)
+      ) {
+        setCompareTargetJobId(completedRuns[0].job_id);
+      }
+      if (
+        !compareBaseJobId ||
+        !completedRuns.some((r) => r.job_id === compareBaseJobId)
+      ) {
+        setCompareBaseJobId(completedRuns[1].job_id);
+      }
+    }
+  }, [overview?.runs, compareBaseJobId, compareTargetJobId]);
 
   const handleImportLegacy = async () => {
     if (!projectId) return;
@@ -638,18 +800,48 @@ export function EvalDashboard({
   const failCount = summary?.fail_count ?? 0;
   const partialCount = summary?.partial_count ?? 0;
   const passCount = summary?.pass_count ?? 0;
+  const flakyCount = summary?.flaky_count ?? 0;
   const totalCases = summary?.total_cases ?? 0;
   const evaluatedCases = summary?.evaluated_cases ?? 0;
   const pendingCount = Math.max(0, totalCases - evaluatedCases);
   const failingIds = summary?.failing_ids || [];
   const scorePct = summary?.score_pct ?? 0;
+  const runsRequested = summary?.runs_requested ?? 1;
+  const isMultiRunSummary =
+    runsRequested > 1 || (summary?.per_run?.length ?? 0) > 1;
+  const selectedRunRecord = useMemo(
+    () =>
+      selectedJobId
+        ? (overview?.runs || []).find((r) => r.job_id === selectedJobId) || null
+        : null,
+    [overview?.runs, selectedJobId]
+  );
 
   const activeFilterCount =
     (statusFilters.length > 0 ? 1 : 0) +
     (turnFilter !== "ALL" ? 1 : 0) +
     (sortBy !== "ORDER" ? 1 : 0);
 
-  const visibleTurns = useMemo(() => caseDetail?.turns ?? [], [caseDetail]);
+  const activeIterations = useMemo(
+    () => caseDetail?.iterations ?? [],
+    [caseDetail]
+  );
+
+  const activeIteration = useMemo(() => {
+    if (activeIterations.length === 0) return null;
+    if (selectedIterRun !== null) {
+      const found = activeIterations.find(
+        (it) => it.run_index === selectedIterRun
+      );
+      if (found) return found;
+    }
+    return activeIterations[0];
+  }, [activeIterations, selectedIterRun]);
+
+  const visibleTurns = useMemo(
+    () => activeIteration?.turns ?? caseDetail?.turns ?? [],
+    [activeIteration, caseDetail]
+  );
 
   const positionedScrollerTurns = useMemo(() => {
     const rowHeight = 20;
@@ -699,12 +891,18 @@ export function EvalDashboard({
 
   const triggerExportDownload = (type: "csv" | "xlsx") => {
     if (!projectId || !resolvedSuiteId) return;
+    const params = new URLSearchParams({ env: activeEnv });
+    const effectiveJob = selectedJobId || summary?.job_id || "";
+    if (effectiveJob) params.set("job_id", effectiveJob);
+    if (type === "xlsx" && selectedIterRun && selectedIterRun > 1) {
+      params.set("run_index", String(selectedIterRun));
+    }
     const url = apiUrl(
       `/api/projects/${encodeURIComponent(
         projectId
       )}/eval/suites/${encodeURIComponent(resolvedSuiteId)}/${
         type === "xlsx" ? "export-xlsx" : "export-csv"
-      }?env=${activeEnv}`
+      }?${params.toString()}`
     );
     const a = document.createElement("a");
     a.href = url;
@@ -716,15 +914,51 @@ export function EvalDashboard({
 
   return (
     <section className="flex min-h-0 flex-1 flex-col overflow-hidden">
+      {/* ARCHIVED RUN SNAPSHOT BANNER */}
+      {selectedJobId && (
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-bea-blue/30 bg-bea-blue/10 px-5 py-1.5 text-xs">
+          <div className="flex flex-wrap items-center gap-2 text-bea-text-strong">
+            <History className="size-3.5 shrink-0 text-bea-blue" />
+            <span>
+              Viewing archived run snapshot{" "}
+              <span className="font-mono font-bold">{selectedJobId}</span>
+            </span>
+            {selectedRunRecord?.runs_requested &&
+              selectedRunRecord.runs_requested > 1 && (
+                <span className="rounded bg-bea-card px-1.5 py-0.5 font-mono text-[11px] font-semibold">
+                  {selectedRunRecord.runs_requested}x
+                </span>
+              )}
+            {selectedRunRecord?.git_sha && (
+              <span className="rounded bg-bea-card px-1.5 py-0.5 font-mono text-[11px] text-bea-text-secondary">
+                git {selectedRunRecord.git_sha}
+              </span>
+            )}
+            {selectedRunRecord?.started_at && (
+              <span className="text-bea-text-secondary">
+                · {formatRelativeTime(selectedRunRecord.started_at)}
+              </span>
+            )}
+          </div>
+          <button
+            type="button"
+            onClick={() => onSelectJobId?.("")}
+            className="btn btn-sm btn-secondary h-6 min-h-0 px-2.5 text-[11px]"
+          >
+            Return to Latest
+          </button>
+        </div>
+      )}
+
       {/* WORKSPACE HERO & COMMAND BAR */}
       <div className="flex flex-wrap items-center justify-between gap-4 border-b border-bea-border bg-bea-surface-subtle px-5 py-3">
-        {/* Left: Prominent Overall Eval Score + Color Counts + Quiet Metadata */}
+        {/* Left: Prominent Overall Eval Score + Color Counts + Multi-Run Metrics */}
         <div className="flex min-w-0 flex-wrap items-center gap-4">
           {/* Overall Eval Score Hero */}
           <div className="flex items-center gap-4">
             <div>
-              <div className="text-[11px] font-semibold tracking-wide text-bea-text-secondary uppercase">
-                Overall Eval Score
+              <div className="flex items-center gap-1.5 text-[11px] font-semibold tracking-wide text-bea-text-secondary uppercase">
+                <span>{isMultiRunSummary ? `Mean Score (${runsRequested}x)` : "Overall Eval Score"}</span>
               </div>
               <div className="mt-0.5 flex items-baseline gap-2">
                 <span
@@ -735,11 +969,21 @@ export function EvalDashboard({
                 >
                   {evaluatedCases > 0 ? `${scorePct}%` : "—"}
                 </span>
-                <span className="font-mono text-xs font-medium text-bea-text-secondary tabular-nums">
-                  {evaluatedCases > 0
-                    ? `${summary?.total_score ?? 0}/${evaluatedCases} pts`
-                    : `${totalCases} cases`}
-                </span>
+                {isMultiRunSummary &&
+                typeof summary?.stddev_score_pct === "number" ? (
+                  <span
+                    title="Standard deviation across runs"
+                    className="font-mono text-xs font-medium text-bea-text-secondary tabular-nums"
+                  >
+                    ±{summary.stddev_score_pct}%
+                  </span>
+                ) : (
+                  <span className="font-mono text-xs font-medium text-bea-text-secondary tabular-nums">
+                    {evaluatedCases > 0
+                      ? `${summary?.total_score ?? 0}/${evaluatedCases} pts`
+                      : `${totalCases} cases`}
+                  </span>
+                )}
               </div>
               {evaluatedCases > 0 && (
                 <div className="mt-1.5 h-1.5 w-32 overflow-hidden rounded-full bg-bea-border">
@@ -757,7 +1001,7 @@ export function EvalDashboard({
               )}
             </div>
 
-            {/* Direct Color-Coded Case Counts (no pill boxes or status words) */}
+            {/* Direct Color-Coded Case Counts */}
             <div className="flex items-center gap-3">
               <span
                 title={`Pass: ${passCount}`}
@@ -790,11 +1034,50 @@ export function EvalDashboard({
                 </span>
               )}
             </div>
+
+            {/* Multi-run Consistency Metrics (Pass@N / Pass^N / Flaky) */}
+            {isMultiRunSummary && evaluatedCases > 0 && (
+              <div className="hidden items-center gap-3 border-l border-bea-border pl-3 text-[11px] md:flex">
+                <div
+                  title={`Cases that passed at least once in ${runsRequested} runs`}
+                  className="space-y-0.5"
+                >
+                  <div className="text-bea-text-secondary uppercase">
+                    Pass@{runsRequested}
+                  </div>
+                  <div className="font-mono font-bold text-bea-teal tabular-nums">
+                    {summary?.pass_at_k_pct ?? 0}% ({summary?.pass_at_k_count ?? 0})
+                  </div>
+                </div>
+                <div
+                  title={`Cases that passed ALL ${runsRequested} runs consistently`}
+                  className="space-y-0.5"
+                >
+                  <div className="text-bea-text-secondary uppercase">
+                    Pass^{runsRequested}
+                  </div>
+                  <div className="font-mono font-bold text-bea-text-strong tabular-nums">
+                    {summary?.pass_all_k_pct ?? 0}% ({summary?.pass_all_k_count ?? 0})
+                  </div>
+                </div>
+                {flakyCount > 0 && (
+                  <div
+                    title="Cases with mixed PASS and FAIL results across runs"
+                    className="space-y-0.5"
+                  >
+                    <div className="text-solar-orange uppercase">Flaky</div>
+                    <div className="font-mono font-bold text-solar-orange tabular-nums">
+                      {flakyCount}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
           </div>
 
           <div className="hidden h-8 w-px bg-bea-border lg:block" />
 
-          {/* Quiet Suite & Environment Metadata (1 suite per env — no dropdown) */}
+          {/* Quiet Suite & Environment Metadata */}
           <div className="min-w-0 space-y-0.5">
             <div className="flex flex-wrap items-center gap-2 text-xs">
               <span className="font-semibold text-bea-text-strong">
@@ -830,7 +1113,7 @@ export function EvalDashboard({
           </div>
         </div>
 
-        {/* Right: Icon-Only Toolbar (Refresh + Export Dropdown + Run Test Dropdown) */}
+        {/* Right: Toolbar (Refresh + History + Export Dropdown + Run Test Dropdown) */}
         <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
@@ -845,6 +1128,24 @@ export function EvalDashboard({
                 loading ? "animate-spin" : ""
               }`}
             />
+          </button>
+
+          <button
+            type="button"
+            disabled={!projectId}
+            onClick={() => {
+              setSelectedHistoricalRun(null);
+              setHistoryTab("logs");
+              setLogsModalOpen(true);
+            }}
+            title="View Eval Logs, Run History & Compare Runs"
+            aria-label="Run History"
+            className="btn btn-sm btn-icon btn-secondary relative"
+          >
+            <History className="size-3.5 shrink-0 text-bea-text-secondary" />
+            {(overview?.runs?.length ?? 0) > 0 && (
+              <span className="sr-only">History</span>
+            )}
           </button>
 
           {/* Consolidated Export / Import Dropdown (icon-only) */}
@@ -871,7 +1172,7 @@ export function EvalDashboard({
             </button>
 
             {exportMenuOpen && (
-              <div className="dropdown-menu absolute right-0 z-30 mt-1.5 w-60 p-1.5">
+              <div className="dropdown-menu absolute right-0 z-30 mt-1.5 w-64 p-1.5">
                 <button
                   type="button"
                   disabled={!resolvedSuiteId || !overview?.has_template_xlsx}
@@ -883,7 +1184,12 @@ export function EvalDashboard({
                 >
                   <span className="inline-flex items-center gap-2">
                     <FileSpreadsheet className="size-3.5 shrink-0 text-bea-teal" />
-                    <span>Export as Excel (.xlsx)</span>
+                    <span>
+                      Export as Excel (.xlsx)
+                      {selectedIterRun && isMultiRunSummary
+                        ? ` · R${selectedIterRun}`
+                        : ""}
+                    </span>
                   </span>
                 </button>
                 <button
@@ -897,7 +1203,10 @@ export function EvalDashboard({
                 >
                   <span className="inline-flex items-center gap-2">
                     <Download className="size-3.5 shrink-0 text-bea-text-secondary" />
-                    <span>Export as CSV (.csv)</span>
+                    <span>
+                      Export as CSV (.csv)
+                      {selectedJobId || isMultiRunSummary ? " (All Runs)" : ""}
+                    </span>
                   </span>
                 </button>
                 <div className="my-1 border-t border-bea-border" />
@@ -918,7 +1227,7 @@ export function EvalDashboard({
             )}
           </div>
 
-          {/* Consolidated Run Test Dropdown (icon-only) */}
+          {/* Consolidated Run Test Dropdown (Arbitrary N Runs) */}
           <div className="relative" ref={runMenuRef}>
             <button
               type="button"
@@ -928,7 +1237,11 @@ export function EvalDashboard({
                 closeAllMenus();
                 setRunMenuOpen(next);
               }}
-              title={isEvalRunning ? "Eval running — view options & logs" : "Run Eval Tests"}
+              title={
+                isEvalRunning
+                  ? "Eval running — view logs or cancel"
+                  : "Run Eval Tests (1x, 5x, 10x, or custom N)"
+              }
               aria-label="Run Eval Tests"
               className="btn btn-sm btn-icon btn-solar relative"
             >
@@ -939,7 +1252,51 @@ export function EvalDashboard({
             </button>
 
             {runMenuOpen && (
-              <div className="dropdown-menu absolute right-0 z-30 mt-1.5 w-64 p-1.5">
+              <div
+                onClick={(e) => e.stopPropagation()}
+                className="dropdown-menu absolute right-0 z-30 mt-1.5 w-72 p-2"
+              >
+                {/* Arbitrary N-Run Selector */}
+                <div className="mb-2 space-y-1.5 rounded-lg border border-bea-border bg-bea-surface-subtle p-2">
+                  <div className="flex items-center justify-between text-[11px] font-semibold text-bea-text-secondary">
+                    <span className="inline-flex items-center gap-1">
+                      <FlaskConical className="size-3 shrink-0 text-bea-teal" />
+                      <span>Repeat Runs (N)</span>
+                    </span>
+                    <span className="font-mono text-bea-text-strong">
+                      {suiteRunCount}x
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-1">
+                    {RUN_PRESETS.map((n) => (
+                      <button
+                        key={n}
+                        type="button"
+                        onClick={() => setSuiteRunCount(n)}
+                        className={`flex-1 cursor-pointer rounded border px-1.5 py-1 font-mono text-[11px] font-semibold transition ${
+                          suiteRunCount === n
+                            ? "border-solar-red bg-solar-red text-white"
+                            : "border-bea-border bg-bea-card text-bea-text-primary hover:border-solar-orange"
+                        }`}
+                      >
+                        {n}x
+                      </button>
+                    ))}
+                    <input
+                      type="number"
+                      min={1}
+                      max={1000}
+                      value={suiteRunCount}
+                      aria-label="Custom run count"
+                      onChange={(e) => {
+                        const v = parseInt(e.target.value, 10);
+                        setSuiteRunCount(Number.isNaN(v) ? 1 : clampRunCount(v));
+                      }}
+                      className="input input-sm w-16 px-1.5 py-0.5 text-center font-mono text-[11px]"
+                    />
+                  </div>
+                </div>
+
                 <button
                   type="button"
                   disabled={
@@ -949,17 +1306,25 @@ export function EvalDashboard({
                   }
                   onClick={() => {
                     setRunMenuOpen(false);
+                    setHistoryTab("logs");
+                    setSelectedHistoricalRun(null);
                     setLogsModalOpen(true);
-                    onStartRun({ suite_id: resolvedSuiteId });
+                    onStartRun({
+                      suite_id: resolvedSuiteId,
+                      runs: suiteRunCount,
+                    });
                   }}
                   className="dropdown-item text-xs disabled:cursor-not-allowed disabled:opacity-45"
                 >
                   <span className="inline-flex items-center gap-2">
                     <Play className="size-3.5 shrink-0 text-solar-red" />
-                    <span>Run All Tests</span>
+                    <span>
+                      Run All Tests
+                      {suiteRunCount > 1 ? ` (${suiteRunCount}x)` : ""}
+                    </span>
                   </span>
                   <span className="font-mono text-[11px] text-bea-text-secondary tabular-nums">
-                    {totalCases}
+                    {totalCases * suiteRunCount}
                   </span>
                 </button>
 
@@ -972,76 +1337,47 @@ export function EvalDashboard({
                   }
                   onClick={() => {
                     setRunMenuOpen(false);
+                    setHistoryTab("logs");
+                    setSelectedHistoricalRun(null);
                     setLogsModalOpen(true);
                     onStartRun({
                       suite_id: resolvedSuiteId,
                       case_ids: failingIds.join(","),
+                      runs: suiteRunCount,
                     });
                   }}
                   className="dropdown-item text-xs disabled:cursor-not-allowed disabled:opacity-45"
                 >
                   <span className="inline-flex items-center gap-2">
                     <RotateCcw className="size-3.5 shrink-0 text-solar-orange" />
-                    <span>Run Failing Tests</span>
+                    <span>
+                      Run Failing Tests
+                      {suiteRunCount > 1 ? ` (${suiteRunCount}x)` : ""}
+                    </span>
                   </span>
                   <span className="font-mono text-[11px] text-bea-text-secondary tabular-nums">
                     {failingIds.length}
                   </span>
                 </button>
 
-                <button
-                  type="button"
-                  disabled={
-                    isEvalRunning ||
-                    !overview?.has_config ||
-                    failingIds.length === 0
-                  }
-                  onClick={() => {
-                    setRunMenuOpen(false);
-                    setLogsModalOpen(true);
-                    onStartRun({
-                      suite_id: resolvedSuiteId,
-                      case_ids: failingIds.join(","),
-                      runs: 5,
-                    });
-                  }}
-                  className="dropdown-item text-xs disabled:cursor-not-allowed disabled:opacity-45"
-                >
-                  <span className="inline-flex items-center gap-2">
-                    <FlaskConical className="size-3.5 shrink-0 text-bea-teal" />
-                    <span>Run Failing Tests 5x</span>
-                  </span>
-                  <span className="font-mono text-[11px] text-bea-text-secondary tabular-nums">
-                    5x
-                  </span>
-                </button>
-
-                <button
-                  type="button"
-                  disabled={
-                    isEvalRunning ||
-                    !overview?.has_config ||
-                    failingIds.length === 0
-                  }
-                  onClick={() => {
-                    setRunMenuOpen(false);
-                    setLogsModalOpen(true);
-                    onStartRun({
-                      suite_id: resolvedSuiteId,
-                      case_ids: failingIds.join(","),
-                      runs: 10,
-                    });
-                  }}
-                  className="dropdown-item text-xs disabled:cursor-not-allowed disabled:opacity-45"
-                >
-                  <span className="inline-flex items-center gap-2">
-                    <FlaskConical className="size-3.5 shrink-0 text-bea-teal" />
-                    <span>Run Failing Tests 10x</span>
-                  </span>
-                  <span className="font-mono text-[11px] text-bea-text-secondary tabular-nums">
-                    10x
-                  </span>
-                </button>
+                {isEvalRunning && activeJobId && (
+                  <>
+                    <div className="my-1 border-t border-bea-border" />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setRunMenuOpen(false);
+                        onCancelRun?.(activeJobId);
+                      }}
+                      className="dropdown-item text-xs text-solar-red"
+                    >
+                      <span className="inline-flex items-center gap-2">
+                        <Square className="size-3.5 shrink-0" />
+                        <span>Cancel Active Eval Run</span>
+                      </span>
+                    </button>
+                  </>
+                )}
 
                 <div className="my-1 border-t border-bea-border" />
 
@@ -1050,6 +1386,7 @@ export function EvalDashboard({
                   onClick={() => {
                     setRunMenuOpen(false);
                     setSelectedHistoricalRun(null);
+                    setHistoryTab("logs");
                     setLogsModalOpen(true);
                   }}
                   className="dropdown-item text-xs"
@@ -1382,8 +1719,22 @@ export function EvalDashboard({
                           </div>
 
                           <div className="flex items-center justify-between gap-2 text-[11px] text-bea-text-secondary">
-                            <span className="shrink-0">
-                              {c.turn_count} {c.turn_count === 1 ? "turn" : "turns"}
+                            <span className="inline-flex shrink-0 items-center gap-1.5">
+                              <span>
+                                {c.turn_count} {c.turn_count === 1 ? "turn" : "turns"}
+                              </span>
+                              {(c.runs_count ?? 1) > 1 && (
+                                <span className="inline-flex items-center gap-1 font-mono text-[10px]">
+                                  <span className="rounded bg-bea-surface-subtle px-1 py-0.5 font-semibold text-bea-text-strong">
+                                    {c.run_pass_count ?? 0}/{c.runs_count}
+                                  </span>
+                                  {c.is_flaky && (
+                                    <span className="rounded bg-solar-orange/15 px-1 py-0.5 font-semibold text-solar-orange">
+                                      Flaky
+                                    </span>
+                                  )}
+                                </span>
+                              )}
                             </span>
                             {c.comment && (
                               <span className="truncate">{c.comment}</span>
@@ -1518,15 +1869,102 @@ export function EvalDashboard({
                           ? ` · Updated ${formatRelativeTime(caseDetail.updated_at)}`
                           : ""}
                       </span>
+
+                      {activeIterations.length > 1 && (
+                        <span className="inline-flex items-center gap-1.5 rounded-full border border-bea-border bg-bea-surface-subtle px-2 py-0.5 text-[11px] font-semibold">
+                          <Activity className="size-3 shrink-0 text-bea-teal" />
+                          <span className="font-mono text-bea-text-strong">
+                            {caseDetail.run_pass_count ?? 0}/
+                            {caseDetail.runs_count ?? activeIterations.length} passed
+                          </span>
+                          {caseDetail.is_flaky && (
+                            <span className="rounded bg-solar-orange/15 px-1 text-solar-orange">
+                              Flaky
+                            </span>
+                          )}
+                        </span>
+                      )}
                     </div>
 
-                    {caseDetail.eval_review?.comment && (
-                      <p className="text-xs leading-relaxed text-bea-text-primary">
-                        <span className="font-semibold text-bea-text-strong">
-                          Judge Summary:{" "}
+                    {activeIterations.length > 1 && (
+                      <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                        <span className="mr-1 text-[11px] font-semibold tracking-wide text-bea-text-secondary uppercase">
+                          Iterations:
                         </span>
-                        {caseDetail.eval_review.comment}
-                      </p>
+                        {activeIterations.map((it) => {
+                          const itStatus = (
+                            it.eval_review?.status || "PENDING"
+                          ).toUpperCase();
+                          const isCurrent =
+                            (activeIteration?.run_index ?? 1) === it.run_index;
+                          return (
+                            <button
+                              key={it.run_index}
+                              type="button"
+                              onClick={() => setSelectedIterRun(it.run_index)}
+                              title={`Run #${it.run_index}: ${itStatus}${
+                                typeof it.eval_review?.score === "number"
+                                  ? ` (${it.eval_review.score})`
+                                  : ""
+                              }`}
+                              className={`inline-flex cursor-pointer items-center gap-1.5 rounded-md border px-2 py-1 font-mono text-[11px] font-semibold transition ${
+                                isCurrent
+                                  ? "border-solar-red bg-solar-red/10 text-bea-text-strong shadow-2xs"
+                                  : "border-bea-border bg-bea-surface-subtle text-bea-text-secondary hover:border-solar-orange hover:text-bea-text-strong"
+                              }`}
+                            >
+                              <span
+                                className={`size-1.5 shrink-0 rounded-full ${getStatusDotClass(
+                                  itStatus
+                                )}`}
+                              />
+                              <span>R{it.run_index}</span>
+                              {typeof it.eval_review?.score === "number" && (
+                                <span className="opacity-75">
+                                  {it.eval_review.score}
+                                </span>
+                              )}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+
+                    {activeIterations.length > 1 && activeIteration ? (
+                      <div className="space-y-1 text-xs leading-relaxed text-bea-text-primary">
+                        {activeIteration.eval_review?.comment && (
+                          <p>
+                            <span className="font-semibold text-bea-text-strong">
+                              Run #{activeIteration.run_index} Judge (
+                              {activeIteration.eval_review.status || "PENDING"}
+                              {typeof activeIteration.eval_review.score === "number"
+                                ? ` · ${activeIteration.eval_review.score}`
+                                : ""}
+                              ):{" "}
+                            </span>
+                            {activeIteration.eval_review.comment}
+                          </p>
+                        )}
+                        {caseDetail.eval_review?.comment &&
+                          caseDetail.eval_review.comment !==
+                            activeIteration.eval_review?.comment && (
+                            <p className="text-bea-text-secondary">
+                              <span className="font-semibold text-bea-text-strong">
+                                Overall Summary:{" "}
+                              </span>
+                              {caseDetail.eval_review.comment}
+                            </p>
+                          )}
+                      </div>
+                    ) : (
+                      caseDetail.eval_review?.comment && (
+                        <p className="text-xs leading-relaxed text-bea-text-primary">
+                          <span className="font-semibold text-bea-text-strong">
+                            Judge Summary:{" "}
+                          </span>
+                          {caseDetail.eval_review.comment}
+                        </p>
+                      )
                     )}
                   </div>
 
@@ -1567,7 +2005,7 @@ export function EvalDashboard({
                             closeAllMenus();
                             setDetailRunMenuOpen(next);
                           }}
-                          title={`Run or stability-test ${caseDetail.id}`}
+                          title={`Run ${caseDetail.id} (1x, 5x, 10x, or custom N)`}
                           aria-label="Run Case"
                           className={`btn btn-sm btn-icon ${
                             detailRunMenuOpen ? "btn-primary" : "btn-secondary"
@@ -1581,61 +2019,74 @@ export function EvalDashboard({
                         </button>
 
                         {detailRunMenuOpen && (
-                          <div className="dropdown-menu absolute right-0 z-30 mt-1.5 w-56 p-1.5">
+                          <div
+                            onClick={(e) => e.stopPropagation()}
+                            className="dropdown-menu absolute right-0 z-30 mt-1.5 w-72 p-2"
+                          >
+                            <div className="mb-2 space-y-1.5 rounded-lg border border-bea-border bg-bea-surface-subtle p-2">
+                              <div className="flex items-center justify-between text-[11px] font-semibold text-bea-text-secondary">
+                                <span className="inline-flex items-center gap-1">
+                                  <FlaskConical className="size-3 shrink-0 text-bea-teal" />
+                                  <span>Repeat Runs (N)</span>
+                                </span>
+                                <span className="font-mono text-bea-text-strong">
+                                  {caseRunCount}x
+                                </span>
+                              </div>
+                              <div className="flex items-center gap-1">
+                                {RUN_PRESETS.map((n) => (
+                                  <button
+                                    key={n}
+                                    type="button"
+                                    onClick={() => setCaseRunCount(n)}
+                                    className={`flex-1 cursor-pointer rounded border px-1.5 py-1 font-mono text-[11px] font-semibold transition ${
+                                      caseRunCount === n
+                                        ? "border-solar-red bg-solar-red text-white"
+                                        : "border-bea-border bg-bea-card text-bea-text-primary hover:border-solar-orange"
+                                    }`}
+                                  >
+                                    {n}x
+                                  </button>
+                                ))}
+                                <input
+                                  type="number"
+                                  min={1}
+                                  max={1000}
+                                  value={caseRunCount}
+                                  aria-label="Custom case run count"
+                                  onChange={(e) => {
+                                    const v = parseInt(e.target.value, 10);
+                                    setCaseRunCount(
+                                      Number.isNaN(v) ? 1 : clampRunCount(v)
+                                    );
+                                  }}
+                                  className="input input-sm w-16 px-1.5 py-0.5 text-center font-mono text-[11px]"
+                                />
+                              </div>
+                            </div>
+
                             <button
                               type="button"
                               disabled={isEvalRunning}
                               onClick={() => {
                                 setDetailRunMenuOpen(false);
+                                setSelectedHistoricalRun(null);
+                                setHistoryTab("logs");
                                 setLogsModalOpen(true);
                                 onStartRun({
                                   suite_id: resolvedSuiteId,
                                   case_ids: caseDetail.id,
+                                  runs: caseRunCount,
                                 });
                               }}
                               className="dropdown-item text-xs"
                             >
                               <span className="inline-flex items-center gap-2">
                                 <Play className="size-3.5 shrink-0 text-solar-red" />
-                                <span>Re-run {caseDetail.id}</span>
-                              </span>
-                            </button>
-                            <button
-                              type="button"
-                              disabled={isEvalRunning}
-                              onClick={() => {
-                                setDetailRunMenuOpen(false);
-                                setLogsModalOpen(true);
-                                onStartRun({
-                                  suite_id: resolvedSuiteId,
-                                  case_ids: caseDetail.id,
-                                  runs: 5,
-                                });
-                              }}
-                              className="dropdown-item text-xs"
-                            >
-                              <span className="inline-flex items-center gap-2">
-                                <FlaskConical className="size-3.5 shrink-0 text-bea-teal" />
-                                <span>Run 5x Stability</span>
-                              </span>
-                            </button>
-                            <button
-                              type="button"
-                              disabled={isEvalRunning}
-                              onClick={() => {
-                                setDetailRunMenuOpen(false);
-                                setLogsModalOpen(true);
-                                onStartRun({
-                                  suite_id: resolvedSuiteId,
-                                  case_ids: caseDetail.id,
-                                  runs: 10,
-                                });
-                              }}
-                              className="dropdown-item text-xs"
-                            >
-                              <span className="inline-flex items-center gap-2">
-                                <FlaskConical className="size-3.5 shrink-0 text-bea-teal" />
-                                <span>Run 10x Stability</span>
+                                <span>
+                                  Run {caseDetail.id}
+                                  {caseRunCount > 1 ? ` (${caseRunCount}x)` : ""}
+                                </span>
                               </span>
                             </button>
                           </div>
@@ -2053,7 +2504,7 @@ export function EvalDashboard({
         </main>
       </div>
 
-      {/* Eval Logs & Run History Modal */}
+      {/* Eval Logs, Run History & Compare Modal */}
       {logsModalOpen && (
         <div
           onClick={() => setLogsModalOpen(false)}
@@ -2061,14 +2512,14 @@ export function EvalDashboard({
         >
           <div
             onClick={(e) => e.stopPropagation()}
-            className="modal-panel flex max-h-[85vh] max-w-4xl flex-col overflow-hidden p-0"
+            className="modal-panel flex max-h-[85vh] max-w-5xl flex-col overflow-hidden p-0"
           >
-            <div className="flex items-center justify-between border-b border-bea-border px-5 py-3.5">
-              <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-bea-border px-5 py-3.5">
+              <div className="flex items-center gap-2.5">
                 <FileText className="size-4 shrink-0 text-bea-blue" />
                 <h3 className="text-section-title text-sm">
-                  Eval Logs &amp; Run History — {activeSuite?.name || projectName}{" "}
-                  ({activeEnv.toUpperCase()})
+                  Eval History — {activeSuite?.name || projectName} (
+                  {activeEnv.toUpperCase()})
                 </h3>
                 {isEvalRunning && (
                   <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-solar-orange">
@@ -2077,115 +2528,466 @@ export function EvalDashboard({
                   </span>
                 )}
               </div>
-              <button
-                type="button"
-                onClick={() => setLogsModalOpen(false)}
-                aria-label="Close logs modal"
-                className="btn btn-sm btn-icon btn-ghost"
-              >
-                <X className="size-4 shrink-0" />
-              </button>
-            </div>
 
-            <div className="grid min-h-0 flex-1 grid-cols-1 divide-y divide-bea-border md:grid-cols-3 md:divide-x md:divide-y-0">
-              {/* Recent Runs List */}
-              <div className="space-y-2 overflow-y-auto bg-bea-surface-subtle p-3">
-                <div className="px-1 text-[11px] font-bold tracking-wide text-bea-text-secondary uppercase">
-                  Recent Runs ({overview?.runs?.length ?? 0})
-                </div>
-                {runningLogs.length > 0 && (
+              <div className="flex items-center gap-2">
+                <div className="inline-flex rounded-lg border border-bea-border bg-bea-surface-subtle p-0.5 text-xs">
                   <button
                     type="button"
-                    onClick={() => setSelectedHistoricalRun(null)}
-                    className={`w-full cursor-pointer rounded-lg border p-2.5 text-left text-xs ${
-                      selectedHistoricalRun === null
-                        ? "border-solar-red bg-bea-card font-bold"
-                        : "border-bea-border bg-bea-card"
+                    onClick={() => setHistoryTab("logs")}
+                    className={`cursor-pointer rounded-md px-2.5 py-1 font-semibold transition ${
+                      historyTab === "logs"
+                        ? "bg-bea-card text-bea-text-strong shadow-2xs"
+                        : "text-bea-text-secondary hover:text-bea-text-strong"
                     }`}
                   >
-                    <div className="flex items-center justify-between">
-                      <span className="text-solar-red">
-                        Current Session Stream
-                      </span>
-                      {isEvalRunning && (
-                        <span className="size-2 animate-pulse rounded-full bg-solar-orange" />
-                      )}
-                    </div>
+                    Logs &amp; Runs
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setHistoryTab("compare")}
+                    className={`inline-flex cursor-pointer items-center gap-1.5 rounded-md px-2.5 py-1 font-semibold transition ${
+                      historyTab === "compare"
+                        ? "bg-bea-card text-bea-text-strong shadow-2xs"
+                        : "text-bea-text-secondary hover:text-bea-text-strong"
+                    }`}
+                  >
+                    <GitCompare className="size-3.5 shrink-0" />
+                    <span>Compare Runs</span>
+                  </button>
+                </div>
+
+                {isEvalRunning && activeJobId && (
+                  <button
+                    type="button"
+                    onClick={() => onCancelRun?.(activeJobId)}
+                    className="btn btn-sm btn-secondary text-solar-red"
+                  >
+                    <Square className="size-3 shrink-0" />
+                    <span>Cancel</span>
                   </button>
                 )}
-                {(overview?.runs || []).map((r) => (
-                  <button
-                    key={r.job_id}
-                    type="button"
-                    onClick={() => void handleLoadHistoricalRun(r)}
-                    className={`w-full cursor-pointer rounded-lg border p-2.5 text-left text-xs transition ${
-                      selectedHistoricalRun?.run.job_id === r.job_id
-                        ? "border-solar-red bg-bea-card"
-                        : "border-bea-border bg-bea-card hover:border-solar-orange/60"
-                    }`}
-                  >
-                    <div className="flex items-center justify-between font-mono text-[11px]">
-                      <span className="font-bold text-bea-text-strong">
-                        {r.job_id}
-                      </span>
-                      <span
-                        title={r.status}
-                        className={`size-2 shrink-0 rounded-full ${
-                          r.status === "completed"
-                            ? "bg-bea-emerald"
-                            : r.status === "running"
-                            ? "bg-solar-orange animate-pulse"
-                            : "bg-solar-red"
-                        }`}
-                      />
-                    </div>
-                    <div className="mt-1 flex items-center justify-between text-[11px] text-bea-text-secondary">
-                      <span>{formatRelativeTime(r.started_at)}</span>
-                      {typeof r.summary?.score_pct === "number" && (
-                        <span className="font-mono font-semibold tabular-nums">
-                          {r.summary.score_pct}%
+
+                <button
+                  type="button"
+                  onClick={() => setLogsModalOpen(false)}
+                  aria-label="Close logs modal"
+                  className="btn btn-sm btn-icon btn-ghost"
+                >
+                  <X className="size-4 shrink-0" />
+                </button>
+              </div>
+            </div>
+
+            {historyTab === "logs" ? (
+              <div className="grid min-h-0 flex-1 grid-cols-1 divide-y divide-bea-border md:grid-cols-3 md:divide-x md:divide-y-0">
+                {/* Recent Runs List */}
+                <div className="space-y-2 overflow-y-auto bg-bea-surface-subtle p-3">
+                  <div className="flex items-center justify-between px-1 text-[11px] font-bold tracking-wide text-bea-text-secondary uppercase">
+                    <span>Recent Runs ({overview?.runs?.length ?? 0})</span>
+                    {selectedJobId && (
+                      <button
+                        type="button"
+                        onClick={() => onSelectJobId?.("")}
+                        className="cursor-pointer font-semibold text-bea-blue hover:underline"
+                      >
+                        Reset to Latest
+                      </button>
+                    )}
+                  </div>
+                  {runningLogs.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setSelectedHistoricalRun(null)}
+                      className={`w-full cursor-pointer rounded-lg border p-2.5 text-left text-xs ${
+                        selectedHistoricalRun === null
+                          ? "border-solar-red bg-bea-card font-bold"
+                          : "border-bea-border bg-bea-card"
+                      }`}
+                    >
+                      <div className="flex items-center justify-between">
+                        <span className="text-solar-red">
+                          Current Session Stream
                         </span>
+                        {isEvalRunning && (
+                          <span className="size-2 animate-pulse rounded-full bg-solar-orange" />
+                        )}
+                      </div>
+                    </button>
+                  )}
+                  {(overview?.runs || []).map((r) => {
+                    const isViewingSnapshot = selectedJobId === r.job_id;
+                    const isViewingLogs =
+                      selectedHistoricalRun?.run.job_id === r.job_id;
+                    const isMutating = mutatingRunId === r.job_id;
+                    return (
+                      <div
+                        key={r.job_id}
+                        className={`rounded-lg border p-2.5 text-xs transition ${
+                          isViewingLogs || isViewingSnapshot
+                            ? "border-solar-red bg-bea-card shadow-2xs"
+                            : "border-bea-border bg-bea-card hover:border-solar-orange/60"
+                        }`}
+                      >
+                        <button
+                          type="button"
+                          onClick={() => void handleLoadHistoricalRun(r)}
+                          className="w-full cursor-pointer text-left"
+                        >
+                          <div className="flex items-center justify-between gap-2 font-mono text-[11px]">
+                            <span className="flex min-w-0 items-center gap-1.5 font-bold text-bea-text-strong">
+                              {r.pinned && (
+                                <Pin className="size-3 shrink-0 text-solar-orange" />
+                              )}
+                              <span className="truncate">{r.job_id}</span>
+                            </span>
+                            <span
+                              title={r.status}
+                              className={`size-2 shrink-0 rounded-full ${
+                                r.status === "completed"
+                                  ? "bg-bea-emerald"
+                                  : r.status === "running"
+                                  ? "bg-solar-orange animate-pulse"
+                                  : "bg-solar-red"
+                              }`}
+                            />
+                          </div>
+
+                          <div className="mt-1 flex flex-wrap items-center justify-between gap-1 text-[11px] text-bea-text-secondary">
+                            <span>{formatRelativeTime(r.started_at)}</span>
+                            <div className="flex items-center gap-1.5">
+                              {r.runs_requested && r.runs_requested > 1 && (
+                                <span className="rounded bg-bea-surface-subtle px-1 py-0.5 font-mono text-[10px] font-semibold text-bea-text-strong">
+                                  {r.runs_requested}x
+                                </span>
+                              )}
+                              {typeof r.summary?.score_pct === "number" && (
+                                <span className="font-mono font-semibold text-bea-text-strong tabular-nums">
+                                  {r.summary.score_pct}%
+                                </span>
+                              )}
+                            </div>
+                          </div>
+
+                          {(r.git_sha || r.case_ids_filter) && (
+                            <div className="mt-1 flex flex-wrap items-center gap-1 text-[10px] text-bea-text-secondary">
+                              {r.git_sha && (
+                                <span className="rounded bg-bea-surface-subtle px-1 py-0.5 font-mono">
+                                  {r.git_sha}
+                                </span>
+                              )}
+                              {r.case_ids_filter && (
+                                <span className="max-w-[140px] truncate rounded bg-bea-surface-subtle px-1 py-0.5 font-mono">
+                                  {r.case_ids_filter}
+                                </span>
+                              )}
+                            </div>
+                          )}
+                        </button>
+
+                        <div className="mt-2 flex items-center justify-between gap-1 border-t border-bea-border/60 pt-1.5">
+                          <button
+                            type="button"
+                            disabled={r.status === "running"}
+                            onClick={() => {
+                              onSelectJobId?.(
+                                isViewingSnapshot ? "" : r.job_id
+                              );
+                              setLogsModalOpen(false);
+                            }}
+                            className={`inline-flex cursor-pointer items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-semibold transition disabled:cursor-not-allowed disabled:opacity-40 ${
+                              isViewingSnapshot
+                                ? "bg-bea-blue text-white"
+                                : "text-bea-blue hover:bg-bea-blue/10"
+                            }`}
+                          >
+                            <History className="size-3 shrink-0" />
+                            <span>
+                              {isViewingSnapshot ? "Viewing" : "View Snapshot"}
+                            </span>
+                          </button>
+
+                          <div className="flex items-center gap-1">
+                            <button
+                              type="button"
+                              disabled={isMutating}
+                              onClick={() => void handleTogglePinRun(r)}
+                              title={
+                                r.pinned
+                                  ? "Unpin run (allow auto-pruning)"
+                                  : "Pin run (exempt from auto-pruning)"
+                              }
+                              aria-label={r.pinned ? "Unpin run" : "Pin run"}
+                              className="btn btn-sm btn-icon btn-ghost h-6 min-h-0 w-6"
+                            >
+                              {r.pinned ? (
+                                <PinOff className="size-3 shrink-0 text-solar-orange" />
+                              ) : (
+                                <Pin className="size-3 shrink-0 text-bea-text-secondary" />
+                              )}
+                            </button>
+                            {r.status !== "running" && (
+                              <button
+                                type="button"
+                                disabled={isMutating}
+                                onClick={() => void handleDeleteRun(r)}
+                                title="Delete historical run"
+                                aria-label="Delete run"
+                                className="btn btn-sm btn-icon btn-ghost h-6 min-h-0 w-6 text-bea-text-secondary hover:text-solar-red"
+                              >
+                                <Trash2 className="size-3 shrink-0" />
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+
+                {/* Log Output */}
+                <div className="col-span-2 flex min-h-0 flex-col bg-neutral-950 p-4 font-mono text-[11px] leading-5 text-neutral-100">
+                  {loadingRunLogs ? (
+                    <div className="py-8 text-center text-neutral-400">
+                      Loading logs from SQLite DB...
+                    </div>
+                  ) : selectedHistoricalRun ? (
+                    <div className="flex-1 overflow-auto">
+                      {selectedHistoricalRun.lines.length > 0 ? (
+                        selectedHistoricalRun.lines.map((ln, idx) => (
+                          <div key={idx} className="whitespace-pre-wrap">
+                            {ln}
+                          </div>
+                        ))
+                      ) : (
+                        <div className="text-neutral-400">
+                          No logs recorded for{" "}
+                          {selectedHistoricalRun.run.job_id}.
+                        </div>
                       )}
                     </div>
-                  </button>
-                ))}
-              </div>
-
-              {/* Log Output */}
-              <div className="col-span-2 flex min-h-0 flex-col bg-neutral-950 p-4 font-mono text-[11px] leading-5 text-neutral-100">
-                {loadingRunLogs ? (
-                  <div className="py-8 text-center text-neutral-400">
-                    Loading logs from SQLite DB...
-                  </div>
-                ) : selectedHistoricalRun ? (
-                  <div className="flex-1 overflow-auto">
-                    {selectedHistoricalRun.lines.length > 0 ? (
-                      selectedHistoricalRun.lines.map((ln, idx) => (
+                  ) : runningLogs.length > 0 ? (
+                    <div className="flex-1 overflow-auto">
+                      {runningLogs.map((ln, idx) => (
                         <div key={idx} className="whitespace-pre-wrap">
                           {ln}
                         </div>
-                      ))
-                    ) : (
-                      <div className="text-neutral-400">
-                        No logs recorded for {selectedHistoricalRun.run.job_id}.
-                      </div>
-                    )}
-                  </div>
-                ) : runningLogs.length > 0 ? (
-                  <div className="flex-1 overflow-auto">
-                    {runningLogs.map((ln, idx) => (
-                      <div key={idx} className="whitespace-pre-wrap">
-                        {ln}
-                      </div>
-                    ))}
-                  </div>
-                ) : (
-                  <div className="py-8 text-center text-neutral-400">
-                    No active eval logs yet. Select a past run on the left or start an Eval Run.
-                  </div>
-                )}
+                      ))}
+                    </div>
+                  ) : (
+                    <div className="py-8 text-center text-neutral-400">
+                      No active eval logs yet. Select a past run on the left or
+                      start an Eval Run.
+                    </div>
+                  )}
+                </div>
               </div>
-            </div>
+            ) : (
+              /* Compare Runs Tab */
+              <div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-bea-canvas/40">
+                <div className="flex flex-wrap items-center gap-3 border-b border-bea-border bg-bea-surface-subtle px-5 py-3">
+                  <div className="flex items-center gap-2 text-xs">
+                    <span className="font-semibold text-bea-text-secondary">
+                      Base:
+                    </span>
+                    <select
+                      aria-label="Base run"
+                      value={compareBaseJobId}
+                      onChange={(e) => setCompareBaseJobId(e.target.value)}
+                      className="input input-sm w-48 font-mono text-xs"
+                    >
+                      <option value="">Select base run...</option>
+                      {(overview?.runs || [])
+                        .filter((r) => r.status !== "running")
+                        .map((r) => (
+                          <option key={r.job_id} value={r.job_id}>
+                            {r.job_id} ({r.runs_requested ?? 1}x ·{" "}
+                            {r.summary?.score_pct ?? "—"}%)
+                          </option>
+                        ))}
+                    </select>
+                  </div>
+
+                  <div className="flex items-center gap-2 text-xs">
+                    <span className="font-semibold text-bea-text-secondary">
+                      Target:
+                    </span>
+                    <select
+                      aria-label="Target run"
+                      value={compareTargetJobId}
+                      onChange={(e) => setCompareTargetJobId(e.target.value)}
+                      className="input input-sm w-48 font-mono text-xs"
+                    >
+                      <option value="">Select target run...</option>
+                      {(overview?.runs || [])
+                        .filter((r) => r.status !== "running")
+                        .map((r) => (
+                          <option key={r.job_id} value={r.job_id}>
+                            {r.job_id} ({r.runs_requested ?? 1}x ·{" "}
+                            {r.summary?.score_pct ?? "—"}%)
+                          </option>
+                        ))}
+                    </select>
+                  </div>
+
+                  <button
+                    type="button"
+                    disabled={
+                      compareLoading ||
+                      !compareBaseJobId ||
+                      !compareTargetJobId ||
+                      compareBaseJobId === compareTargetJobId
+                    }
+                    onClick={() =>
+                      void handleCompareRuns(
+                        compareBaseJobId,
+                        compareTargetJobId
+                      )
+                    }
+                    className="btn btn-sm btn-solar"
+                  >
+                    <GitCompare className="size-3.5 shrink-0" />
+                    <span>{compareLoading ? "Comparing..." : "Compare"}</span>
+                  </button>
+                </div>
+
+                <div className="flex-1 space-y-4 overflow-y-auto p-5">
+                  {compareError && (
+                    <div className="alert border-solar-red/40 bg-bea-coral/20 text-xs text-bea-burgundy">
+                      {compareError}
+                    </div>
+                  )}
+
+                  {!compareResult ? (
+                    <div className="card border-dashed p-6 text-center text-xs text-bea-text-secondary">
+                      {(overview?.runs || []).filter(
+                        (r) => r.status !== "running"
+                      ).length < 2
+                        ? "Run the eval suite at least twice to compare historical snapshots."
+                        : "Select a Base and Target run above and click Compare to inspect regressions and improvements."}
+                    </div>
+                  ) : (
+                    <>
+                      <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+                        <div className="card p-3">
+                          <div className="text-[11px] font-semibold text-bea-text-secondary uppercase">
+                            Score Delta
+                          </div>
+                          <div
+                            className={`mt-1 font-mono text-xl font-extrabold tabular-nums ${
+                              compareResult.score_delta_pct > 0
+                                ? "text-bea-teal"
+                                : compareResult.score_delta_pct < 0
+                                ? "text-solar-red"
+                                : "text-bea-text-strong"
+                            }`}
+                          >
+                            {compareResult.score_delta_pct > 0 ? "+" : ""}
+                            {compareResult.score_delta_pct}%
+                          </div>
+                          <div className="mt-0.5 font-mono text-[11px] text-bea-text-secondary">
+                            {compareResult.base_run.summary?.score_pct ?? "—"}% →{" "}
+                            {compareResult.target_run.summary?.score_pct ?? "—"}%
+                          </div>
+                        </div>
+
+                        <div className="card p-3">
+                          <div className="text-[11px] font-semibold text-bea-text-secondary uppercase">
+                            Regressions
+                          </div>
+                          <div className="mt-1 font-mono text-xl font-extrabold text-solar-red tabular-nums">
+                            {compareResult.regressions.length}
+                          </div>
+                        </div>
+
+                        <div className="card p-3">
+                          <div className="text-[11px] font-semibold text-bea-text-secondary uppercase">
+                            Improvements
+                          </div>
+                          <div className="mt-1 font-mono text-xl font-extrabold text-bea-teal tabular-nums">
+                            {compareResult.improvements.length}
+                          </div>
+                        </div>
+
+                        <div className="card p-3">
+                          <div className="text-[11px] font-semibold text-bea-text-secondary uppercase">
+                            Unchanged
+                          </div>
+                          <div className="mt-1 font-mono text-xl font-extrabold text-bea-text-strong tabular-nums">
+                            {compareResult.unchanged_count}
+                          </div>
+                        </div>
+                      </div>
+
+                      {compareResult.regressions.length > 0 && (
+                        <div className="space-y-2">
+                          <h4 className="text-xs font-bold tracking-wide text-solar-red uppercase">
+                            Regressions ({compareResult.regressions.length})
+                          </h4>
+                          <div className="divide-y divide-bea-border rounded-xl border border-solar-red/30 bg-bea-card">
+                            {compareResult.regressions.map((d) => (
+                              <button
+                                key={d.case_id}
+                                type="button"
+                                onClick={() => {
+                                  setSelectedCaseId(d.case_id);
+                                  setLogsModalOpen(false);
+                                }}
+                                className="flex w-full cursor-pointer items-center justify-between gap-3 px-4 py-2.5 text-left text-xs hover:bg-bea-surface-subtle"
+                              >
+                                <span className="font-mono font-bold text-bea-text-strong">
+                                  {d.case_id}
+                                </span>
+                                <span className="font-mono text-bea-text-secondary">
+                                  {d.base_status || "PENDING"} (
+                                  {d.base_score ?? "—"}) →{" "}
+                                  <span className="font-bold text-solar-red">
+                                    {d.target_status || "PENDING"} (
+                                    {d.target_score ?? "—"})
+                                  </span>
+                                </span>
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+
+                      {compareResult.improvements.length > 0 && (
+                        <div className="space-y-2">
+                          <h4 className="text-xs font-bold tracking-wide text-bea-teal uppercase">
+                            Improvements ({compareResult.improvements.length})
+                          </h4>
+                          <div className="divide-y divide-bea-border rounded-xl border border-bea-emerald/30 bg-bea-card">
+                            {compareResult.improvements.map((d) => (
+                              <button
+                                key={d.case_id}
+                                type="button"
+                                onClick={() => {
+                                  setSelectedCaseId(d.case_id);
+                                  setLogsModalOpen(false);
+                                }}
+                                className="flex w-full cursor-pointer items-center justify-between gap-3 px-4 py-2.5 text-left text-xs hover:bg-bea-surface-subtle"
+                              >
+                                <span className="font-mono font-bold text-bea-text-strong">
+                                  {d.case_id}
+                                </span>
+                                <span className="font-mono text-bea-text-secondary">
+                                  {d.base_status || "PENDING"} (
+                                  {d.base_score ?? "—"}) →{" "}
+                                  <span className="font-bold text-bea-teal">
+                                    {d.target_status || "PENDING"} (
+                                    {d.target_score ?? "—"})
+                                  </span>
+                                </span>
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+                    </>
+                  )}
+                </div>
+              </div>
+            )}
           </div>
         </div>
       )}

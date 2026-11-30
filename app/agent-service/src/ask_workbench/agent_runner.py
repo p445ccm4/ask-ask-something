@@ -23,7 +23,7 @@ from ag_workbench.runner import (
 from .ask_workbench_db import VALID_ENVS, EnvName
 from .config import SKILLS_ROOT
 from .deploy_service import compare_envs as _compare_envs
-from .uat_service import EvalRunRequest, EvalService
+from .eval_service import EvalRunRequest, EvalService
 from .workspaces import (
     ProjectEntry,
     ProjectRegistry,
@@ -157,9 +157,9 @@ def build_system_instructions(
         f"{mode_note}\n"
         f"{env_section}\n"
         "SQLITE EVAL SSOT & ZERO TARGET-REPO POLLUTION RULE:\n"
-        "- ALL Eval Suites, Eval Cases, Judge Rubrics, Endpoint Configs, Run Results, and Logs are stored centrally in the workbench SQLite database (Single Source of Truth) — NOT in `<repo>/scripts/uat/`.\n"
+        "- ALL Eval Suites, Eval Cases, Judge Rubrics, Endpoint Configs, Run History, Iterations, and Logs are stored centrally in the workbench SQLite database (Single Source of Truth) — NOT in `<repo>/scripts/uat/`.\n"
         "- NEVER create, update, or commit `scripts/uat/*`, `.json`, `.csv`, or `.xlsx` eval files inside any target agent repository.\n"
-        "- Always use the DB-backed Eval host tools (`list_eval_suites`, `get_eval_summary`, `query_eval_cases`, `get_eval_case_detail`, `create_or_update_eval_suite`, `upsert_eval_cases`, `import_xlsx_suite`, `run_eval_check`) instead of shelling out to `run_uat_batch.py` or writing JSON files.\n\n"
+        "- Always use the DB-backed Eval host tools (`list_eval_suites`, `get_eval_summary`, `query_eval_cases`, `get_eval_case_detail`, `create_or_update_eval_suite`, `upsert_eval_cases`, `import_xlsx_suite`, `run_eval_check`) instead of shelling out to scripts or writing JSON files.\n\n"
         "ARCHITECTURE & TOOL BOUNDARIES:\n"
         "- Built-in file tools (`view_file`, `search_directory`, `find_file`, `list_directory`, `edit_file`, `create_file`) "
         "and `run_command` are strictly scoped to the configured project workspace root(s).\n"
@@ -167,7 +167,7 @@ def build_system_instructions(
         f"- For interactive HTML widgets/mockups, follow the `generative_ui` skill (save self-contained `.html` files under `{AG_ARTIFACTS_DIR_NAME}/` and embed compact widgets via `<agent-embed src=\"{AG_ARTIFACTS_DIR_NAME}/widget.html\"></agent-embed>` or link larger dashboards with standard markdown links).\n"
         "- When `search_web` is enabled, use it to look up up-to-date external documentation, releases, or references when needed.\n"
         "- Follow the `ask-ask-something` debugging discipline: inspect actual vs expected answer/behavior & retrieved sources (`get_eval_case_detail`) -> "
-        "inspect prompts/RAG/service code -> make targeted fixes -> verify with targeted `run_eval_check(case_ids=...)` and `runs=5` stability check -> "
+        "inspect prompts/RAG/service code -> make targeted fixes -> verify with targeted `run_eval_check(case_ids=...)` and multi-run stability check (`runs=N`, e.g. 5 or 10) -> "
         "remind/run full regression (`run_eval_check(case_ids='')`).\n"
         "- NEVER attempt `git push`. When fixes are verified, summarize the git diff and tell the user they can use Deploy / Promote in the header."
     )
@@ -211,8 +211,9 @@ def build_host_tools(
     async def get_eval_summary(
         env: EnvName | None = None,
         suite_id: str | None = None,
+        job_id: str | None = None,
     ) -> dict[str, Any]:
-        """Return overall Eval score, FAIL/PARTIAL case list, endpoint config, and rubric preview from SQLite."""
+        """Return overall Eval score, FAIL/PARTIAL case list, multi-run stats, endpoint config, and rubric preview from SQLite (latest or historical job_id)."""
         proj = _current_project()
         target_env = env or proj.active_env
         try:
@@ -220,6 +221,7 @@ def build_host_tools(
                 proj,
                 env=target_env,
                 suite_id=suite_id,
+                job_id=job_id,
                 status="ALL",
                 limit=50,
                 offset=0,
@@ -232,6 +234,7 @@ def build_host_tools(
                     proj,
                     env=target_env,
                     suite_id=active_suite["id"],
+                    job_id=job_id,
                     status="FAIL",
                     limit=50,
                 )
@@ -239,6 +242,7 @@ def build_host_tools(
                     proj,
                     env=target_env,
                     suite_id=active_suite["id"],
+                    job_id=job_id,
                     status="PARTIAL",
                     limit=50,
                 )
@@ -256,6 +260,7 @@ def build_host_tools(
                 "env": target_env,
                 "suites_total": overview["suites_total"],
                 "active_suite": active_suite,
+                "selected_job_id": overview.get("selected_job_id"),
                 "has_config": overview["has_config"],
                 "has_questions": overview["has_questions"],
                 "has_results": overview["has_results"],
@@ -269,6 +274,7 @@ def build_host_tools(
     async def query_eval_cases(
         env: EnvName | None = None,
         suite_id: str | None = None,
+        job_id: str | None = None,
         status: str = "ALL",
         turn_filter: str = "ALL",
         search: str = "",
@@ -276,7 +282,7 @@ def build_host_tools(
         limit: int = 50,
         offset: int = 0,
     ) -> dict[str, Any]:
-        """Search/filter paginated eval cases in SQLite by status (ALL, or comma-separated PASS/PARTIAL/FAIL/PENDING), turn_filter (ALL/SINGLE/MULTI), or search keyword."""
+        """Search/filter paginated eval cases in SQLite by status (ALL, or comma-separated PASS/PARTIAL/FAIL/PENDING), turn_filter (ALL/SINGLE/MULTI), optional historical job_id, or search keyword."""
         proj = _current_project()
         target_env = env or proj.active_env
         try:
@@ -284,6 +290,7 @@ def build_host_tools(
                 proj,
                 env=target_env,
                 suite_id=suite_id,
+                job_id=job_id,
                 status=status,
                 turn_filter=turn_filter,
                 search=search,
@@ -300,13 +307,14 @@ def build_host_tools(
         case_id: str,
         env: EnvName | None = None,
         suite_id: str | None = None,
+        job_id: str | None = None,
     ) -> dict[str, Any]:
-        """Fetch full turn questions, expected answers/behaviors, actual answers, retrieved sources, and judge reviews for an eval case ID (e.g. 'Q4')."""
+        """Fetch full turn questions, expected answers/behaviors, actual answers, retrieved sources, judge reviews, and multi-run iterations for an eval case ID (e.g. 'Q4')."""
         proj = _current_project()
         target_env = env or proj.active_env
         try:
             return eval_service.get_case_detail(
-                proj, case_id, env=target_env, suite_id=suite_id
+                proj, case_id, env=target_env, suite_id=suite_id, job_id=job_id
             )
         except (ValueError, FileNotFoundError, KeyError) as exc:
             return {"error": str(exc), "env": target_env, "case_id": case_id}

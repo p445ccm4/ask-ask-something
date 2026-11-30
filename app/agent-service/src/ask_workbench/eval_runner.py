@@ -1,30 +1,33 @@
 #!/usr/bin/env python3
 """
-run_uat_batch.py - Generic multi-turn concurrent UAT batch runner with LLM-as-a-Judge.
+eval_runner.py - Generic multi-turn concurrent Eval batch runner with LLM-as-a-Judge.
 
-Executes single-turn or multi-turn test cases against any HTTP/SSE AI agent endpoint
-concurrently across conversations, evaluates each turn with Gemini LLM-as-a-Judge
-(using a generic core rubric plus an optional domain rubric file), and writes
-structured JSON results.
+Executes single-turn or multi-turn test cases across arbitrary N runs (1x, 5x, 10x, ...)
+against any HTTP/SSE AI agent endpoint concurrently, evaluates each turn with Gemini
+LLM-as-a-Judge (core rubric + optional suite domain rubric), and persists every
+(job_id, run_index, case_id) iteration directly into AskWorkbenchDB (or legacy JSON).
 """
 
 from __future__ import annotations
 
 import argparse
 import asyncio
+from collections.abc import Awaitable, Callable
 import importlib.util
 import json
 import os
+from pathlib import Path
 import random
 import socket
-import sqlite3
+import statistics
 import subprocess
 import sys
 import time
-from pathlib import Path
 from typing import Any
 
 import httpx
+
+from .ask_workbench_db import AskWorkbenchDB, _EVALUATED_STATUSES
 
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(line_buffering=True)
@@ -85,6 +88,42 @@ _auth_env_synced: bool = False
 _judge_client: Any = None
 _judge_client_created_at: float = 0.0
 _JUDGE_CLIENT_TTL_SECONDS = 600.0
+_token_lock: asyncio.Lock | None = None
+_judge_lock: asyncio.Lock | None = None
+
+
+def _get_token_lock() -> asyncio.Lock:
+    global _token_lock
+    if _token_lock is None:
+        _token_lock = asyncio.Lock()
+    return _token_lock
+
+
+def _get_judge_lock() -> asyncio.Lock:
+    global _judge_lock
+    if _judge_lock is None:
+        _judge_lock = asyncio.Lock()
+    return _judge_lock
+
+
+class _RateLimiter:
+    """Lightweight async RPS pacer when max requests/sec is explicitly configured."""
+
+    def __init__(self, rps: float) -> None:
+        self._min_interval = 1.0 / rps if rps > 0 else 0.0
+        self._lock = asyncio.Lock()
+        self._next_allowed = 0.0
+
+    async def acquire(self) -> None:
+        if self._min_interval <= 0:
+            return
+        async with self._lock:
+            now = time.monotonic()
+            wait_s = self._next_allowed - now
+            if wait_s > 0:
+                await asyncio.sleep(wait_s)
+                now = time.monotonic()
+            self._next_allowed = max(now, self._next_allowed) + self._min_interval
 
 
 def _extract_path(obj: Any, path: str | None) -> Any:
@@ -323,6 +362,29 @@ def _build_auth_headers(
     raise ValueError(f"Unsupported auth mode: {mode}")
 
 
+async def _build_auth_headers_async(
+    auth_cfg: dict[str, Any],
+    explicit_token: str | None = None,
+    force_refresh: bool = False,
+) -> dict[str, str]:
+    """Non-blocking, stampede-safe wrapper around `_build_auth_headers`."""
+    mode = str(auth_cfg.get("mode") or "none").lower()
+    if mode != "gcloud-id-token":
+        return _build_auth_headers(auth_cfg, explicit_token=explicit_token, force_refresh=force_refresh)
+
+    now = time.time()
+    if not force_refresh and not explicit_token and _cached_token and (now - _token_timestamp) < _TOKEN_TTL_SECONDS:
+        return {"Authorization": f"bearer {_cached_token}"}
+
+    async with _get_token_lock():
+        return await asyncio.to_thread(
+            _build_auth_headers,
+            auth_cfg,
+            explicit_token,
+            force_refresh,
+        )
+
+
 def _detect_gcp_project() -> str | None:
     """Detect default GCP project ID from environment or gcloud config."""
     for env_key in ("GOOGLE_CLOUD_PROJECT", "GCLOUD_PROJECT", "GCP_PROJECT"):
@@ -382,13 +444,22 @@ def _get_judge_client(judge_cfg: dict[str, Any]) -> Any:
     return _judge_client
 
 
+async def _get_judge_client_async(judge_cfg: dict[str, Any]) -> Any:
+    """Non-blocking, lock-protected judge client acquisition."""
+    now = time.time()
+    if _judge_client is not None and (now - _judge_client_created_at) <= _JUDGE_CLIENT_TTL_SECONDS:
+        return _judge_client
+    async with _get_judge_lock():
+        return await asyncio.to_thread(_get_judge_client, judge_cfg)
+
+
 def _load_adapter(adapter_path: Path | None) -> Any:
     """Dynamically load an optional Python adapter module for bespoke agent APIs."""
     if not adapter_path:
         return None
     if not adapter_path.is_file():
         raise FileNotFoundError(f"Adapter file not found: {adapter_path}")
-    spec = importlib.util.spec_from_file_location("uat_custom_adapter", str(adapter_path))
+    spec = importlib.util.spec_from_file_location("eval_custom_adapter", str(adapter_path))
     if spec is None or spec.loader is None:
         raise RuntimeError(f"Failed to load adapter module from {adapter_path}")
     mod = importlib.util.module_from_spec(spec)
@@ -472,6 +543,18 @@ def _parse_json_payload(
     return stream_error
 
 
+def _parse_retry_after(headers: httpx.Headers | None) -> float | None:
+    if not headers:
+        return None
+    raw = headers.get("Retry-After")
+    if not raw:
+        return None
+    try:
+        return max(0.5, min(60.0, float(raw.strip())))
+    except ValueError:
+        return None
+
+
 async def execute_turn(
     history_turns: list[dict[str, str]],
     question: str,
@@ -480,6 +563,7 @@ async def execute_turn(
     explicit_token: str | None = None,
     adapter: Any = None,
     max_retries: int = 8,
+    rate_limiter: _RateLimiter | None = None,
 ) -> dict[str, Any]:
     """Execute one conversation turn against the configured agent endpoint with retries."""
     endpoint_url = str(config["endpoint"])
@@ -495,20 +579,27 @@ async def execute_turn(
         answer_parts: list[str] = []
         sources: list[Any] = []
         stream_error: str | None = None
+        retry_after_s: float | None = None
 
         try:
+            if rate_limiter is not None:
+                await rate_limiter.acquire()
             headers = {"Content-Type": "application/json"}
-            headers.update(_build_auth_headers(auth_cfg, explicit_token=explicit_token))
+            headers.update(
+                await _build_auth_headers_async(auth_cfg, explicit_token=explicit_token)
+            )
             if isinstance(extra_headers, dict):
                 headers.update({str(k): str(v) for k, v in extra_headers.items()})
 
             if resp_mode == "json":
                 response = await client.post(endpoint_url, headers=headers, json=request_body)
                 if response.status_code == 401 and auth_cfg.get("mode") == "gcloud-id-token" and not explicit_token:
-                    _build_auth_headers(auth_cfg, explicit_token=None, force_refresh=True)
+                    await _build_auth_headers_async(auth_cfg, explicit_token=None, force_refresh=True)
                     if attempt < max_retries - 1:
                         await asyncio.sleep(2.0 * (attempt + 1))
                         continue
+                if response.status_code == 429:
+                    retry_after_s = _parse_retry_after(response.headers)
                 if response.status_code != 200:
                     stream_error = f"HTTP {response.status_code}: {response.text.strip()}"
                 else:
@@ -522,10 +613,12 @@ async def execute_turn(
                     "POST", endpoint_url, headers=headers, json=request_body
                 ) as response:
                     if response.status_code == 401 and auth_cfg.get("mode") == "gcloud-id-token" and not explicit_token:
-                        _build_auth_headers(auth_cfg, explicit_token=None, force_refresh=True)
+                        await _build_auth_headers_async(auth_cfg, explicit_token=None, force_refresh=True)
                         if attempt < max_retries - 1:
                             await asyncio.sleep(2.0 * (attempt + 1))
                             continue
+                    if response.status_code == 429:
+                        retry_after_s = _parse_retry_after(response.headers)
                     if response.status_code != 200:
                         err_body = (await response.aread()).decode("utf-8", errors="replace")
                         stream_error = f"HTTP {response.status_code}: {err_body.strip()}"
@@ -561,7 +654,10 @@ async def execute_turn(
             and any(marker in stream_error for marker in RETRYABLE_ERROR_MARKERS)
             and attempt < max_retries - 1
         ):
-            await asyncio.sleep(min(45.0, 4.0 * (attempt + 1) + random.uniform(1.0, 4.0)))
+            backoff = min(45.0, 4.0 * (attempt + 1) + random.uniform(1.0, 4.0))
+            if retry_after_s is not None:
+                backoff = max(backoff, retry_after_s)
+            await asyncio.sleep(backoff)
             continue
 
         raw_response: dict[str, Any] = {
@@ -610,19 +706,23 @@ def _normalize_item_turns(item: dict[str, Any]) -> list[dict[str, str]]:
     return normalized
 
 
+def _get_turn_review(turn_rec: dict[str, Any]) -> dict[str, Any]:
+    return turn_rec.get("eval_review") or turn_rec.get("uat_review") or {}
+
+
 def _aggregate_conversation_review(
     turn_records: list[dict[str, Any]],
     evaluate: bool = True,
 ) -> dict[str, Any]:
-    """Aggregate per-turn uat_review objects into a conversation-level summary."""
+    """Aggregate per-turn eval_review objects into a conversation-level summary."""
     if not evaluate or not turn_records:
         return {"status": "PENDING_REVIEW", "score": 0.0, "comment": ""}
 
     statuses = [
-        str((t.get("uat_review") or {}).get("status", "PENDING_REVIEW")).upper()
+        str(_get_turn_review(t).get("status", "PENDING_REVIEW")).upper()
         for t in turn_records
     ]
-    scores = [float((t.get("uat_review") or {}).get("score", 0.0)) for t in turn_records]
+    scores = [float(_get_turn_review(t).get("score", 0.0)) for t in turn_records]
     avg_score = round(sum(scores) / len(scores), 2) if scores else 0.0
     total_turns = len(turn_records)
     pass_turns = sum(1 for s in statuses if s == "PASS")
@@ -637,9 +737,9 @@ def _aggregate_conversation_review(
     for target_status in ("FAIL", "PARTIAL"):
         if any(s == target_status for s in statuses):
             notes = [
-                f"Turn {t.get('turn', idx)}: {(t.get('uat_review') or {}).get('comment', target_status)}"
+                f"Turn {t.get('turn', idx)}: {_get_turn_review(t).get('comment', target_status)}"
                 for idx, t in enumerate(turn_records, 1)
-                if str((t.get("uat_review") or {}).get("status", "")).upper() == target_status
+                if str(_get_turn_review(t).get("status", "")).upper() == target_status
             ]
             return {
                 "status": target_status,
@@ -657,8 +757,10 @@ async def evaluate_turn_result(
     judge_cfg: dict[str, Any],
     domain_rubric: str = "",
     max_retries: int = 8,
+    judge_semaphore: asyncio.Semaphore | None = None,
+    judge_rate_limiter: _RateLimiter | None = None,
 ) -> dict[str, Any]:
-    """Evaluate a single UAT turn using Gemini LLM-as-a-Judge with structured JSON output."""
+    """Evaluate a single Eval turn using Gemini LLM-as-a-Judge with structured JSON output."""
     raw_resp = record.get("raw_response") or {}
     exec_err = record.get("error") or raw_resp.get("error")
     if exec_err:
@@ -672,7 +774,7 @@ async def evaluate_turn_result(
 
     from google.genai import types  # type: ignore
 
-    client = _get_judge_client(judge_cfg)
+    client = await _get_judge_client_async(judge_cfg)
     judge_model = str(judge_cfg.get("model") or DEFAULT_JUDGE_MODEL)
 
     sources = raw_resp.get("sources") or []
@@ -710,10 +812,10 @@ async def evaluate_turn_result(
         else json.dumps({"streamed_sources": sources}, ensure_ascii=False)
     )
 
-    eval_prompt = f"""You are a strict UAT QA Evaluator for {agent_name}.
-Evaluate the following UAT conversation turn by comparing `actual_answer` (and its citations/grounding) against `expected_answer` and `expected_behavior`, taking into account any prior conversation history.
+    eval_prompt = f"""You are a strict Eval QA Evaluator for {agent_name}.
+Evaluate the following Eval conversation turn by comparing `actual_answer` (and its citations/grounding) against `expected_answer` and `expected_behavior`, taking into account any prior conversation history.
 
-{history_block}### Current UAT Turn to Evaluate
+{history_block}### Current Eval Turn to Evaluate
 - **ID**: {record.get("id")}
 - **Turn**: {record.get("turn", 1)}
 - **Question**: {record.get("question")}
@@ -752,26 +854,35 @@ Return a JSON object with keys: `status` ("PASS", "PARTIAL", or "FAIL"), `score`
 
     score_map = {"PASS": 1.0, "PARTIAL": 0.5, "FAIL": 0.0}
     last_err = ""
+
+    async def _call_judge() -> dict[str, Any]:
+        if judge_rate_limiter is not None:
+            await judge_rate_limiter.acquire()
+        resp = await client.aio.models.generate_content(
+            model=judge_model,
+            contents=eval_prompt,
+            config=types.GenerateContentConfig(
+                response_mime_type="application/json",
+                response_schema=response_schema,
+                temperature=0.0,
+            ),
+        )
+        parsed = json.loads(resp.text or "{}")
+        status = str(parsed.get("status", "FAIL")).upper()
+        return {
+            "status": status,
+            "score": score_map.get(status, 0.0),
+            "behavior_check": str(parsed.get("behavior_check", "")),
+            "answer_check": str(parsed.get("answer_check", "")),
+            "comment": str(parsed.get("comment", "")),
+        }
+
     for attempt in range(max_retries):
         try:
-            resp = await client.aio.models.generate_content(
-                model=judge_model,
-                contents=eval_prompt,
-                config=types.GenerateContentConfig(
-                    response_mime_type="application/json",
-                    response_schema=response_schema,
-                    temperature=0.0,
-                ),
-            )
-            parsed = json.loads(resp.text or "{}")
-            status = str(parsed.get("status", "FAIL")).upper()
-            return {
-                "status": status,
-                "score": score_map.get(status, 0.0),
-                "behavior_check": str(parsed.get("behavior_check", "")),
-                "answer_check": str(parsed.get("answer_check", "")),
-                "comment": str(parsed.get("comment", "")),
-            }
+            if judge_semaphore is not None:
+                async with judge_semaphore:
+                    return await _call_judge()
+            return await _call_judge()
         except Exception as exc:
             last_err = str(exc) or exc.__class__.__name__
             if any(m in last_err for m in RETRYABLE_ERROR_MARKERS) and attempt < max_retries - 1:
@@ -786,108 +897,6 @@ Return a JSON object with keys: `status` ("PASS", "PARTIAL", or "FAIL"), `score`
         "answer_check": "FAIL - Evaluation did not complete.",
         "comment": f"LLM-as-a-Judge error: {last_err}",
     }
-
-
-def _open_eval_db(db_path: Path) -> sqlite3.Connection:
-    conn = sqlite3.connect(str(db_path), timeout=10.0)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL;")
-    conn.execute("PRAGMA synchronous=NORMAL;")
-    conn.execute("PRAGMA foreign_keys=ON;")
-    conn.execute("PRAGMA busy_timeout=5000;")
-    return conn
-
-
-def _load_db_suite_inputs(
-    db_path: Path, suite_id: str
-) -> tuple[list[dict[str, Any]], dict[str, dict[int, dict[str, Any]]]]:
-    """Load eval cases and prior latest turn results from SQLite DB."""
-    conn = _open_eval_db(db_path)
-    try:
-        case_rows = conn.execute(
-            """
-            SELECT case_id, turns_json
-            FROM eval_cases
-            WHERE suite_id = ?
-            ORDER BY sort_order ASC, case_id ASC
-            """,
-            (suite_id,),
-        ).fetchall()
-        questions: list[dict[str, Any]] = []
-        for row in case_rows:
-            turns = json.loads(row["turns_json"] or "[]")
-            questions.append({"id": row["case_id"], "turns": turns})
-
-        cached: dict[str, dict[int, dict[str, Any]]] = {}
-        res_rows = conn.execute(
-            "SELECT case_id, result_json FROM eval_latest_results WHERE suite_id = ?",
-            (suite_id,),
-        ).fetchall()
-        for row in res_rows:
-            try:
-                rec = json.loads(row["result_json"] or "{}")
-            except json.JSONDecodeError:
-                continue
-            t_map = {
-                int(tr["turn"]): tr
-                for tr in (rec.get("turns") or [])
-                if isinstance(tr, dict) and isinstance(tr.get("turn"), int)
-            }
-            if t_map:
-                cached[str(row["case_id"])] = t_map
-        return questions, cached
-    finally:
-        conn.close()
-
-
-def _write_case_result_db(
-    db_path: Path,
-    suite_id: str,
-    job_id: str | None,
-    record: dict[str, Any],
-) -> None:
-    """Incrementally persist a single finished case result into SQLite in O(1)."""
-    now = time.time()
-    cid = str(record.get("id") or "")
-    rev = record.get("uat_review") or {}
-    status = str(rev.get("status") or "PENDING_REVIEW").upper()
-    score = float(rev.get("score") or 0.0)
-    comment = str(rev.get("comment") or "")
-    res_json = json.dumps(record, ensure_ascii=False)
-
-    conn = _open_eval_db(db_path)
-    try:
-        if job_id:
-            conn.execute(
-                """
-                INSERT INTO eval_run_results(job_id, suite_id, case_id, status, score, comment, result_json, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(job_id, case_id) DO UPDATE SET
-                    status = excluded.status,
-                    score = excluded.score,
-                    comment = excluded.comment,
-                    result_json = excluded.result_json,
-                    updated_at = excluded.updated_at
-                """,
-                (job_id, suite_id, cid, status, score, comment, res_json, now),
-            )
-        conn.execute(
-            """
-            INSERT INTO eval_latest_results(suite_id, case_id, job_id, status, score, comment, result_json, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(suite_id, case_id) DO UPDATE SET
-                job_id = COALESCE(excluded.job_id, eval_latest_results.job_id),
-                status = excluded.status,
-                score = excluded.score,
-                comment = excluded.comment,
-                result_json = excluded.result_json,
-                updated_at = excluded.updated_at
-            """,
-            (suite_id, cid, job_id, status, score, comment, res_json, now),
-        )
-        conn.commit()
-    finally:
-        conn.close()
 
 
 def _load_cached_turns(
@@ -919,9 +928,96 @@ def _load_cached_turns(
     return cached
 
 
-async def run_batch(
-    input_path: Path | None,
-    output_path: Path | None,
+def load_suite_eval_config(
+    db: AskWorkbenchDB | None = None,
+    *,
+    db_path: Path | None = None,
+    suite_id: str | None = None,
+    config_path: Path | None = None,
+    rubric_path: Path | None = None,
+    overrides: dict[str, Any] | None = None,
+) -> tuple[dict[str, Any], str]:
+    """Build normalized runner config and domain rubric from AskWorkbenchDB or JSON file."""
+    cfg: dict[str, Any] = {
+        "agent_name": "AI Agent",
+        "endpoint": "",
+        "auth": {"mode": "none"},
+        "request": {"format": "gemini-contents"},
+        "response": {"mode": "sse", "text_field": "text", "sources_field": "sources", "error_field": "error"},
+        "judge": {"backend": "auto", "model": DEFAULT_JUDGE_MODEL, "location": DEFAULT_JUDGE_LOCATION},
+        "concurrency": DEFAULT_CONCURRENCY,
+        "timeout_seconds": DEFAULT_TIMEOUT_SECONDS,
+    }
+    config_dir = Path.cwd()
+    domain_rubric = ""
+
+    resolved_db = db or (AskWorkbenchDB(db_path) if (db_path and suite_id) else None)
+    if resolved_db and suite_id:
+        suite = resolved_db.get_suite(suite_id)
+        user_cfg = suite.get("config") or {}
+        if isinstance(user_cfg, dict):
+            for key, val in user_cfg.items():
+                if isinstance(val, dict) and isinstance(cfg.get(key), dict):
+                    cfg[key].update(val)
+                else:
+                    cfg[key] = val
+        if not cfg.get("agent_name") or cfg["agent_name"] == "AI Agent":
+            cfg["agent_name"] = suite.get("name") or "AI Agent"
+        domain_rubric = str(suite.get("rubric_md") or "")
+    elif config_path:
+        if not config_path.is_file():
+            raise FileNotFoundError(f"Config file not found: {config_path}")
+        config_dir = config_path.resolve().parent
+        user_cfg = json.loads(config_path.read_text(encoding="utf-8"))
+        for key, val in user_cfg.items():
+            if isinstance(val, dict) and isinstance(cfg.get(key), dict):
+                cfg[key].update(val)
+            else:
+                cfg[key] = val
+
+    if overrides:
+        for k, v in overrides.items():
+            if v is None:
+                continue
+            if k in ("auth_mode",):
+                cfg["auth"]["mode"] = v
+            elif k in ("gcloud_account",):
+                cfg["auth"]["gcloud_account"] = v
+            elif k in ("request_format",):
+                cfg["request"]["format"] = v
+            elif k in ("response_mode",):
+                cfg["response"]["mode"] = v
+            elif k in ("project_id",):
+                cfg["judge"]["project_id"] = v
+            elif k in ("judge_location",):
+                cfg["judge"]["location"] = v
+            elif k in ("judge_model",):
+                cfg["judge"]["model"] = v
+            else:
+                cfg[k] = v
+
+    if not cfg.get("endpoint"):
+        raise ValueError("Missing endpoint URL. Configure 'endpoint' on the Eval Suite or pass --endpoint.")
+
+    eff_rubric = rubric_path
+    if not eff_rubric and cfg["judge"].get("rubric_file"):
+        rp = Path(cfg["judge"]["rubric_file"])
+        cand = rp if rp.is_absolute() else (config_dir / rp)
+        if cand.is_file():
+            eff_rubric = cand
+
+    if eff_rubric:
+        if not eff_rubric.is_file():
+            raise FileNotFoundError(f"Rubric file not found: {eff_rubric}")
+        domain_rubric = eff_rubric.read_text(encoding="utf-8")
+
+    return cfg, domain_rubric
+
+
+async def run_eval_batch(
+    *,
+    input_path: Path | None = None,
+    output_path: Path | None = None,
     config: dict[str, Any],
     explicit_token: str | None = None,
     filter_id: str | None = None,
@@ -931,14 +1027,30 @@ async def run_batch(
     target_turn: int | None = None,
     from_results: Path | None = None,
     adapter: Any = None,
-    *,
+    runs: int = 1,
+    db: AskWorkbenchDB | None = None,
     db_path: Path | None = None,
     suite_id: str | None = None,
     job_id: str | None = None,
+    log_callback: Callable[[str], None] | None = None,
+    on_case_complete: Callable[[int, dict[str, Any]], Awaitable[None] | None] | None = None,
 ) -> list[dict[str, Any]]:
-    """Run all filtered eval conversations concurrently and write results to SQLite DB or JSON."""
-    if db_path and suite_id:
-        questions_data, db_cached = _load_db_suite_inputs(db_path, suite_id)
+    """Run all filtered eval conversations across arbitrary N runs concurrently and persist results."""
+
+    def _emit(msg: str) -> None:
+        if log_callback is not None:
+            log_callback(msg)
+        else:
+            print(msg)
+
+    total_runs = max(1, int(runs))
+    resolved_db = db or (AskWorkbenchDB(db_path) if (db_path and suite_id) else None)
+
+    if resolved_db and suite_id:
+        _, _, _, questions_data, db_cached = await asyncio.to_thread(
+            resolved_db.load_runner_inputs, suite_id
+        )
+        # Only snapshot pre-run turns for explicit --turn N replay
         cached_turns_by_id = db_cached if (target_turn is not None and target_turn > 1) else {}
     else:
         if not input_path or not input_path.is_file():
@@ -956,61 +1068,78 @@ async def run_batch(
         questions_data = questions_data[:limit]
 
     # Validate auth and judge client upfront before launching concurrent workers
-    _build_auth_headers(config.get("auth") or {}, explicit_token=explicit_token)
+    await _build_auth_headers_async(config.get("auth") or {}, explicit_token=explicit_token)
     judge_cfg = config.get("judge") or {}
     if evaluate:
-        _get_judge_client(judge_cfg)
+        await _get_judge_client_async(judge_cfg)
 
     agent_name = str(config.get("agent_name") or "AI Agent")
     endpoint_url = str(config["endpoint"])
     concurrency = max(1, int(config.get("concurrency") or DEFAULT_CONCURRENCY))
     timeout_s = float(config.get("timeout_seconds") or DEFAULT_TIMEOUT_SECONDS)
     judge_model = str(judge_cfg.get("model") or DEFAULT_JUDGE_MODEL)
-    total = len(questions_data)
 
-    print("=" * 80)
-    print(f"{agent_name} - Concurrent Eval Batch Runner")
-    print(f"Endpoint URL: {endpoint_url}")
-    if db_path and suite_id:
-        print(f"SQLite Suite: {suite_id} ({total} cases) in {db_path}")
+    agent_rps = float(config.get("agent_rps") or 0.0)
+    judge_rps = float(judge_cfg.get("rps") or config.get("judge_rps") or 0.0)
+    judge_conc = int(judge_cfg.get("concurrency") or 0)
+
+    agent_limiter = _RateLimiter(agent_rps) if agent_rps > 0 else None
+    judge_limiter = _RateLimiter(judge_rps) if judge_rps > 0 else None
+    judge_semaphore = asyncio.Semaphore(max(1, judge_conc)) if judge_conc > 0 else None
+
+    total_cases = len(questions_data)
+    total_iterations = total_cases * total_runs
+
+    _emit("=" * 80)
+    _emit(f"{agent_name} - Concurrent Eval Batch Runner")
+    _emit(f"Endpoint URL: {endpoint_url}")
+    if resolved_db and suite_id:
+        _emit(f"SQLite Suite: {suite_id} ({total_cases} cases x {total_runs} run(s) = {total_iterations} iterations)")
     else:
-        print(f"Input File  : {input_path} ({total} conversations)")
-        print(f"Output File : {output_path}")
-    print(f"Concurrency : {concurrency} parallel worker(s)")
-    print(
+        _emit(f"Input File  : {input_path} ({total_cases} cases x {total_runs} run(s))")
+        _emit(f"Output File : {output_path}")
+    _emit(f"Concurrency : {concurrency} parallel worker(s)")
+    _emit(
         f"LLM Eval    : {f'ENABLED (judge={judge_model})' if evaluate else 'DISABLED (--no-eval)'}"
     )
     if domain_rubric.strip():
-        print("Domain Rules: LOADED")
+        _emit("Domain Rules: LOADED")
     if target_turn is not None:
-        print(f"Target Turn : Turn {target_turn} (replaying earlier turns from cache)")
-    print("=" * 80)
+        _emit(f"Target Turn : Turn {target_turn} (replaying earlier turns from pre-run snapshot)")
+    _emit("=" * 80)
 
     semaphore = asyncio.Semaphore(concurrency)
     write_lock = asyncio.Lock()
-    results_by_index: dict[int, dict[str, Any]] = {}
+    results_by_key: dict[tuple[int, int], dict[str, Any]] = {}
 
     timeout_cfg = httpx.Timeout(connect=30.0, read=timeout_s, write=30.0, pool=30.0)
     limits_cfg = httpx.Limits(
         max_connections=max(120, concurrency + 20),
         max_keepalive_connections=max(40, min(concurrency, 120)),
     )
+
+    batch_t0 = time.perf_counter()
     async with httpx.AsyncClient(timeout=timeout_cfg, limits=limits_cfg) as http_client:
 
-        async def _process_item(idx: int, item: dict[str, Any]) -> None:
-            q_id = item.get("id", f"Q-{idx:03d}")
+        async def _process_item(run_idx: int, case_idx: int, item: dict[str, Any]) -> None:
+            q_id = str(item.get("id") or f"Q-{case_idx:03d}")
             turns = _normalize_item_turns(item)
+            prefix = (
+                f"[R{run_idx}/{total_runs} {case_idx}/{total_cases}]"
+                if total_runs > 1
+                else f"[{case_idx}/{total_cases}]"
+            )
             if not turns:
-                print(f"[{idx}/{total}] Skipping {q_id}: no valid turns found.")
+                _emit(f"{prefix} Skipping {q_id}: no valid turns found.")
                 return
 
             async with semaphore:
-                print(f"\n[{idx}/{total}] Starting {q_id} ({len(turns)} turn(s))")
+                _emit(f"{prefix} Starting {q_id} ({len(turns)} turn(s))")
                 t0 = time.perf_counter()
 
                 history_turns: list[dict[str, str]] = []
                 turn_records: list[dict[str, Any]] = []
-                cached_map = cached_turns_by_id.get(str(q_id), {})
+                cached_map = cached_turns_by_id.get(q_id, {})
 
                 for t_idx, turn in enumerate(turns, 1):
                     if target_turn is not None and t_idx > target_turn:
@@ -1031,193 +1160,194 @@ async def run_batch(
                         config=config,
                         explicit_token=explicit_token,
                         adapter=adapter,
+                        rate_limiter=agent_limiter,
                     )
                     raw_response = exec_data["raw_response"]
                     history_turns.append(
                         {"question": question, "answer": raw_response.get("text", "")}
                     )
 
+                    default_rev = {
+                        "status": "PENDING_REVIEW",
+                        "score": 0.0,
+                        "behavior_check": "",
+                        "answer_check": "",
+                        "comment": "",
+                    }
                     turn_record: dict[str, Any] = {
                         "turn": t_idx,
                         "question": question,
                         "raw_response": raw_response,
                         "expected_answer": turn["expected_answer"],
                         "expected_behavior": turn["expected_behavior"],
-                        "uat_review": {
-                            "status": "PENDING_REVIEW",
-                            "score": 0.0,
-                            "behavior_check": "",
-                            "answer_check": "",
-                            "comment": "",
-                        },
+                        "eval_review": dict(default_rev),
                     }
 
                     if evaluate:
                         eval_input = dict(turn_record)
                         eval_input["id"] = f"{q_id} (Turn {t_idx})"
-                        turn_record["uat_review"] = await evaluate_turn_result(
+                        turn_record["eval_review"] = await evaluate_turn_result(
                             record=eval_input,
                             history=list(turn_records),
                             agent_name=agent_name,
                             judge_cfg=judge_cfg,
                             domain_rubric=domain_rubric,
+                            judge_semaphore=judge_semaphore,
+                            judge_rate_limiter=judge_limiter,
                         )
 
                     turn_records.append(turn_record)
 
                 elapsed = round(time.perf_counter() - t0, 2)
                 conv_review = _aggregate_conversation_review(turn_records, evaluate=evaluate)
-                record = {"id": q_id, "uat_review": conv_review, "turns": turn_records}
+                record: dict[str, Any] = {
+                    "id": q_id,
+                    "eval_review": conv_review,
+                    "turns": turn_records,
+                }
+                if total_runs > 1:
+                    record["run_index"] = run_idx
 
                 async with write_lock:
-                    results_by_index[idx] = record
-                    if db_path and suite_id:
-                        _write_case_result_db(db_path, suite_id, job_id, record)
+                    results_by_key[(run_idx, case_idx)] = record
+                    if resolved_db and suite_id:
+                        await asyncio.to_thread(
+                            resolved_db.record_case_result,
+                            suite_id=suite_id,
+                            case_id=q_id,
+                            record=record,
+                            job_id=job_id,
+                            run_index=run_idx,
+                        )
                     elif output_path:
-                        ordered_partial = [
-                            results_by_index[k] for k in sorted(results_by_index.keys())
+                        run_ordered = [
+                            results_by_key[(run_idx, k)]
+                            for k in sorted(c for r, c in results_by_key if r == run_idx)
                         ]
-                        output_path.parent.mkdir(parents=True, exist_ok=True)
-                        output_path.write_text(
-                            json.dumps(ordered_partial, ensure_ascii=False, indent=2),
+                        target_out = (
+                            output_path.with_name(f"{output_path.stem}_run{run_idx}{output_path.suffix}")
+                            if total_runs > 1
+                            else output_path
+                        )
+                        target_out.parent.mkdir(parents=True, exist_ok=True)
+                        target_out.write_text(
+                            json.dumps(run_ordered, ensure_ascii=False, indent=2),
                             encoding="utf-8",
                         )
 
-                print(
-                    f"[{idx}/{total}] Finished {q_id} ({len(turn_records)} turn(s)) in {elapsed}s | "
+                if on_case_complete is not None:
+                    hook_res = on_case_complete(run_idx, record)
+                    if asyncio.iscoroutine(hook_res):
+                        await hook_res
+
+                _emit(
+                    f"{prefix} Finished {q_id} ({len(turn_records)} turn(s)) in {elapsed}s | "
                     f"Eval: {conv_review.get('status')} (score={conv_review.get('score')})"
                 )
                 for tr in turn_records:
                     t_num = tr["turn"]
-                    t_rev = tr["uat_review"]
+                    t_rev = _get_turn_review(tr)
                     tr_raw = tr.get("raw_response") or {}
                     ans_preview = (tr_raw.get("text") or "").replace("\n", " ")[:90]
                     if tr_raw.get("error"):
-                        print(f"  -> [{q_id} T{t_num}] ERROR: {tr_raw['error']}")
+                        _emit(f"  -> [{q_id} R{run_idx} T{t_num}] ERROR: {tr_raw['error']}")
                     else:
-                        print(
-                            f"  -> [{q_id} T{t_num}] ({t_rev.get('status')}) "
+                        _emit(
+                            f"  -> [{q_id} R{run_idx} T{t_num}] ({t_rev.get('status')}) "
                             f"Q: {tr['question'][:50]} | A: {ans_preview}..."
                         )
                         if evaluate and t_rev.get("comment"):
-                            print(f"     Review: {t_rev.get('comment')}")
+                            _emit(f"     Review: {t_rev.get('comment')}")
 
-        batch_t0 = time.perf_counter()
         tasks = [
-            asyncio.create_task(_process_item(idx, item))
-            for idx, item in enumerate(questions_data, 1)
+            asyncio.create_task(_process_item(run_idx, case_idx, item))
+            for run_idx in range(1, total_runs + 1)
+            for case_idx, item in enumerate(questions_data, 1)
         ]
         if tasks:
-            await asyncio.gather(*tasks)
+            try:
+                await asyncio.gather(*tasks)
+            except asyncio.CancelledError:
+                for t in tasks:
+                    if not t.done():
+                        t.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+                raise
 
     batch_elapsed = round(time.perf_counter() - batch_t0, 2)
-    ordered_results = [results_by_index[k] for k in sorted(results_by_index.keys())]
+    ordered_keys = sorted(results_by_key.keys())
+    all_records = [results_by_key[k] for k in ordered_keys]
 
-    dest_label = f"SQLite suite '{suite_id}'" if (db_path and suite_id) else str(output_path)
-    print("\n" + "=" * 80)
-    print(
-        f"Completed {len(ordered_results)}/{total} cases in {batch_elapsed}s "
+    if output_path and not resolved_db and total_runs > 1:
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_text(
+            json.dumps(all_records, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+
+    dest_label = f"SQLite suite '{suite_id}'" if (resolved_db and suite_id) else str(output_path)
+    _emit("\n" + "=" * 80)
+    _emit(
+        f"Completed {len(all_records)}/{total_iterations} iteration(s) "
+        f"({total_cases} cases x {total_runs} runs) in {batch_elapsed}s "
         f"(concurrency={concurrency}). Saved to: {dest_label}"
     )
-    if evaluate and ordered_results:
-        pass_cnt = sum(1 for r in ordered_results if (r.get("uat_review") or {}).get("status") == "PASS")
-        partial_cnt = sum(1 for r in ordered_results if (r.get("uat_review") or {}).get("status") == "PARTIAL")
-        fail_cnt = sum(1 for r in ordered_results if (r.get("uat_review") or {}).get("status") == "FAIL")
-        total_score = sum(float((r.get("uat_review") or {}).get("score", 0.0)) for r in ordered_results)
-        pct = round((total_score / len(ordered_results)) * 100, 1)
-        print(
-            f"Evaluation Summary: PASS={pass_cnt}, PARTIAL={partial_cnt}, FAIL={fail_cnt} | "
-            f"Total Score: {total_score}/{len(ordered_results)} ({pct}%)"
-        )
-    print("=" * 80)
-    return ordered_results
-
-
-def _load_config(args: argparse.Namespace) -> tuple[dict[str, Any], str]:
-    """Merge SQLite suite config or optional JSON config file with CLI overrides and domain rubric."""
-    cfg: dict[str, Any] = {
-        "agent_name": "AI Agent",
-        "endpoint": "",
-        "auth": {"mode": "none"},
-        "request": {"format": "gemini-contents"},
-        "response": {"mode": "sse", "text_field": "text", "sources_field": "sources", "error_field": "error"},
-        "judge": {"backend": "auto", "model": DEFAULT_JUDGE_MODEL, "location": DEFAULT_JUDGE_LOCATION},
-        "concurrency": DEFAULT_CONCURRENCY,
-        "timeout_seconds": DEFAULT_TIMEOUT_SECONDS,
-    }
-    config_dir = Path.cwd()
-    domain_rubric = ""
-
-    if args.db and args.suite_id:
-        conn = _open_eval_db(args.db)
-        try:
-            row = conn.execute(
-                "SELECT config_json, rubric_md, name FROM eval_suites WHERE id = ?",
-                (args.suite_id,),
-            ).fetchone()
-            if not row:
-                raise KeyError(f"Eval suite '{args.suite_id}' not found in {args.db}")
-            user_cfg = json.loads(row["config_json"] or "{}")
-            if isinstance(user_cfg, dict):
-                for key, val in user_cfg.items():
-                    if isinstance(val, dict) and isinstance(cfg.get(key), dict):
-                        cfg[key].update(val)
-                    else:
-                        cfg[key] = val
-            if not cfg.get("agent_name") or cfg["agent_name"] == "AI Agent":
-                cfg["agent_name"] = row["name"] or "AI Agent"
-            domain_rubric = row["rubric_md"] or ""
-        finally:
-            conn.close()
-    elif args.config:
-        if not args.config.is_file():
-            raise FileNotFoundError(f"Config file not found: {args.config}")
-        config_dir = args.config.resolve().parent
-        user_cfg = json.loads(args.config.read_text(encoding="utf-8"))
-        for key, val in user_cfg.items():
-            if isinstance(val, dict) and isinstance(cfg.get(key), dict):
-                cfg[key].update(val)
-            else:
-                cfg[key] = val
-
-    # Apply CLI overrides
-    if args.agent_name:
-        cfg["agent_name"] = args.agent_name
-    if args.endpoint:
-        cfg["endpoint"] = args.endpoint
-    if args.auth_mode:
-        cfg["auth"]["mode"] = args.auth_mode
-    if args.gcloud_account:
-        cfg["auth"]["gcloud_account"] = args.gcloud_account
-    if args.request_format:
-        cfg["request"]["format"] = args.request_format
-    if args.response_mode:
-        cfg["response"]["mode"] = args.response_mode
-    if args.concurrency is not None:
-        cfg["concurrency"] = args.concurrency
-    if args.project_id:
-        cfg["judge"]["project_id"] = args.project_id
-    if args.judge_location:
-        cfg["judge"]["location"] = args.judge_location
-    if args.judge_model:
-        cfg["judge"]["model"] = args.judge_model
-
-    if not cfg.get("endpoint"):
-        raise ValueError("Missing endpoint URL. Configure 'endpoint' on the Eval Suite or pass --endpoint.")
-
-    rubric_path = args.rubric
-    if not rubric_path and cfg["judge"].get("rubric_file"):
-        rp = Path(cfg["judge"]["rubric_file"])
-        cand = rp if rp.is_absolute() else (config_dir / rp)
-        if cand.is_file():
-            rubric_path = cand
-
-    if rubric_path:
-        if not rubric_path.is_file():
-            raise FileNotFoundError(f"Rubric file not found: {rubric_path}")
-        domain_rubric = rubric_path.read_text(encoding="utf-8")
-
-    return cfg, domain_rubric
+    if evaluate and all_records:
+        if total_runs == 1:
+            pass_cnt = sum(1 for r in all_records if _get_turn_review({"eval_review": r.get("eval_review")}).get("status") == "PASS")
+            partial_cnt = sum(1 for r in all_records if (r.get("eval_review") or {}).get("status") == "PARTIAL")
+            fail_cnt = sum(1 for r in all_records if (r.get("eval_review") or {}).get("status") == "FAIL")
+            total_score = sum(float((r.get("eval_review") or {}).get("score", 0.0)) for r in all_records)
+            pct = round((total_score / len(all_records)) * 100, 1)
+            _emit(
+                f"Evaluation Summary: PASS={pass_cnt}, PARTIAL={partial_cnt}, FAIL={fail_cnt} | "
+                f"Total Score: {total_score}/{len(all_records)} ({pct}%)"
+            )
+        else:
+            run_pcts: list[float] = []
+            by_case: dict[str, list[dict[str, Any]]] = {}
+            for r in all_records:
+                by_case.setdefault(str(r["id"]), []).append(r)
+            for run_idx in range(1, total_runs + 1):
+                r_recs = [results_by_key[k] for k in ordered_keys if k[0] == run_idx]
+                r_score = sum(float((r.get("eval_review") or {}).get("score", 0.0)) for r in r_recs)
+                r_pct = round((r_score / len(r_recs)) * 100.0, 1) if r_recs else 0.0
+                if r_recs:
+                    run_pcts.append(r_pct)
+                r_pass = sum(1 for r in r_recs if (r.get("eval_review") or {}).get("status") == "PASS")
+                r_part = sum(1 for r in r_recs if (r.get("eval_review") or {}).get("status") == "PARTIAL")
+                r_fail = sum(1 for r in r_recs if (r.get("eval_review") or {}).get("status") == "FAIL")
+                _emit(
+                    f"  Run {run_idx}/{total_runs}: {r_score}/{len(r_recs)} ({r_pct}%) "
+                    f"[PASS={r_pass}, PARTIAL={r_part}, FAIL={r_fail}]"
+                )
+            pass_at_n = 0
+            pass_all_n = 0
+            flaky_ids: list[str] = []
+            for cid, c_recs in by_case.items():
+                eval_recs = [
+                    r for r in c_recs
+                    if str((r.get("eval_review") or {}).get("status", "")).upper() in _EVALUATED_STATUSES
+                ]
+                p_cnt = sum(1 for r in eval_recs if str((r.get("eval_review") or {}).get("status", "")).upper() == "PASS")
+                if p_cnt >= 1:
+                    pass_at_n += 1
+                if eval_recs and p_cnt == len(eval_recs):
+                    pass_all_n += 1
+                if eval_recs and 0 < p_cnt < len(eval_recs):
+                    flaky_ids.append(f"{cid} ({p_cnt}/{len(eval_recs)})")
+            mean_pct = round(sum(run_pcts) / len(run_pcts), 1) if run_pcts else 0.0
+            stddev_pct = round(statistics.pstdev(run_pcts), 2) if len(run_pcts) > 1 else 0.0
+            case_den = max(1, len(by_case))
+            _emit(
+                f"Multi-Run Summary ({total_runs}x): Mean={mean_pct}% (±{stddev_pct}%) | "
+                f"Pass@{total_runs}={pass_at_n}/{len(by_case)} ({round(pass_at_n / case_den * 100, 1)}%) | "
+                f"Pass^{total_runs}={pass_all_n}/{len(by_case)} ({round(pass_all_n / case_den * 100, 1)}%)"
+            )
+            if flaky_ids:
+                _emit(f"Flaky cases ({len(flaky_ids)}): {', '.join(flaky_ids)}")
+    _emit("=" * 80)
+    return all_records
 
 
 def main() -> None:
@@ -1227,9 +1357,9 @@ def main() -> None:
     parser.add_argument("--db", type=Path, default=None, help="Path to ask_workbench.db SQLite store")
     parser.add_argument("--suite-id", type=str, default=None, help="Eval suite ID inside --db")
     parser.add_argument("--job-id", type=str, default=None, help="Optional eval_runs job_id for run history")
-    parser.add_argument("--config", type=Path, default=None, help="Path to eval config JSON (legacy mode)")
-    parser.add_argument("--input", "-i", type=Path, default=None, help="Input eval questions JSON (legacy mode)")
-    parser.add_argument("--output", "-o", type=Path, default=None, help="Output results JSON (legacy mode)")
+    parser.add_argument("--config", type=Path, default=None, help="Path to eval config JSON")
+    parser.add_argument("--input", "-i", type=Path, default=None, help="Input eval questions JSON")
+    parser.add_argument("--output", "-o", type=Path, default=None, help="Output results JSON")
     parser.add_argument("--endpoint", "--url", dest="endpoint", type=str, default=None, help="Agent chat endpoint URL")
     parser.add_argument("--agent-name", type=str, default=None, help="Display name of the agent under test")
     parser.add_argument("--auth-mode", choices=["none", "gcloud-id-token", "bearer-env", "header-env"], default=None, help="Endpoint auth mode")
@@ -1241,14 +1371,14 @@ def main() -> None:
     parser.add_argument("--rubric", type=Path, default=None, help="Optional markdown file with domain-specific judge rules")
     parser.add_argument("--id", type=str, default=None, help="Comma-separated case IDs to run (e.g. Q1,E003)")
     parser.add_argument("--turn", type=int, default=None, help="Run only up to turn N, replaying earlier turns from DB or --from-results")
-    parser.add_argument("--from-results", type=Path, default=None, help="Prior results JSON for --turn replay (legacy mode)")
+    parser.add_argument("--from-results", type=Path, default=None, help="Prior results JSON for --turn replay")
     parser.add_argument("--limit", type=int, default=None, help="Run only the first N test cases")
     parser.add_argument("--concurrency", "-c", type=int, default=None, help=f"Parallel workers (default: {DEFAULT_CONCURRENCY})")
     parser.add_argument("--project-id", type=str, default=None, help="GCP Project ID for Vertex AI judge")
     parser.add_argument("--judge-location", type=str, default=None, help=f"Vertex AI location (default: {DEFAULT_JUDGE_LOCATION})")
     parser.add_argument("--judge-model", type=str, default=None, help=f"Judge model ID (default: {DEFAULT_JUDGE_MODEL})")
     parser.add_argument("--no-eval", action="store_true", help="Skip LLM-as-a-Judge evaluation")
-    parser.add_argument("--runs", "-n", type=int, default=1, help="Number of sequential batch iterations for variance testing")
+    parser.add_argument("--runs", "-n", type=int, default=1, help="Number of batch iterations to run concurrently for variance testing")
 
     args = parser.parse_args()
     if not (args.db and args.suite_id) and not args.input:
@@ -1256,55 +1386,45 @@ def main() -> None:
     if not args.db and not args.output:
         args.output = Path("eval_results.json")
 
-    config, domain_rubric = _load_config(args)
+    config, domain_rubric = load_suite_eval_config(
+        db_path=args.db,
+        suite_id=args.suite_id,
+        config_path=args.config,
+        rubric_path=args.rubric,
+        overrides={
+            "agent_name": args.agent_name,
+            "endpoint": args.endpoint,
+            "auth_mode": args.auth_mode,
+            "gcloud_account": args.gcloud_account,
+            "request_format": args.request_format,
+            "response_mode": args.response_mode,
+            "concurrency": args.concurrency,
+            "project_id": args.project_id,
+            "judge_location": args.judge_location,
+            "judge_model": args.judge_model,
+        },
+    )
     adapter = _load_adapter(args.adapter)
 
-    async def _run_all() -> None:
-        total_runs = max(1, args.runs)
-        run_summaries: list[tuple[int, float, int]] = []
-        for run_idx in range(1, total_runs + 1):
-            run_out = (
-                args.output.with_name(f"{args.output.stem}_run{run_idx}{args.output.suffix}")
-                if (args.output and total_runs > 1)
-                else args.output
-            )
-            if total_runs > 1:
-                print(f"\n==================== STARTING RUN {run_idx} / {total_runs} ====================")
-            results = await run_batch(
-                input_path=args.input,
-                output_path=run_out,
-                config=config,
-                explicit_token=args.token,
-                filter_id=args.id,
-                limit=args.limit,
-                evaluate=not args.no_eval,
-                domain_rubric=domain_rubric,
-                target_turn=args.turn,
-                from_results=args.from_results,
-                adapter=adapter,
-                db_path=args.db,
-                suite_id=args.suite_id,
-                job_id=args.job_id,
-            )
-            if total_runs > 1:
-                if args.output and not args.db:
-                    args.output.write_text(
-                        json.dumps(results, ensure_ascii=False, indent=2), encoding="utf-8"
-                    )
-                if not args.no_eval and results:
-                    score = sum(float((r.get("uat_review") or {}).get("score", 0.0)) for r in results)
-                    run_summaries.append((run_idx, score, len(results)))
-
-        if len(run_summaries) > 1:
-            print("\n" + "=" * 80)
-            print(f"MULTI-RUN STABILITY SUMMARY ({len(run_summaries)} runs)")
-            for idx, score, total in run_summaries:
-                print(f"  Run {idx}: {score}/{total} ({round(score / total * 100, 1)}%)")
-            avg = sum(s / t for _, s, t in run_summaries) / len(run_summaries) * 100
-            print(f"  Mean Score: {round(avg, 1)}%")
-            print("=" * 80)
-
-    asyncio.run(_run_all())
+    asyncio.run(
+        run_eval_batch(
+            input_path=args.input,
+            output_path=args.output,
+            config=config,
+            explicit_token=args.token,
+            filter_id=args.id,
+            limit=args.limit,
+            evaluate=not args.no_eval,
+            domain_rubric=domain_rubric,
+            target_turn=args.turn,
+            from_results=args.from_results,
+            adapter=adapter,
+            runs=max(1, args.runs),
+            db_path=args.db,
+            suite_id=args.suite_id,
+            job_id=args.job_id,
+        )
+    )
 
 
 if __name__ == "__main__":

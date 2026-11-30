@@ -1,26 +1,23 @@
-#!/usr/bin/env python3
-"""
-xlsx_to_uat.py - Zero-dependency Excel (.xlsx) Eval inspector, importer, in-place
-format-preserving workbook updater, and CSV exporter.
+"""Zero-dependency Excel (.xlsx) Eval inspector, importer, format-preserving updater, and CSV exporter.
 
-Uses Python standard library only (zipfile + xml.etree.ElementTree + csv + sqlite3)
-so it works cleanly in restricted/offline environments without openpyxl or pandas.
-
-Supports both SQLite DB SSOT mode (--db / --suite-id) and standalone JSON files.
+Uses Python standard library only (zipfile + xml.etree.ElementTree + csv) so it works
+cleanly without openpyxl or pandas. Supports both in-memory bytes / Path operations for
+FastAPI and standalone CLI execution (`ask-eval-xlsx`).
 """
 
 from __future__ import annotations
 
 import argparse
 import csv
+from io import BytesIO
 import json
-import re
-import sqlite3
-import time
-import zipfile
-import xml.etree.ElementTree as ET
 from pathlib import Path
+import re
 from typing import Any
+import xml.etree.ElementTree as ET
+import zipfile
+
+from .ask_workbench_db import AskWorkbenchDB, VALID_ENVS
 
 _MAIN_NS = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
 _REL_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
@@ -28,6 +25,20 @@ _XML_SPACE = "{http://www.w3.org/XML/1998/namespace}space"
 _NS = {"m": _MAIN_NS}
 _REL_ATTR = f"{{{_REL_NS}}}id"
 _CELL_REF_RE = re.compile(r"^([A-Z]+)(\d+)$")
+
+XlsxSource = Path | bytes | BytesIO
+
+
+def _open_zip(source: XlsxSource) -> zipfile.ZipFile:
+    if isinstance(source, Path):
+        if not source.is_file():
+            raise FileNotFoundError(f"Excel file not found: {source}")
+        return zipfile.ZipFile(source, "r")
+    if isinstance(source, bytes):
+        if not source:
+            raise ValueError("Excel content is empty.")
+        return zipfile.ZipFile(BytesIO(source), "r")
+    return zipfile.ZipFile(source, "r")
 
 
 def _col_to_index(col: str) -> int:
@@ -94,51 +105,62 @@ def _resolve_sheet(zf: zipfile.ZipFile, sheet_name: str | None) -> tuple[str, st
     return sheets[0]
 
 
+def _read_sheet_rows_from_zip(
+    zf: zipfile.ZipFile,
+    shared: list[str],
+    sheet_name: str | None = None,
+) -> tuple[str, list[tuple[int, dict[str, str]]]]:
+    chosen_name, target = _resolve_sheet(zf, sheet_name)
+    root = ET.fromstring(zf.read(target))
+    rows_out: list[tuple[int, dict[str, str]]] = []
+    for row_el in root.findall(".//m:sheetData/m:row", _NS):
+        rnum = int(row_el.attrib.get("r", "0"))
+        row_cells: dict[str, str] = {}
+        for cell in row_el.findall("m:c", _NS):
+            ref = cell.attrib.get("r", "")
+            m = _CELL_REF_RE.match(ref)
+            if not m:
+                continue
+            col_letter = m.group(1)
+            txt = _extract_cell_text(cell, shared).strip()
+            if txt:
+                row_cells[col_letter] = txt
+        if row_cells:
+            rows_out.append((rnum, row_cells))
+    return chosen_name, rows_out
+
+
 def read_sheet_rows(
-    xlsx_path: Path, sheet_name: str | None = None
+    xlsx_source: XlsxSource, sheet_name: str | None = None
 ) -> tuple[str, list[tuple[int, dict[str, str]]]]:
     """Read a sheet as a list of (excel_row_number, {col_letter: text}) tuples."""
-    if not xlsx_path.is_file():
-        raise FileNotFoundError(f"Excel file not found: {xlsx_path}")
-    with zipfile.ZipFile(xlsx_path) as zf:
+    with _open_zip(xlsx_source) as zf:
         shared = _read_shared_strings(zf)
-        chosen_name, target = _resolve_sheet(zf, sheet_name)
-        root = ET.fromstring(zf.read(target))
-        rows_out: list[tuple[int, dict[str, str]]] = []
-        for row_el in root.findall(".//m:sheetData/m:row", _NS):
-            rnum = int(row_el.attrib.get("r", "0"))
-            row_cells: dict[str, str] = {}
-            for cell in row_el.findall("m:c", _NS):
-                ref = cell.attrib.get("r", "")
-                m = _CELL_REF_RE.match(ref)
-                if not m:
-                    continue
-                col_letter = m.group(1)
-                txt = _extract_cell_text(cell, shared).strip()
-                if txt:
-                    row_cells[col_letter] = txt
-            if row_cells:
-                rows_out.append((rnum, row_cells))
-        return chosen_name, rows_out
+        return _read_sheet_rows_from_zip(zf, shared, sheet_name=sheet_name)
 
 
-def inspect_workbook(xlsx_path: Path, sheet_name: str | None = None, sample_rows: int = 8) -> dict[str, Any]:
+def inspect_workbook(
+    xlsx_source: XlsxSource,
+    sheet_name: str | None = None,
+    sample_rows: int = 8,
+    *,
+    filename: str | None = None,
+) -> dict[str, Any]:
     """Return structured sheet metadata and sample rows for an .xlsx workbook."""
-    if not xlsx_path.is_file():
-        raise FileNotFoundError(f"Excel file not found: {xlsx_path}")
-    with zipfile.ZipFile(xlsx_path) as zf:
+    with _open_zip(xlsx_source) as zf:
         sheets = [s[0] for s in _list_sheets(zf)]
-
-    target_sheets = [sheet_name] if sheet_name else sheets
-    details: list[dict[str, Any]] = []
-    for sname in target_sheets:
-        _, rows = read_sheet_rows(xlsx_path, sname)
-        samples = []
-        for rnum, cells in rows[:sample_rows]:
-            ordered = sorted(cells.items(), key=lambda kv: _col_to_index(kv[0]))
-            samples.append({"row": rnum, "cells": dict(ordered)})
-        details.append({"name": sname, "non_empty_rows": len(rows), "sample_rows": samples})
-    return {"file": str(xlsx_path), "sheets": sheets, "details": details}
+        shared = _read_shared_strings(zf)
+        target_sheets = [sheet_name] if sheet_name else sheets
+        details: list[dict[str, Any]] = []
+        for sname in target_sheets:
+            _, rows = _read_sheet_rows_from_zip(zf, shared, sname)
+            samples = []
+            for rnum, cells in rows[:sample_rows]:
+                ordered = sorted(cells.items(), key=lambda kv: _col_to_index(kv[0]))
+                samples.append({"row": rnum, "cells": dict(ordered)})
+            details.append({"name": sname, "non_empty_rows": len(rows), "sample_rows": samples})
+    label = filename or (str(xlsx_source) if isinstance(xlsx_source, Path) else "upload.xlsx")
+    return {"file": label, "sheets": sheets, "details": details}
 
 
 def _resolve_col(spec: str | None, header_by_name: dict[str, str]) -> str | None:
@@ -167,9 +189,11 @@ def _header_map(rows: list[tuple[int, dict[str, str]]], header_row: int) -> dict
     return {}
 
 
-def auto_detect_mapping(xlsx_path: Path, sheet_name: str | None = None) -> dict[str, Any]:
+def auto_detect_mapping(
+    xlsx_source: XlsxSource, sheet_name: str | None = None
+) -> dict[str, Any]:
     """Best-effort auto-detection of sheet, header row, and input/output columns."""
-    chosen_sheet, rows = read_sheet_rows(xlsx_path, sheet_name)
+    chosen_sheet, rows = read_sheet_rows(xlsx_source, sheet_name)
     best_row = rows[0][0] if rows else 1
     best_score = -1
     for rnum, cells in rows[:6]:
@@ -192,7 +216,6 @@ def auto_detect_mapping(xlsx_path: Path, sheet_name: str | None = None) -> dict[
         for cand in candidates:
             for h_text in hmap:
                 if cand == h_text or cand in h_text:
-                    # Return original header casing from rows
                     col_l = hmap[h_text]
                     for rn, cs in rows:
                         if rn == best_row and col_l in cs:
@@ -233,11 +256,11 @@ def auto_detect_mapping(xlsx_path: Path, sheet_name: str | None = None) -> dict[
 
 
 def parse_xlsx_cases(
-    xlsx_path: Path,
+    xlsx_source: XlsxSource,
     mapping: dict[str, Any] | None = None,
 ) -> tuple[str, dict[str, Any], list[dict[str, Any]], int]:
     """Parse .xlsx into (sheet_name, resolved_mapping, canonical_cases_list, skipped_empty_q)."""
-    cfg = mapping or auto_detect_mapping(xlsx_path)
+    cfg = mapping or auto_detect_mapping(xlsx_source)
     sheet = cfg.get("sheet")
     header_row = int(cfg.get("header_row") or 1)
     cols_cfg = cfg.get("columns") or {}
@@ -253,7 +276,7 @@ def parse_xlsx_cases(
     if not col_q_spec:
         raise ValueError("Missing question column. Provide columns.question or --col-question.")
 
-    chosen_sheet, rows = read_sheet_rows(xlsx_path, sheet)
+    chosen_sheet, rows = read_sheet_rows(xlsx_source, sheet)
     hmap = _header_map(rows, header_row)
 
     col_id = _resolve_col(col_id_spec, hmap)
@@ -419,7 +442,7 @@ def update_xlsx_from_records(
                 continue
 
             raw = tr.get("raw_response") or {}
-            rev = tr.get("uat_review") or tr.get("eval_review") or {}
+            rev = tr.get("eval_review") or tr.get("uat_review") or {}
             answer_text = raw.get("text", "") or raw.get("error", "")
             sources_text = "; ".join(str(s) for s in (raw.get("sources") or []))
             status_text = str(rev.get("status", ""))
@@ -453,14 +476,17 @@ def update_xlsx_from_records(
 
 
 def export_records_to_csv(results_data: list[dict[str, Any]], output_path: Path) -> int:
-    """Export canonical eval results list to UTF-8-BOM CSV."""
+    """Export canonical eval results list (single-run or multi-run iterations) to UTF-8-BOM CSV."""
     output_path.parent.mkdir(parents=True, exist_ok=True)
+    has_run_index = any("run_index" in rec for rec in results_data)
     row_count = 0
     with open(output_path, "w", encoding="utf-8-sig", newline="") as f:
         writer = csv.writer(f)
-        writer.writerow(
+        header = ["ID"]
+        if has_run_index:
+            header.append("Run")
+        header.extend(
             [
-                "ID",
                 "Turn",
                 "Question",
                 "Actual Answer",
@@ -472,15 +498,19 @@ def export_records_to_csv(results_data: list[dict[str, Any]], output_path: Path)
                 "Review Comment",
             ]
         )
+        writer.writerow(header)
         for rec in results_data:
             cid = rec.get("id", "")
+            run_idx = rec.get("run_index")
             for tr in rec.get("turns") or []:
                 raw = tr.get("raw_response") or {}
-                rev = tr.get("uat_review") or tr.get("eval_review") or {}
+                rev = tr.get("eval_review") or tr.get("uat_review") or {}
                 src_str = "; ".join(str(s) for s in (raw.get("sources") or []))
-                writer.writerow(
+                row = [cid]
+                if has_run_index:
+                    row.append(run_idx if run_idx is not None else 1)
+                row.extend(
                     [
-                        cid,
                         tr.get("turn", 1),
                         tr.get("question", ""),
                         raw.get("text", "") or raw.get("error", ""),
@@ -492,6 +522,7 @@ def export_records_to_csv(results_data: list[dict[str, Any]], output_path: Path)
                         rev.get("comment", ""),
                     ]
                 )
+                writer.writerow(row)
                 row_count += 1
     return row_count
 
@@ -544,70 +575,26 @@ def _set_inline_cell(
     t_el.text = text
 
 
-def _open_db(db_path: Path) -> sqlite3.Connection:
+def _load_db_results(
+    db_path: Path,
+    suite_id: str,
+    *,
+    job_id: str | None = None,
+    run_index: int | None = None,
+    all_iterations: bool = False,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     if not db_path.is_file():
         raise FileNotFoundError(f"SQLite DB not found: {db_path}")
-    conn = sqlite3.connect(str(db_path), timeout=10.0)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL;")
-    conn.execute("PRAGMA busy_timeout=5000;")
-    conn.execute("PRAGMA foreign_keys=ON;")
-    return conn
-
-
-def _load_db_results(db_path: Path, suite_id: str) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    conn = _open_db(db_path)
-    try:
-        srow = conn.execute(
-            "SELECT excel_mapping_json FROM eval_suites WHERE id = ?",
-            (suite_id,),
-        ).fetchone()
-        if not srow:
-            raise KeyError(f"Eval suite not found in DB: {suite_id}")
-        mapping = json.loads(srow["excel_mapping_json"] or "{}")
-
-        rows = conn.execute(
-            """
-            SELECT c.case_id, c.turns_json, r.status, r.score, r.comment, r.result_json
-            FROM eval_cases c
-            LEFT JOIN eval_latest_results r
-                ON r.suite_id = c.suite_id AND r.case_id = c.case_id
-            WHERE c.suite_id = ?
-            ORDER BY c.sort_order ASC, c.case_id ASC
-            """,
-            (suite_id,),
-        ).fetchall()
-        results: list[dict[str, Any]] = []
-        for row in rows:
-            res_obj = json.loads(row["result_json"]) if row["result_json"] else None
-            if res_obj and isinstance(res_obj.get("turns"), list):
-                results.append(res_obj)
-            else:
-                case_turns = json.loads(row["turns_json"] or "[]")
-                results.append(
-                    {
-                        "id": row["case_id"],
-                        "uat_review": {
-                            "status": row["status"] or "PENDING",
-                            "score": float(row["score"] or 0.0),
-                            "comment": row["comment"] or "",
-                        },
-                        "turns": [
-                            {
-                                "turn": idx,
-                                "question": ct.get("question", ""),
-                                "expected_answer": ct.get("expected_answer", ""),
-                                "expected_behavior": ct.get("expected_behavior", ""),
-                                "raw_response": {},
-                                "uat_review": {},
-                            }
-                            for idx, ct in enumerate(case_turns, 1)
-                        ],
-                    }
-                )
-        return mapping, results
-    finally:
-        conn.close()
+    db = AskWorkbenchDB(db_path)
+    suite = db.get_suite(suite_id)
+    mapping = suite.get("excel_mapping") or {}
+    results = db.list_full_results_for_export(
+        suite_id,
+        job_id=job_id,
+        run_index=run_index,
+        all_iterations=all_iterations,
+    )
+    return mapping, results
 
 
 def _import_cases_to_db(
@@ -621,64 +608,19 @@ def _import_cases_to_db(
     mapping: dict[str, Any],
     source_xlsx_name: str,
 ) -> str:
-    now = time.time()
-    conn = _open_db(db_path)
-    try:
-        slug = re.sub(r"[^a-z0-9]+", "-", suite_name.lower()).strip("-") or "suite"
-        target_id = suite_id or f"{project_id}__{env}__{slug}"
-        existing = conn.execute("SELECT id FROM eval_suites WHERE id = ?", (target_id,)).fetchone()
-        if existing:
-            conn.execute(
-                """
-                UPDATE eval_suites
-                SET name = ?, excel_mapping_json = ?, source_xlsx_name = ?, updated_at = ?
-                WHERE id = ?
-                """,
-                (suite_name, json.dumps(mapping, ensure_ascii=False), source_xlsx_name, now, target_id),
-            )
-        else:
-            conn.execute(
-                """
-                INSERT INTO eval_suites(
-                    id, project_id, env, slug, name, description,
-                    config_json, rubric_md, excel_mapping_json, source_xlsx_name,
-                    is_default, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, '', '{}', '', ?, ?, 0, ?, ?)
-                """,
-                (
-                    target_id,
-                    project_id,
-                    env,
-                    slug,
-                    suite_name,
-                    json.dumps(mapping, ensure_ascii=False),
-                    source_xlsx_name,
-                    now,
-                    now,
-                ),
-            )
-        for idx, item in enumerate(cases):
-            cid = str(item["id"])
-            turns = item.get("turns") or []
-            first_q = turns[0]["question"] if turns else ""
-            conn.execute(
-                """
-                INSERT INTO eval_cases(
-                    suite_id, case_id, sort_order, first_question, turn_count, turns_json, tags_json, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, '[]', ?)
-                ON CONFLICT(suite_id, case_id) DO UPDATE SET
-                    sort_order = excluded.sort_order,
-                    first_question = excluded.first_question,
-                    turn_count = excluded.turn_count,
-                    turns_json = excluded.turns_json,
-                    updated_at = excluded.updated_at
-                """,
-                (target_id, cid, idx, first_q, len(turns), json.dumps(turns, ensure_ascii=False), now),
-            )
-        conn.commit()
-        return target_id
-    finally:
-        conn.close()
+    if env not in VALID_ENVS:
+        raise ValueError(f"Invalid environment: {env}")
+    db = AskWorkbenchDB(db_path)
+    suite = db.upsert_suite(
+        project_id,
+        env,  # type: ignore[arg-type]
+        suite_name,
+        suite_id=suite_id,
+        excel_mapping=mapping,
+        source_xlsx_name=source_xlsx_name,
+    )
+    db.upsert_cases(suite["id"], cases, replace_all=False)
+    return suite["id"]
 
 
 def cmd_inspect(args: argparse.Namespace) -> None:
@@ -785,7 +727,12 @@ def cmd_update_xlsx(args: argparse.Namespace) -> None:
     """Write eval results from DB (--db + --suite-id) or JSON back into a copy of original .xlsx."""
     db_mapping: dict[str, Any] = {}
     if args.db and args.suite_id:
-        db_mapping, results_data = _load_db_results(args.db, args.suite_id)
+        db_mapping, results_data = _load_db_results(
+            args.db,
+            args.suite_id,
+            job_id=getattr(args, "job_id", None),
+            run_index=getattr(args, "run_index", None),
+        )
     elif args.results:
         if not args.results.is_file():
             raise FileNotFoundError(f"Results JSON not found: {args.results}")
@@ -803,7 +750,13 @@ def cmd_update_xlsx(args: argparse.Namespace) -> None:
 def cmd_export(args: argparse.Namespace) -> None:
     """Export eval results from DB (--db + --suite-id) or JSON to UTF-8-BOM CSV."""
     if args.db and args.suite_id:
-        _, data = _load_db_results(args.db, args.suite_id)
+        _, data = _load_db_results(
+            args.db,
+            args.suite_id,
+            job_id=getattr(args, "job_id", None),
+            run_index=getattr(args, "run_index", None),
+            all_iterations=bool(getattr(args, "job_id", None) and getattr(args, "run_index", None) is None),
+        )
     elif args.results:
         if not args.results.is_file():
             raise FileNotFoundError(f"Results file not found: {args.results}")
@@ -856,6 +809,8 @@ def main() -> None:
     p_upd.add_argument("-o", "--output", type=Path, required=True, help="Output .xlsx path")
     p_upd.add_argument("--db", type=Path, default=None, help="SQLite DB path (ask_workbench.db)")
     p_upd.add_argument("--suite-id", type=str, default=None, help="Eval suite ID in --db")
+    p_upd.add_argument("--job-id", type=str, default=None, help="Optional historical run job_id in --db")
+    p_upd.add_argument("--run-index", type=int, default=None, help="Optional 1-based iteration index for multi-run jobs")
     p_upd.add_argument("--mapping", type=Path, default=None, help="Path to excel_mapping.json")
     p_upd.add_argument("--sheet", type=str, default=None, help="Sheet name")
     p_upd.add_argument("--header-row", type=int, default=None, help="1-based header row number")
@@ -872,6 +827,8 @@ def main() -> None:
     p_exp.add_argument("results", type=Path, nargs="?", default=None, help="Results JSON path (if not using --db)")
     p_exp.add_argument("--db", type=Path, default=None, help="SQLite DB path (ask_workbench.db)")
     p_exp.add_argument("--suite-id", type=str, default=None, help="Eval suite ID in --db")
+    p_exp.add_argument("--job-id", type=str, default=None, help="Optional historical run job_id in --db")
+    p_exp.add_argument("--run-index", type=int, default=None, help="Optional 1-based iteration index for multi-run jobs")
     p_exp.add_argument("-o", "--output", type=Path, required=True, help="Output .csv path")
     p_exp.set_defaults(func=cmd_export)
 

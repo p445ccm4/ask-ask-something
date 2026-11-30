@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "ask-workbench"
 version = "0.1.0"
-description = "FastAPI + Antigravity SDK backend for AskAsk* UAT & Agent Maintainer Workbench"
+description = "FastAPI + Antigravity SDK backend for AskAsk* Eval & Agent Maintainer Workbench"
 requires-python = ">=3.11"
 dependencies = [
   "ag-workbench",
@@ -17,6 +17,10 @@ dependencies = [
   "pydantic>=2.9.0",
   "pydantic-settings>=2.6.0",
 ]
+
+[project.scripts]
+ask-eval-run = "ask_workbench.eval_runner:main"
+ask-eval-xlsx = "ask_workbench.xlsx_codec:main"
 
 [project.optional-dependencies]
 dev = [

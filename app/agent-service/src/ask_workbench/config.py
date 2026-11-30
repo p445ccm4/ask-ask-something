@@ -11,7 +11,6 @@ AGENT_SERVICE_DIR = Path(__file__).resolve().parents[2]
 APP_DIR = AGENT_SERVICE_DIR.parent
 REPO_ROOT = APP_DIR.parent
 SKILLS_ROOT = REPO_ROOT / "skills"
-SKILL_SCRIPTS_DIR = SKILLS_ROOT / "ask-ask-something" / "scripts"
 
 
 class Settings(WorkbenchSettings):

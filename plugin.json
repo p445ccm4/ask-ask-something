@@ -1,10 +1,10 @@
 {
   "name": "ask-ask-something",
   "displayName": "AskAsk*",
-  "description": "Concurrent multi-turn UAT batch runner and Gemini LLM-as-a-Judge workflow for testing and debugging AI agents.",
+  "description": "Concurrent multi-turn Eval runner, N-run stability analysis, and Gemini LLM-as-a-Judge workflow for testing and debugging AI agents.",
   "suggestedPrompts": [
-    "Set up multi-turn UAT batch evaluation for this AI agent repo",
-    "Run the UAT suite and diagnose failing turns",
-    "Run 5 stability iterations on failing UAT IDs"
+    "Set up multi-turn Eval evaluation for this AI agent repo",
+    "Run the Eval suite and diagnose failing turns",
+    "Run multi-iteration stability tests (e.g. 5x) on flaky Eval cases"
   ]
 }

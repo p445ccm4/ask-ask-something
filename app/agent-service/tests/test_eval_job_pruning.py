@@ -2,22 +2,19 @@ from __future__ import annotations
 
 import asyncio
 from pathlib import Path
+from typing import Any
 
+import pytest
+
+from ask_workbench import eval_runner
 from ask_workbench.ask_workbench_db import AskWorkbenchDB
-from ask_workbench.uat_service import EvalRunRequest, EvalService
+from ask_workbench.eval_service import EvalRunRequest, EvalService
 from ask_workbench.workspaces import ProjectRegistry
 
 
 def _setup_service(tmp_path: Path):
     repo = tmp_path / "repo"
     repo.mkdir()
-    scripts_dir = tmp_path / "scripts"
-    scripts_dir.mkdir()
-    (scripts_dir / "run_uat_batch.py").write_text(
-        'import sys\nprint("job log line", flush=True)\n',
-        encoding="utf-8",
-    )
-    (scripts_dir / "xlsx_to_uat.py").write_text("", encoding="utf-8")
 
     db = AskWorkbenchDB(tmp_path / "wb.db")
     reg = ProjectRegistry(db, seed_defaults=False)
@@ -26,7 +23,7 @@ def _setup_service(tmp_path: Path):
         proj.id,
         "dev",
         "Default Suite",
-        config={"endpoint": "https://example.invalid/chat"},
+        config={"endpoint": "https://example.invalid/chat", "auth": {"mode": "none"}},
     )
     db.upsert_cases(
         suite["id"],
@@ -34,7 +31,6 @@ def _setup_service(tmp_path: Path):
     )
     svc = EvalService(
         db,
-        scripts_dir=scripts_dir,
         templates_dir=tmp_path / "templates",
         exports_dir=tmp_path / "exports",
     )
@@ -43,8 +39,17 @@ def _setup_service(tmp_path: Path):
 
 async def test_eval_service_prunes_finished_jobs_and_preserves_sqlite_logs(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     svc, proj, suite = _setup_service(tmp_path)
+
+    async def _fake_run_eval_batch(**kwargs: Any) -> list[dict[str, Any]]:
+        cb = kwargs.get("log_callback")
+        if cb:
+            cb("job log line")
+        return []
+
+    monkeypatch.setattr(eval_runner, "run_eval_batch", _fake_run_eval_batch)
 
     job_ids: list[str] = []
     for _ in range(12):
@@ -67,8 +72,17 @@ async def test_eval_service_prunes_finished_jobs_and_preserves_sqlite_logs(
 
 async def test_eval_service_does_not_evict_finished_job_with_active_subscriber(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     svc, proj, suite = _setup_service(tmp_path)
+
+    async def _fake_run_eval_batch(**kwargs: Any) -> list[dict[str, Any]]:
+        cb = kwargs.get("log_callback")
+        if cb:
+            cb("job log line")
+        return []
+
+    monkeypatch.setattr(eval_runner, "run_eval_batch", _fake_run_eval_batch)
 
     pinned_job = await svc.start_run_job(
         proj,
@@ -90,3 +104,44 @@ async def test_eval_service_does_not_evict_finished_job_with_active_subscriber(
         assert pinned_job.job_id in svc._jobs
     finally:
         pinned_job._subscribers.discard(sub_queue)
+
+
+async def test_eval_service_rejects_overlapping_run_and_supports_cancel(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    svc, proj, suite = _setup_service(tmp_path)
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def _slow_run_eval_batch(**kwargs: Any) -> list[dict[str, Any]]:
+        cb = kwargs.get("log_callback")
+        if cb:
+            cb("running batch...")
+        started.set()
+        await release.wait()
+        return []
+
+    monkeypatch.setattr(eval_runner, "run_eval_batch", _slow_run_eval_batch)
+
+    job = await svc.start_run_job(
+        proj,
+        EvalRunRequest(suite_id=suite["id"], env="dev", runs=7),
+    )
+    await started.wait()
+
+    # Starting a second overlapping run on the same suite must fail fast
+    with pytest.raises(ValueError, match="already running"):
+        await svc.start_run_job(
+            proj,
+            EvalRunRequest(suite_id=suite["id"], env="dev", runs=3),
+        )
+
+    cancel_res = svc.cancel_job(job.job_id)
+    assert cancel_res["ok"] is True
+
+    events = [ev async for ev in svc.stream_job(job.job_id)]
+    done_ev = next(ev for ev in events if ev.get("type") == "done")
+    assert done_ev["status"] == "cancelled"
+    assert job.status == "cancelled"
+

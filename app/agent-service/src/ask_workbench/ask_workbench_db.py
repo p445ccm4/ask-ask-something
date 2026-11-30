@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
+import statistics
 import threading
 import time
 from contextlib import contextmanager
@@ -13,6 +14,7 @@ EnvName = Literal["sbx", "dev", "uat", "prod"]
 VALID_ENVS: tuple[EnvName, ...] = ("sbx", "dev", "uat", "prod")
 
 _SLUG_RE = re.compile(r"[^a-z0-9]+")
+_EVALUATED_STATUSES = ("PASS", "PARTIAL", "FAIL")
 
 
 def slugify_id(text: str, fallback: str = "item") -> str:
@@ -141,6 +143,12 @@ class AskWorkbenchDB:
                     endpoint TEXT NOT NULL DEFAULT '',
                     command_json TEXT NOT NULL DEFAULT '[]',
                     summary_json TEXT NOT NULL DEFAULT '{}',
+                    runs_requested INTEGER NOT NULL DEFAULT 1,
+                    case_ids_filter TEXT NOT NULL DEFAULT '',
+                    pinned INTEGER NOT NULL DEFAULT 0,
+                    git_sha TEXT NOT NULL DEFAULT '',
+                    config_snapshot_json TEXT NOT NULL DEFAULT '{}',
+                    rubric_snapshot_md TEXT NOT NULL DEFAULT '',
                     started_at REAL NOT NULL,
                     finished_at REAL
                 );
@@ -149,6 +157,7 @@ class AskWorkbenchDB:
 
                 CREATE TABLE IF NOT EXISTS eval_run_results (
                     job_id TEXT NOT NULL REFERENCES eval_runs(job_id) ON DELETE CASCADE,
+                    run_index INTEGER NOT NULL DEFAULT 1,
                     suite_id TEXT NOT NULL REFERENCES eval_suites(id) ON DELETE CASCADE,
                     case_id TEXT NOT NULL,
                     status TEXT NOT NULL DEFAULT 'PENDING_REVIEW',
@@ -156,7 +165,7 @@ class AskWorkbenchDB:
                     comment TEXT NOT NULL DEFAULT '',
                     result_json TEXT NOT NULL DEFAULT '{}',
                     updated_at REAL NOT NULL,
-                    PRIMARY KEY (job_id, case_id)
+                    PRIMARY KEY (job_id, run_index, case_id)
                 );
 
                 CREATE TABLE IF NOT EXISTS eval_latest_results (
@@ -183,6 +192,65 @@ class AskWorkbenchDB:
                     ON eval_run_logs(job_id, seq);
                 """
             )
+            self._migrate_existing_tables_locked(conn)
+
+    def _migrate_existing_tables_locked(self, conn: sqlite3.Connection) -> None:
+        """Idempotently migrate existing SQLite schemas for multi-run history support."""
+        run_cols = {
+            row["name"]
+            for row in conn.execute("PRAGMA table_info(eval_runs)").fetchall()
+        }
+        alter_runs = [
+            ("runs_requested", "INTEGER NOT NULL DEFAULT 1"),
+            ("case_ids_filter", "TEXT NOT NULL DEFAULT ''"),
+            ("pinned", "INTEGER NOT NULL DEFAULT 0"),
+            ("git_sha", "TEXT NOT NULL DEFAULT ''"),
+            ("config_snapshot_json", "TEXT NOT NULL DEFAULT '{}'"),
+            ("rubric_snapshot_md", "TEXT NOT NULL DEFAULT ''"),
+        ]
+        for col_name, col_def in alter_runs:
+            if col_name not in run_cols:
+                conn.execute(f"ALTER TABLE eval_runs ADD COLUMN {col_name} {col_def}")
+
+        res_cols = {
+            row["name"]
+            for row in conn.execute("PRAGMA table_info(eval_run_results)").fetchall()
+        }
+        if "run_index" not in res_cols:
+            conn.execute("PRAGMA foreign_keys=OFF;")
+            try:
+                conn.execute("ALTER TABLE eval_run_results RENAME TO eval_run_results_legacy")
+                conn.execute(
+                    """
+                    CREATE TABLE eval_run_results (
+                        job_id TEXT NOT NULL REFERENCES eval_runs(job_id) ON DELETE CASCADE,
+                        run_index INTEGER NOT NULL DEFAULT 1,
+                        suite_id TEXT NOT NULL REFERENCES eval_suites(id) ON DELETE CASCADE,
+                        case_id TEXT NOT NULL,
+                        status TEXT NOT NULL DEFAULT 'PENDING_REVIEW',
+                        score REAL NOT NULL DEFAULT 0.0,
+                        comment TEXT NOT NULL DEFAULT '',
+                        result_json TEXT NOT NULL DEFAULT '{}',
+                        updated_at REAL NOT NULL,
+                        PRIMARY KEY (job_id, run_index, case_id)
+                    )
+                    """
+                )
+                conn.execute(
+                    """
+                    INSERT INTO eval_run_results(
+                        job_id, run_index, suite_id, case_id, status, score, comment, result_json, updated_at
+                    )
+                    SELECT job_id, 1, suite_id, case_id, status, score, comment, result_json, updated_at
+                    FROM eval_run_results_legacy
+                    """
+                )
+                conn.execute("DROP TABLE eval_run_results_legacy")
+            finally:
+                conn.execute("PRAGMA foreign_keys=ON;")
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_eval_run_results_job_case ON eval_run_results(job_id, case_id, run_index)"
+        )
 
     # ------------------------------------------------------------------
     # Projects & Environments
@@ -693,7 +761,210 @@ class AskWorkbenchDB:
             )
             return cur.rowcount > 0
 
-    def get_suite_summary(self, suite_id: str) -> dict[str, Any]:
+    def _aggregate_case_iterations(self, rows: list[sqlite3.Row]) -> dict[str, Any]:
+        """Compute per-case N-run summary statistics from eval_run_results rows ordered by run_index."""
+        eval_rows = [
+            r for r in rows if str(r["status"] or "").upper() in _EVALUATED_STATUSES
+        ]
+        runs_count = len(rows)
+        evaluated_runs = len(eval_rows)
+        pass_cnt = sum(1 for r in eval_rows if str(r["status"]).upper() == "PASS")
+        partial_cnt = sum(1 for r in eval_rows if str(r["status"]).upper() == "PARTIAL")
+        fail_cnt = sum(1 for r in eval_rows if str(r["status"]).upper() == "FAIL")
+
+        if evaluated_runs > 0:
+            scores = [float(r["score"] or 0.0) for r in eval_rows]
+            mean_score = round(sum(scores) / len(scores), 4)
+            stddev_score = round(statistics.pstdev(scores), 4) if len(scores) > 1 else 0.0
+            if runs_count == 1:
+                agg_status = str(eval_rows[0]["status"]).upper()
+            elif pass_cnt == evaluated_runs:
+                agg_status = "PASS"
+            elif pass_cnt == 0 and partial_cnt == 0:
+                agg_status = "FAIL"
+            else:
+                agg_status = "PARTIAL"
+        else:
+            mean_score = 0.0
+            stddev_score = 0.0
+            agg_status = "PENDING"
+
+        is_flaky = evaluated_runs > 1 and 0 < pass_cnt < evaluated_runs
+        latest_row = rows[-1] if rows else None
+        if evaluated_runs > 1:
+            comment = (
+                f"{pass_cnt}/{evaluated_runs} runs passed "
+                f"(mean {round(mean_score * 100.0, 1)}%)"
+            )
+        elif latest_row is not None:
+            comment = str(latest_row["comment"] or "")
+        else:
+            comment = ""
+
+        return {
+            "status": agg_status,
+            "score": round(mean_score, 2) if evaluated_runs > 0 else None,
+            "mean_score": mean_score if evaluated_runs > 0 else None,
+            "stddev_score": stddev_score if evaluated_runs > 0 else 0.0,
+            "runs_count": runs_count,
+            "evaluated_runs": evaluated_runs,
+            "run_pass_count": pass_cnt,
+            "run_partial_count": partial_cnt,
+            "run_fail_count": fail_cnt,
+            "is_flaky": is_flaky,
+            "comment": comment,
+            "updated_at": max((float(r["updated_at"]) for r in rows), default=None),
+        }
+
+    def compute_run_summary(
+        self, job_id: str, suite_id: str | None = None
+    ) -> dict[str, Any]:
+        """Compute job-scoped summary metrics across all (run_index, case_id) iterations."""
+        with self._connect() as conn:
+            run_row = conn.execute(
+                "SELECT suite_id, runs_requested FROM eval_runs WHERE job_id = ?",
+                (job_id,),
+            ).fetchone()
+            resolved_suite = suite_id or (run_row["suite_id"] if run_row else None)
+            runs_requested = max(1, int(run_row["runs_requested"] or 1)) if run_row else 1
+
+            total_suite_cases = 0
+            case_order: dict[str, int] = {}
+            if resolved_suite:
+                for crow in conn.execute(
+                    "SELECT case_id, sort_order FROM eval_cases WHERE suite_id = ? ORDER BY sort_order ASC, case_id ASC",
+                    (resolved_suite,),
+                ).fetchall():
+                    total_suite_cases += 1
+                    case_order[crow["case_id"]] = int(crow["sort_order"])
+
+            rows = conn.execute(
+                """
+                SELECT run_index, case_id, status, score, comment, updated_at
+                FROM eval_run_results
+                WHERE job_id = ?
+                ORDER BY run_index ASC, case_id ASC
+                """,
+                (job_id,),
+            ).fetchall()
+
+            by_case: dict[str, list[sqlite3.Row]] = {}
+            by_run: dict[int, list[sqlite3.Row]] = {}
+            for row in rows:
+                by_case.setdefault(str(row["case_id"]), []).append(row)
+                by_run.setdefault(int(row["run_index"]), []).append(row)
+
+            pass_cnt = 0
+            partial_cnt = 0
+            fail_cnt = 0
+            flaky_cnt = 0
+            pass_at_k_cnt = 0
+            pass_all_k_cnt = 0
+            failing_ids: list[str] = []
+            case_score_sum = 0.0
+            evaluated_cases = 0
+
+            ordered_cids = sorted(
+                by_case.keys(),
+                key=lambda cid: (case_order.get(cid, 10**9), cid),
+            )
+            for cid in ordered_cids:
+                agg = self._aggregate_case_iterations(by_case[cid])
+                if agg["evaluated_runs"] <= 0:
+                    continue
+                evaluated_cases += 1
+                case_score_sum += float(agg["mean_score"] or 0.0)
+                st = agg["status"]
+                if st == "PASS":
+                    pass_cnt += 1
+                elif st == "PARTIAL":
+                    partial_cnt += 1
+                    failing_ids.append(cid)
+                elif st == "FAIL":
+                    fail_cnt += 1
+                    failing_ids.append(cid)
+                if agg["is_flaky"]:
+                    flaky_cnt += 1
+                if agg["run_pass_count"] >= 1:
+                    pass_at_k_cnt += 1
+                if agg["run_pass_count"] == agg["evaluated_runs"]:
+                    pass_all_k_cnt += 1
+
+            per_run: list[dict[str, Any]] = []
+            run_pcts: list[float] = []
+            all_eval_scores: list[float] = []
+            for r_idx in sorted(by_run.keys()):
+                r_rows = by_run[r_idx]
+                eval_r = [
+                    r for r in r_rows if str(r["status"] or "").upper() in _EVALUATED_STATUSES
+                ]
+                r_eval_cnt = len(eval_r)
+                r_pass = sum(1 for r in eval_r if str(r["status"]).upper() == "PASS")
+                r_partial = sum(1 for r in eval_r if str(r["status"]).upper() == "PARTIAL")
+                r_fail = sum(1 for r in eval_r if str(r["status"]).upper() == "FAIL")
+                r_scores = [float(r["score"] or 0.0) for r in eval_r]
+                all_eval_scores.extend(r_scores)
+                r_score_sum = round(sum(r_scores), 2)
+                r_pct = round((r_score_sum / r_eval_cnt) * 100.0, 1) if r_eval_cnt else 0.0
+                if r_eval_cnt:
+                    run_pcts.append(r_pct)
+                per_run.append(
+                    {
+                        "run_index": r_idx,
+                        "evaluated_cases": r_eval_cnt,
+                        "pass_count": r_pass,
+                        "partial_count": r_partial,
+                        "fail_count": r_fail,
+                        "total_score": r_score_sum,
+                        "score_pct": r_pct,
+                    }
+                )
+
+            mean_score_pct = (
+                round((sum(all_eval_scores) / len(all_eval_scores)) * 100.0, 1)
+                if all_eval_scores
+                else 0.0
+            )
+            stddev_score_pct = (
+                round(statistics.pstdev(run_pcts), 2) if len(run_pcts) > 1 else 0.0
+            )
+            pass_at_k_pct = (
+                round((pass_at_k_cnt / evaluated_cases) * 100.0, 1) if evaluated_cases else 0.0
+            )
+            pass_all_k_pct = (
+                round((pass_all_k_cnt / evaluated_cases) * 100.0, 1) if evaluated_cases else 0.0
+            )
+
+            return {
+                "job_id": job_id,
+                "total_cases": total_suite_cases or len(by_case),
+                "evaluated_cases": evaluated_cases,
+                "pass_count": pass_cnt,
+                "partial_count": partial_cnt,
+                "fail_count": fail_cnt,
+                "flaky_count": flaky_cnt,
+                "total_score": round(case_score_sum, 2),
+                "score_pct": mean_score_pct,
+                "mean_score_pct": mean_score_pct,
+                "stddev_score_pct": stddev_score_pct,
+                "pass_at_k_count": pass_at_k_cnt,
+                "pass_at_k_pct": pass_at_k_pct,
+                "pass_all_k_count": pass_all_k_cnt,
+                "pass_all_k_pct": pass_all_k_pct,
+                "runs_requested": runs_requested,
+                "completed_runs": len(per_run),
+                "completed_iterations": len(rows),
+                "per_run": per_run,
+                "failing_ids": failing_ids,
+                "updated_at": max((float(r["updated_at"]) for r in rows), default=None),
+            }
+
+    def get_suite_summary(
+        self, suite_id: str, *, job_id: str | None = None
+    ) -> dict[str, Any]:
+        if job_id:
+            return self.compute_run_summary(job_id, suite_id=suite_id)
+
         with self._connect() as conn:
             agg = conn.execute(
                 """
@@ -724,6 +995,18 @@ class AskWorkbenchDB:
                 (suite_id,),
             ).fetchall()
 
+            # Check if latest cases come from a multi-run job to surface stability metrics in Latest view too
+            latest_run_row = conn.execute(
+                """
+                SELECT job_id, runs_requested, summary_json
+                FROM eval_runs
+                WHERE suite_id = ? AND status IN ('completed', 'failed', 'cancelled')
+                ORDER BY started_at DESC
+                LIMIT 1
+                """,
+                (suite_id,),
+            ).fetchone()
+
             total_cases = int(agg["total_cases"] or 0) if agg else 0
             evaluated = int(agg["evaluated_cases"] or 0) if agg else 0
             pass_cnt = int(agg["pass_count"] or 0) if agg else 0
@@ -731,14 +1014,50 @@ class AskWorkbenchDB:
             fail_cnt = int(agg["fail_count"] or 0) if agg else 0
             total_score = round(float(agg["total_score"] or 0.0), 2) if agg else 0.0
             score_pct = round((total_score / evaluated) * 100.0, 1) if evaluated else 0.0
+
+            runs_requested = 1
+            mean_score_pct = score_pct
+            stddev_score_pct = 0.0
+            flaky_count = 0
+            pass_at_k_count = pass_cnt
+            pass_at_k_pct = round((pass_cnt / evaluated) * 100.0, 1) if evaluated else 0.0
+            pass_all_k_count = pass_cnt
+            pass_all_k_pct = pass_at_k_pct
+            per_run: list[dict[str, Any]] = []
+            latest_job_id: str | None = None
+
+            if latest_run_row and int(latest_run_row["runs_requested"] or 1) > 1:
+                latest_job_id = str(latest_run_row["job_id"])
+                latest_sum = self._safe_json_obj(latest_run_row["summary_json"])
+                runs_requested = int(latest_run_row["runs_requested"] or 1)
+                if latest_sum:
+                    mean_score_pct = float(latest_sum.get("mean_score_pct", score_pct))
+                    stddev_score_pct = float(latest_sum.get("stddev_score_pct", 0.0))
+                    flaky_count = int(latest_sum.get("flaky_count", 0))
+                    pass_at_k_count = int(latest_sum.get("pass_at_k_count", pass_cnt))
+                    pass_at_k_pct = float(latest_sum.get("pass_at_k_pct", pass_at_k_pct))
+                    pass_all_k_count = int(latest_sum.get("pass_all_k_count", pass_cnt))
+                    pass_all_k_pct = float(latest_sum.get("pass_all_k_pct", pass_all_k_pct))
+                    per_run = list(latest_sum.get("per_run") or [])
+
             return {
+                "job_id": latest_job_id,
                 "total_cases": total_cases,
                 "evaluated_cases": evaluated,
                 "pass_count": pass_cnt,
                 "partial_count": partial_cnt,
                 "fail_count": fail_cnt,
+                "flaky_count": flaky_count,
                 "total_score": total_score,
                 "score_pct": score_pct,
+                "mean_score_pct": mean_score_pct,
+                "stddev_score_pct": stddev_score_pct,
+                "pass_at_k_count": pass_at_k_count,
+                "pass_at_k_pct": pass_at_k_pct,
+                "pass_all_k_count": pass_all_k_count,
+                "pass_all_k_pct": pass_all_k_pct,
+                "runs_requested": runs_requested,
+                "per_run": per_run,
                 "failing_ids": [r["case_id"] for r in fail_rows],
                 "updated_at": agg["updated_at"] if agg else None,
             }
@@ -754,7 +1073,21 @@ class AskWorkbenchDB:
         limit: int = 200,
         offset: int = 0,
         include_details: bool = False,
+        job_id: str | None = None,
     ) -> dict[str, Any]:
+        if job_id:
+            return self._query_cases_for_job(
+                suite_id,
+                job_id=job_id,
+                status=status,
+                turn_filter=turn_filter,
+                search=search,
+                sort_by=sort_by,
+                limit=limit,
+                offset=offset,
+                include_details=include_details,
+            )
+
         where_parts = ["c.suite_id = ?"]
         params: list[Any] = [suite_id]
 
@@ -835,10 +1168,31 @@ class AskWorkbenchDB:
                 tuple([*params, max(1, min(limit, 1000)), max(0, offset)]),
             ).fetchall()
 
+            # Batch fetch iteration stability metrics if any latest rows came from multi-run jobs
+            job_ids = {str(r["job_id"]) for r in rows if r["job_id"]}
+            iter_stats: dict[tuple[str, str], dict[str, Any]] = {}
+            if job_ids:
+                placeholders = ", ".join("?" for _ in job_ids)
+                iter_rows = conn.execute(
+                    f"""
+                    SELECT job_id, case_id, run_index, status, score, comment, updated_at
+                    FROM eval_run_results
+                    WHERE job_id IN ({placeholders})
+                    ORDER BY run_index ASC
+                    """,
+                    tuple(sorted(job_ids)),
+                ).fetchall()
+                grouped: dict[tuple[str, str], list[sqlite3.Row]] = {}
+                for ir in iter_rows:
+                    grouped.setdefault((str(ir["job_id"]), str(ir["case_id"])), []).append(ir)
+                for key, grp in grouped.items():
+                    if len(grp) > 1:
+                        iter_stats[key] = self._aggregate_case_iterations(grp)
+
             items: list[dict[str, Any]] = []
             for row in rows:
                 st = str(row["status"] or "PENDING").upper()
-                if st not in ("PASS", "PARTIAL", "FAIL"):
+                if st not in _EVALUATED_STATUSES:
                     st = "PENDING"
                 entry: dict[str, Any] = {
                     "id": row["case_id"],
@@ -852,6 +1206,19 @@ class AskWorkbenchDB:
                     "updated_at": row["updated_at"],
                     "job_id": row["job_id"],
                 }
+                multi = iter_stats.get((str(row["job_id"] or ""), str(row["case_id"])))
+                if multi:
+                    entry.update(
+                        {
+                            "runs_count": multi["runs_count"],
+                            "run_pass_count": multi["run_pass_count"],
+                            "run_partial_count": multi["run_partial_count"],
+                            "run_fail_count": multi["run_fail_count"],
+                            "mean_score": multi["mean_score"],
+                            "stddev_score": multi["stddev_score"],
+                            "is_flaky": multi["is_flaky"],
+                        }
+                    )
                 if include_details:
                     entry["turns"] = self._merge_case_and_result_turns(
                         self._safe_json_list(row["turns_json"]),
@@ -867,8 +1234,225 @@ class AskWorkbenchDB:
                 "has_more": (offset + len(items)) < total,
             }
 
-    def get_case_detail(self, suite_id: str, case_id: str) -> dict[str, Any]:
+    def _query_cases_for_job(
+        self,
+        suite_id: str,
+        *,
+        job_id: str,
+        status: str = "ALL",
+        turn_filter: str = "ALL",
+        search: str = "",
+        sort_by: str = "ORDER",
+        limit: int = 200,
+        offset: int = 0,
+        include_details: bool = False,
+    ) -> dict[str, Any]:
         with self._connect() as conn:
+            run_row = conn.execute(
+                "SELECT case_ids_filter FROM eval_runs WHERE job_id = ? AND suite_id = ?",
+                (job_id, suite_id),
+            ).fetchone()
+            if not run_row:
+                raise KeyError(f"Eval run '{job_id}' not found in suite '{suite_id}'.")
+
+            case_rows = conn.execute(
+                """
+                SELECT case_id, sort_order, first_question, turn_count, tags_json, turns_json, updated_at
+                FROM eval_cases
+                WHERE suite_id = ?
+                ORDER BY sort_order ASC, case_id ASC
+                """,
+                (suite_id,),
+            ).fetchall()
+
+            run_res_rows = conn.execute(
+                """
+                SELECT run_index, case_id, status, score, comment, result_json, updated_at
+                FROM eval_run_results
+                WHERE job_id = ?
+                ORDER BY run_index ASC
+                """,
+                (job_id,),
+            ).fetchall()
+
+            by_case: dict[str, list[sqlite3.Row]] = {}
+            for rr in run_res_rows:
+                by_case.setdefault(str(rr["case_id"]), []).append(rr)
+
+            is_targeted = bool(str(run_row["case_ids_filter"] or "").strip())
+            allowed_statuses: set[str] | None = None
+            raw_tokens = [tok.strip().upper() for tok in (status or "ALL").split(",") if tok.strip()]
+            if raw_tokens and "ALL" not in raw_tokens:
+                valid = {tok for tok in raw_tokens if tok in ("PASS", "PARTIAL", "FAIL", "PENDING")}
+                if valid and len(valid) < 4:
+                    allowed_statuses = valid
+
+            tf_upper = (turn_filter or "ALL").upper()
+            q = search.strip().lower()
+
+            matched: list[dict[str, Any]] = []
+            for crow in case_rows:
+                cid = str(crow["case_id"])
+                iters = by_case.get(cid, [])
+                if is_targeted and not iters:
+                    continue
+
+                if tf_upper == "MULTI" and int(crow["turn_count"]) <= 1:
+                    continue
+                if tf_upper == "SINGLE" and int(crow["turn_count"]) != 1:
+                    continue
+
+                if iters:
+                    agg = self._aggregate_case_iterations(iters)
+                    st = agg["status"]
+                    score = agg["score"]
+                    comment = agg["comment"]
+                    updated_at = agg["updated_at"]
+                    first_res_json = iters[-1]["result_json"]
+                else:
+                    agg = None
+                    st = "PENDING"
+                    score = None
+                    comment = ""
+                    updated_at = crow["updated_at"]
+                    first_res_json = None
+
+                if allowed_statuses is not None and st not in allowed_statuses:
+                    continue
+
+                if q:
+                    haystack = " ".join(
+                        [
+                            cid.lower(),
+                            str(crow["first_question"] or "").lower(),
+                            comment.lower(),
+                            str(crow["turns_json"] or "").lower(),
+                            " ".join(str(ir["result_json"] or "").lower() for ir in iters),
+                        ]
+                    )
+                    if q not in haystack:
+                        continue
+
+                entry: dict[str, Any] = {
+                    "id": cid,
+                    "sort_order": int(crow["sort_order"]),
+                    "first_question": crow["first_question"],
+                    "turn_count": int(crow["turn_count"]),
+                    "tags": self._safe_json_list(crow["tags_json"]),
+                    "status": st,
+                    "score": score,
+                    "comment": comment,
+                    "updated_at": updated_at,
+                    "job_id": job_id,
+                }
+                if agg and agg["runs_count"] > 1:
+                    entry.update(
+                        {
+                            "runs_count": agg["runs_count"],
+                            "run_pass_count": agg["run_pass_count"],
+                            "run_partial_count": agg["run_partial_count"],
+                            "run_fail_count": agg["run_fail_count"],
+                            "mean_score": agg["mean_score"],
+                            "stddev_score": agg["stddev_score"],
+                            "is_flaky": agg["is_flaky"],
+                        }
+                    )
+                if include_details:
+                    entry["turns"] = self._merge_case_and_result_turns(
+                        self._safe_json_list(crow["turns_json"]),
+                        self._safe_json_obj(first_res_json) if first_res_json else None,
+                    )
+                matched.append(entry)
+
+            sb = (sort_by or "ORDER").upper()
+            if sb == "STATUS":
+                rank = {"FAIL": 0, "PARTIAL": 1, "PENDING": 2, "PASS": 3}
+                matched.sort(key=lambda e: (rank.get(e["status"], 4), e["sort_order"], e["id"]))
+            elif sb == "ID":
+                matched.sort(key=lambda e: e["id"])
+
+            total = len(matched)
+            clamped_limit = max(1, min(limit, 1000))
+            clamped_offset = max(0, offset)
+            page = matched[clamped_offset : clamped_offset + clamped_limit]
+            return {
+                "cases": page,
+                "total": total,
+                "limit": limit,
+                "offset": offset,
+                "has_more": (clamped_offset + len(page)) < total,
+            }
+
+    def get_case_detail(
+        self, suite_id: str, case_id: str, *, job_id: str | None = None
+    ) -> dict[str, Any]:
+        with self._connect() as conn:
+            if job_id:
+                case_row = conn.execute(
+                    """
+                    SELECT case_id, sort_order, first_question, turn_count, turns_json, tags_json, updated_at
+                    FROM eval_cases
+                    WHERE suite_id = ? AND LOWER(case_id) = LOWER(?)
+                    """,
+                    (suite_id, case_id.strip()),
+                ).fetchone()
+                if not case_row:
+                    raise KeyError(f"Eval case '{case_id}' not found in suite '{suite_id}'.")
+
+                canonical_cid = str(case_row["case_id"])
+                case_turns = self._safe_json_list(case_row["turns_json"])
+                iter_rows = conn.execute(
+                    """
+                    SELECT run_index, status, score, comment, result_json, updated_at
+                    FROM eval_run_results
+                    WHERE job_id = ? AND LOWER(case_id) = LOWER(?)
+                    ORDER BY run_index ASC
+                    """,
+                    (job_id, canonical_cid),
+                ).fetchall()
+
+                iterations = self._build_iteration_payloads(case_turns, iter_rows)
+                if iter_rows:
+                    agg = self._aggregate_case_iterations(iter_rows)
+                    eval_review = {
+                        "status": agg["status"],
+                        "score": float(agg["mean_score"] or 0.0),
+                        "comment": agg["comment"],
+                    }
+                    primary_turns = iterations[0]["turns"] if iterations else self._merge_case_and_result_turns(case_turns, None)
+                    updated_at = agg["updated_at"] or case_row["updated_at"]
+                else:
+                    agg = None
+                    eval_review = {"status": "PENDING", "score": 0.0, "comment": ""}
+                    primary_turns = self._merge_case_and_result_turns(case_turns, None)
+                    updated_at = case_row["updated_at"]
+
+                out: dict[str, Any] = {
+                    "id": canonical_cid,
+                    "suite_id": suite_id,
+                    "sort_order": int(case_row["sort_order"]),
+                    "turn_count": int(case_row["turn_count"]),
+                    "tags": self._safe_json_list(case_row["tags_json"]),
+                    "eval_review": eval_review,
+                    "turns": primary_turns,
+                    "iterations": iterations,
+                    "job_id": job_id,
+                    "updated_at": updated_at,
+                }
+                if agg:
+                    out.update(
+                        {
+                            "runs_count": agg["runs_count"],
+                            "run_pass_count": agg["run_pass_count"],
+                            "run_partial_count": agg["run_partial_count"],
+                            "run_fail_count": agg["run_fail_count"],
+                            "mean_score": agg["mean_score"],
+                            "stddev_score": agg["stddev_score"],
+                            "is_flaky": agg["is_flaky"],
+                        }
+                    )
+                return out
+
             row = conn.execute(
                 """
                 SELECT c.case_id, c.sort_order, c.first_question, c.turn_count,
@@ -888,55 +1472,231 @@ class AskWorkbenchDB:
             res_obj = self._safe_json_obj(row["result_json"]) if row["result_json"] else None
             merged_turns = self._merge_case_and_result_turns(case_turns, res_obj)
             st = str(row["status"] or "PENDING").upper()
-            if st not in ("PASS", "PARTIAL", "FAIL"):
+            if st not in _EVALUATED_STATUSES:
                 st = "PENDING"
-            return {
+
+            iterations: list[dict[str, Any]] = []
+            agg_multi: dict[str, Any] | None = None
+            if row["job_id"]:
+                iter_rows = conn.execute(
+                    """
+                    SELECT run_index, status, score, comment, result_json, updated_at
+                    FROM eval_run_results
+                    WHERE job_id = ? AND LOWER(case_id) = LOWER(?)
+                    ORDER BY run_index ASC
+                    """,
+                    (row["job_id"], row["case_id"]),
+                ).fetchall()
+                if iter_rows:
+                    iterations = self._build_iteration_payloads(case_turns, iter_rows)
+                    agg_multi = self._aggregate_case_iterations(iter_rows)
+
+            eval_rev = {
+                "status": agg_multi["status"] if (agg_multi and agg_multi["runs_count"] > 1) else st,
+                "score": float(agg_multi["mean_score"] or 0.0)
+                if (agg_multi and agg_multi["runs_count"] > 1)
+                else (float(row["score"]) if row["score"] is not None else 0.0),
+                "comment": agg_multi["comment"]
+                if (agg_multi and agg_multi["runs_count"] > 1)
+                else (row["comment"] or ""),
+            }
+            out = {
                 "id": row["case_id"],
                 "suite_id": suite_id,
                 "sort_order": int(row["sort_order"]),
                 "turn_count": int(row["turn_count"]),
                 "tags": self._safe_json_list(row["tags_json"]),
-                "eval_review": {
-                    "status": st,
-                    "score": float(row["score"]) if row["score"] is not None else 0.0,
-                    "comment": row["comment"] or "",
-                },
+                "eval_review": eval_rev,
                 "turns": merged_turns,
+                "iterations": iterations,
                 "job_id": row["job_id"],
                 "updated_at": row["eval_updated_at"] or row["case_updated_at"],
             }
+            if agg_multi:
+                out.update(
+                    {
+                        "runs_count": agg_multi["runs_count"],
+                        "run_pass_count": agg_multi["run_pass_count"],
+                        "run_partial_count": agg_multi["run_partial_count"],
+                        "run_fail_count": agg_multi["run_fail_count"],
+                        "mean_score": agg_multi["mean_score"],
+                        "stddev_score": agg_multi["stddev_score"],
+                        "is_flaky": agg_multi["is_flaky"],
+                    }
+                )
+            return out
 
-    def list_full_results_for_export(self, suite_id: str) -> list[dict[str, Any]]:
+    def _build_iteration_payloads(
+        self, case_turns: list[dict[str, Any]], iter_rows: list[sqlite3.Row]
+    ) -> list[dict[str, Any]]:
+        payloads: list[dict[str, Any]] = []
+        for ir in iter_rows:
+            r_obj = self._safe_json_obj(ir["result_json"]) if ir["result_json"] else None
+            ist = str(ir["status"] or "PENDING").upper()
+            if ist not in _EVALUATED_STATUSES:
+                ist = "PENDING"
+            payloads.append(
+                {
+                    "run_index": int(ir["run_index"]),
+                    "eval_review": {
+                        "status": ist,
+                        "score": float(ir["score"]) if ir["score"] is not None else 0.0,
+                        "comment": ir["comment"] or "",
+                    },
+                    "turns": self._merge_case_and_result_turns(case_turns, r_obj),
+                    "updated_at": ir["updated_at"],
+                }
+            )
+        return payloads
+
+    def list_full_results_for_export(
+        self,
+        suite_id: str,
+        *,
+        job_id: str | None = None,
+        run_index: int | None = None,
+        all_iterations: bool = False,
+    ) -> list[dict[str, Any]]:
         with self._connect() as conn:
-            rows = conn.execute(
-                """
-                SELECT c.case_id, c.turns_json, r.status, r.score, r.comment, r.result_json
-                FROM eval_cases c
-                LEFT JOIN eval_latest_results r
-                    ON r.suite_id = c.suite_id AND r.case_id = c.case_id
-                WHERE c.suite_id = ?
-                ORDER BY c.sort_order ASC, c.case_id ASC
-                """,
-                (suite_id,),
-            ).fetchall()
-            out: list[dict[str, Any]] = []
+            if job_id:
+                run_row = conn.execute(
+                    "SELECT case_ids_filter FROM eval_runs WHERE job_id = ? AND suite_id = ?",
+                    (job_id, suite_id),
+                ).fetchone()
+                if not run_row:
+                    raise KeyError(f"Eval run '{job_id}' not found in suite '{suite_id}'.")
+
+                if all_iterations and run_index is None:
+                    rows = conn.execute(
+                        """
+                        SELECT c.case_id, c.turns_json, rr.run_index, rr.status, rr.score, rr.comment, rr.result_json
+                        FROM eval_run_results rr
+                        JOIN eval_cases c
+                            ON c.suite_id = rr.suite_id AND c.case_id = rr.case_id
+                        WHERE rr.job_id = ?
+                        ORDER BY c.sort_order ASC, c.case_id ASC, rr.run_index ASC
+                        """,
+                        (job_id,),
+                    ).fetchall()
+                    out: list[dict[str, Any]] = []
+                    for row in rows:
+                        case_turns = self._safe_json_list(row["turns_json"])
+                        res_obj = self._safe_json_obj(row["result_json"]) if row["result_json"] else None
+                        merged_turns = self._merge_case_and_result_turns(case_turns, res_obj)
+                        st = str(row["status"] or "PENDING").upper()
+                        rev = {
+                            "status": st,
+                            "score": float(row["score"]) if row["score"] is not None else 0.0,
+                            "comment": row["comment"] or "",
+                        }
+                        out.append(
+                            {
+                                "id": row["case_id"],
+                                "run_index": int(row["run_index"]),
+                                "eval_review": rev,
+                                "uat_review": rev,
+                                "turns": merged_turns,
+                            }
+                        )
+                    return out
+
+                target_run_idx = run_index if run_index is not None else 1
+                is_targeted = bool(str(run_row["case_ids_filter"] or "").strip())
+                join_kw = "JOIN" if is_targeted else "LEFT JOIN"
+                rows = conn.execute(
+                    f"""
+                    SELECT c.case_id, c.turns_json, rr.status, rr.score, rr.comment, rr.result_json
+                    FROM eval_cases c
+                    {join_kw} eval_run_results rr
+                        ON rr.suite_id = c.suite_id AND rr.case_id = c.case_id
+                       AND rr.job_id = ? AND rr.run_index = ?
+                    WHERE c.suite_id = ?
+                    ORDER BY c.sort_order ASC, c.case_id ASC
+                    """,
+                    (job_id, target_run_idx, suite_id),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT c.case_id, c.turns_json, r.status, r.score, r.comment, r.result_json
+                    FROM eval_cases c
+                    LEFT JOIN eval_latest_results r
+                        ON r.suite_id = c.suite_id AND r.case_id = c.case_id
+                    WHERE c.suite_id = ?
+                    ORDER BY c.sort_order ASC, c.case_id ASC
+                    """,
+                    (suite_id,),
+                ).fetchall()
+
+            out = []
             for row in rows:
                 case_turns = self._safe_json_list(row["turns_json"])
                 res_obj = self._safe_json_obj(row["result_json"]) if row["result_json"] else None
                 merged_turns = self._merge_case_and_result_turns(case_turns, res_obj)
                 st = str(row["status"] or "PENDING").upper()
+                rev = {
+                    "status": st,
+                    "score": float(row["score"]) if row["score"] is not None else 0.0,
+                    "comment": row["comment"] or "",
+                }
                 out.append(
                     {
                         "id": row["case_id"],
-                        "uat_review": {
-                            "status": st,
-                            "score": float(row["score"]) if row["score"] is not None else 0.0,
-                            "comment": row["comment"] or "",
-                        },
+                        "eval_review": rev,
+                        "uat_review": rev,
                         "turns": merged_turns,
                     }
                 )
             return out
+
+    def load_runner_inputs(
+        self, suite_id: str
+    ) -> tuple[dict[str, Any], str, str, list[dict[str, Any]], dict[str, dict[int, dict[str, Any]]]]:
+        """Load suite config, rubric, display name, ordered cases, and cached prior turns for eval runner."""
+        with self._connect() as conn:
+            srow = conn.execute(
+                "SELECT config_json, rubric_md, name FROM eval_suites WHERE id = ?",
+                (suite_id,),
+            ).fetchone()
+            if not srow:
+                raise KeyError(f"Eval suite '{suite_id}' not found.")
+
+            case_rows = conn.execute(
+                """
+                SELECT case_id, turns_json
+                FROM eval_cases
+                WHERE suite_id = ?
+                ORDER BY sort_order ASC, case_id ASC
+                """,
+                (suite_id,),
+            ).fetchall()
+            questions = [
+                {"id": str(r["case_id"]), "turns": self._safe_json_list(r["turns_json"])}
+                for r in case_rows
+            ]
+
+            cached: dict[str, dict[int, dict[str, Any]]] = {}
+            res_rows = conn.execute(
+                "SELECT case_id, result_json FROM eval_latest_results WHERE suite_id = ?",
+                (suite_id,),
+            ).fetchall()
+            for row in res_rows:
+                rec = self._safe_json_obj(row["result_json"])
+                t_map = {
+                    int(tr["turn"]): tr
+                    for tr in (rec.get("turns") or [])
+                    if isinstance(tr, dict) and isinstance(tr.get("turn"), int)
+                }
+                if t_map:
+                    cached[str(row["case_id"])] = t_map
+
+            return (
+                self._safe_json_obj(srow["config_json"]),
+                str(srow["rubric_md"] or ""),
+                str(srow["name"] or ""),
+                questions,
+                cached,
+            )
 
     # ------------------------------------------------------------------
     # Eval Runs, Results, and Logs
@@ -950,14 +1710,22 @@ class AskWorkbenchDB:
         suite_id: str,
         endpoint: str = "",
         command: list[str] | None = None,
+        runs_requested: int = 1,
+        case_ids_filter: str = "",
+        pinned: bool = False,
+        git_sha: str = "",
+        config_snapshot: dict[str, Any] | None = None,
+        rubric_snapshot_md: str = "",
     ) -> None:
         now = time.time()
         with self._connect() as conn:
             conn.execute(
                 """
                 INSERT INTO eval_runs(
-                    job_id, project_id, env, suite_id, status, endpoint, command_json, summary_json, started_at
-                ) VALUES (?, ?, ?, ?, 'running', ?, ?, '{}', ?)
+                    job_id, project_id, env, suite_id, status, endpoint, command_json, summary_json,
+                    runs_requested, case_ids_filter, pinned, git_sha, config_snapshot_json, rubric_snapshot_md,
+                    started_at
+                ) VALUES (?, ?, ?, ?, 'running', ?, ?, '{}', ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     job_id,
@@ -966,6 +1734,12 @@ class AskWorkbenchDB:
                     suite_id,
                     endpoint,
                     json.dumps(command or [], ensure_ascii=False),
+                    max(1, int(runs_requested)),
+                    case_ids_filter.strip(),
+                    1 if pinned else 0,
+                    git_sha.strip(),
+                    json.dumps(config_snapshot or {}, ensure_ascii=False),
+                    rubric_snapshot_md or "",
                     now,
                 ),
             )
@@ -975,6 +1749,15 @@ class AskWorkbenchDB:
             conn.execute(
                 "INSERT INTO eval_run_logs(job_id, seq, line) VALUES (?, ?, ?)",
                 (job_id, seq, line),
+            )
+
+    def append_run_logs_batch(self, job_id: str, entries: list[tuple[int, str]]) -> None:
+        if not entries:
+            return
+        with self._connect() as conn:
+            conn.executemany(
+                "INSERT INTO eval_run_logs(job_id, seq, line) VALUES (?, ?, ?)",
+                [(job_id, seq, line) for seq, line in entries],
             )
 
     def get_run_logs(self, job_id: str) -> list[str]:
@@ -999,10 +1782,12 @@ class AskWorkbenchDB:
                 "SELECT suite_id FROM eval_runs WHERE job_id = ?", (job_id,)
             ).fetchone()
             suite_id = row["suite_id"] if row else None
-            sum_json = json.dumps(
-                summary if summary is not None else (self.get_suite_summary(suite_id) if suite_id else {}),
-                ensure_ascii=False,
+            computed_sum = (
+                summary
+                if summary is not None
+                else self.compute_run_summary(job_id, suite_id=suite_id)
             )
+            sum_json = json.dumps(computed_sum, ensure_ascii=False)
             conn.execute(
                 """
                 UPDATE eval_runs
@@ -1014,6 +1799,35 @@ class AskWorkbenchDB:
             if suite_id:
                 self._prune_old_runs_locked(conn, suite_id, keep=30)
 
+    def mark_interrupted_runs(self) -> int:
+        """Mark any leftover in-progress runs from a previous crash/restart as interrupted."""
+        now = time.time()
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                UPDATE eval_runs
+                SET status = 'interrupted', finished_at = COALESCE(finished_at, ?)
+                WHERE status = 'running'
+                """,
+                (now,),
+            )
+            return cur.rowcount
+
+    def set_run_pinned(self, job_id: str, pinned: bool) -> dict[str, Any]:
+        with self._connect() as conn:
+            cur = conn.execute(
+                "UPDATE eval_runs SET pinned = ? WHERE job_id = ?",
+                (1 if pinned else 0, job_id),
+            )
+            if cur.rowcount == 0:
+                raise KeyError(f"Eval run not found: {job_id}")
+        return self.get_run(job_id)
+
+    def delete_run(self, job_id: str) -> bool:
+        with self._connect() as conn:
+            cur = conn.execute("DELETE FROM eval_runs WHERE job_id = ?", (job_id,))
+            return cur.rowcount > 0
+
     def record_case_result(
         self,
         *,
@@ -1021,28 +1835,32 @@ class AskWorkbenchDB:
         case_id: str,
         record: dict[str, Any],
         job_id: str | None = None,
+        run_index: int = 1,
     ) -> None:
         now = time.time()
-        rev = record.get("uat_review") or record.get("eval_review") or {}
+        rev = record.get("eval_review") or record.get("uat_review") or {}
         status = str(rev.get("status") or "PENDING_REVIEW").upper()
         score = float(rev.get("score") or 0.0)
         comment = str(rev.get("comment") or "")
         res_json = json.dumps(record, ensure_ascii=False)
+        safe_run_idx = max(1, int(run_index))
 
         with self._connect() as conn:
             if job_id:
                 conn.execute(
                     """
-                    INSERT INTO eval_run_results(job_id, suite_id, case_id, status, score, comment, result_json, updated_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(job_id, case_id) DO UPDATE SET
+                    INSERT INTO eval_run_results(
+                        job_id, run_index, suite_id, case_id, status, score, comment, result_json, updated_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(job_id, run_index, case_id) DO UPDATE SET
                         status = excluded.status,
                         score = excluded.score,
                         comment = excluded.comment,
                         result_json = excluded.result_json,
                         updated_at = excluded.updated_at
                     """,
-                    (job_id, suite_id, case_id, status, score, comment, res_json, now),
+                    (job_id, safe_run_idx, suite_id, case_id, status, score, comment, res_json, now),
                 )
             conn.execute(
                 """
@@ -1074,21 +1892,26 @@ class AskWorkbenchDB:
                 "endpoint": row["endpoint"],
                 "command": self._safe_json_list(row["command_json"]),
                 "summary": self._safe_json_obj(row["summary_json"]),
+                "runs_requested": int(row["runs_requested"] or 1),
+                "case_ids_filter": row["case_ids_filter"] or "",
+                "pinned": bool(row["pinned"]),
+                "git_sha": row["git_sha"] or "",
                 "started_at": row["started_at"],
                 "finished_at": row["finished_at"],
             }
 
-    def list_runs(self, suite_id: str, limit: int = 20) -> list[dict[str, Any]]:
+    def list_runs(self, suite_id: str, limit: int = 30) -> list[dict[str, Any]]:
         with self._connect() as conn:
             rows = conn.execute(
                 """
-                SELECT job_id, project_id, env, suite_id, status, exit_code, endpoint, summary_json, started_at, finished_at
+                SELECT job_id, project_id, env, suite_id, status, exit_code, endpoint, summary_json,
+                       runs_requested, case_ids_filter, pinned, git_sha, started_at, finished_at
                 FROM eval_runs
                 WHERE suite_id = ?
-                ORDER BY started_at DESC
+                ORDER BY pinned DESC, started_at DESC
                 LIMIT ?
                 """,
-                (suite_id, max(1, min(limit, 100))),
+                (suite_id, max(1, min(limit, 200))),
             ).fetchall()
             return [
                 {
@@ -1100,19 +1923,124 @@ class AskWorkbenchDB:
                     "exit_code": r["exit_code"],
                     "endpoint": r["endpoint"],
                     "summary": self._safe_json_obj(r["summary_json"]),
+                    "runs_requested": int(r["runs_requested"] or 1),
+                    "case_ids_filter": r["case_ids_filter"] or "",
+                    "pinned": bool(r["pinned"]),
+                    "git_sha": r["git_sha"] or "",
                     "started_at": r["started_at"],
                     "finished_at": r["finished_at"],
                 }
                 for r in rows
             ]
 
+    def compare_runs(
+        self, suite_id: str, base_job_id: str, target_job_id: str
+    ) -> dict[str, Any]:
+        """Compare per-case outcomes and scores between two historical runs."""
+        base_run = self.get_run(base_job_id)
+        target_run = self.get_run(target_job_id)
+        if base_run["suite_id"] != suite_id or target_run["suite_id"] != suite_id:
+            raise KeyError("Both runs must belong to the specified suite.")
+
+        base_summary = self.compute_run_summary(base_job_id, suite_id=suite_id)
+        target_summary = self.compute_run_summary(target_job_id, suite_id=suite_id)
+
+        with self._connect() as conn:
+            case_order = {
+                str(r["case_id"]): int(r["sort_order"])
+                for r in conn.execute(
+                    "SELECT case_id, sort_order FROM eval_cases WHERE suite_id = ?",
+                    (suite_id,),
+                ).fetchall()
+            }
+            base_rows = conn.execute(
+                "SELECT run_index, case_id, status, score, comment, updated_at FROM eval_run_results WHERE job_id = ? ORDER BY run_index ASC",
+                (base_job_id,),
+            ).fetchall()
+            target_rows = conn.execute(
+                "SELECT run_index, case_id, status, score, comment, updated_at FROM eval_run_results WHERE job_id = ? ORDER BY run_index ASC",
+                (target_job_id,),
+            ).fetchall()
+
+        base_by_case: dict[str, list[sqlite3.Row]] = {}
+        for r in base_rows:
+            base_by_case.setdefault(str(r["case_id"]), []).append(r)
+
+        target_by_case: dict[str, list[sqlite3.Row]] = {}
+        for r in target_rows:
+            target_by_case.setdefault(str(r["case_id"]), []).append(r)
+
+        all_cids = sorted(
+            set(base_by_case.keys()) | set(target_by_case.keys()),
+            key=lambda c: (case_order.get(c, 10**9), c),
+        )
+
+        regressions: list[dict[str, Any]] = []
+        improvements: list[dict[str, Any]] = []
+        unchanged: list[dict[str, Any]] = []
+
+        for cid in all_cids:
+            b_agg = self._aggregate_case_iterations(base_by_case[cid]) if cid in base_by_case else None
+            t_agg = self._aggregate_case_iterations(target_by_case[cid]) if cid in target_by_case else None
+            b_score = float(b_agg["mean_score"]) if b_agg and b_agg["mean_score"] is not None else None
+            t_score = float(t_agg["mean_score"]) if t_agg and t_agg["mean_score"] is not None else None
+            b_st = b_agg["status"] if b_agg else "MISSING"
+            t_st = t_agg["status"] if t_agg else "MISSING"
+            delta = (
+                round(t_score - b_score, 4)
+                if (b_score is not None and t_score is not None)
+                else None
+            )
+            diff_item = {
+                "case_id": cid,
+                "base_status": b_st,
+                "target_status": t_st,
+                "base_score": b_score,
+                "target_score": t_score,
+                "score_delta": delta,
+                "base_runs": b_agg["runs_count"] if b_agg else 0,
+                "target_runs": t_agg["runs_count"] if t_agg else 0,
+                "base_pass_count": b_agg["run_pass_count"] if b_agg else 0,
+                "target_pass_count": t_agg["run_pass_count"] if t_agg else 0,
+            }
+            if delta is not None and delta < -0.001:
+                regressions.append(diff_item)
+            elif delta is not None and delta > 0.001:
+                improvements.append(diff_item)
+            elif b_st != t_st and b_st == "PASS" and t_st in ("PARTIAL", "FAIL"):
+                regressions.append(diff_item)
+            elif b_st != t_st and b_st in ("PARTIAL", "FAIL") and t_st == "PASS":
+                improvements.append(diff_item)
+            else:
+                unchanged.append(diff_item)
+
+        score_delta_pct = round(
+            float(target_summary.get("mean_score_pct", 0.0))
+            - float(base_summary.get("mean_score_pct", 0.0)),
+            1,
+        )
+        return {
+            "suite_id": suite_id,
+            "base_run": {**base_run, "summary": base_summary},
+            "target_run": {**target_run, "summary": target_summary},
+            "score_delta_pct": score_delta_pct,
+            "regressions": regressions,
+            "improvements": improvements,
+            "unchanged_count": len(unchanged),
+        }
+
     def _prune_old_runs_locked(self, conn: sqlite3.Connection, suite_id: str, keep: int = 30) -> None:
         conn.execute(
             """
             DELETE FROM eval_runs
-            WHERE suite_id = ? AND job_id NOT IN (
-                SELECT job_id FROM eval_runs WHERE suite_id = ? ORDER BY started_at DESC LIMIT ?
-            )
+            WHERE suite_id = ?
+              AND COALESCE(pinned, 0) = 0
+              AND job_id NOT IN (
+                  SELECT job_id FROM eval_runs
+                  WHERE suite_id = ? AND COALESCE(pinned, 0) = 0
+                  ORDER BY started_at DESC
+                  LIMIT ?
+              )
             """,
             (suite_id, suite_id, keep),
         )
@@ -1158,7 +2086,7 @@ class AskWorkbenchDB:
         merged: list[dict[str, Any]] = []
         for idx, ct in enumerate(case_turns, 1):
             rt = res_turns_by_num.get(idx) or {}
-            rev = rt.get("uat_review") or rt.get("eval_review") or {"status": "PENDING"}
+            rev = rt.get("eval_review") or rt.get("uat_review") or {"status": "PENDING"}
             merged.append(
                 {
                     "turn": idx,

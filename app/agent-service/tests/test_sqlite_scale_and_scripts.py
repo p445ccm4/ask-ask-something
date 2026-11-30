@@ -11,8 +11,7 @@ from io import BytesIO
 from pathlib import Path
 
 from ask_workbench.ask_workbench_db import AskWorkbenchDB
-from ask_workbench.config import SKILL_SCRIPTS_DIR
-from ask_workbench.uat_service import EvalRunRequest, EvalService
+from ask_workbench.eval_service import EvalRunRequest, EvalService
 from ask_workbench.workspaces import ProjectRegistry
 
 
@@ -100,7 +99,7 @@ def test_sqlite_pagination_for_550_eval_suites(tmp_path: Path) -> None:
     assert len(filtered["suites"]) == 55
 
 
-def test_skill_scripts_db_mode_import_run_replay_and_export(tmp_path: Path) -> None:
+def test_eval_cli_modules_db_mode_import_multi_run_replay_and_export(tmp_path: Path) -> None:
     repo = tmp_path / "target-svc"
     repo.mkdir()
     (repo / "marker.txt").write_text("service", encoding="utf-8")
@@ -113,14 +112,12 @@ def test_skill_scripts_db_mode_import_run_replay_and_export(tmp_path: Path) -> N
     xlsx_in = tmp_path / "cases.xlsx"
     _make_workbook(xlsx_in)
 
-    xlsx_script = SKILL_SCRIPTS_DIR / "xlsx_to_uat.py"
-    run_script = SKILL_SCRIPTS_DIR / "run_uat_batch.py"
-
-    # 1. Import .xlsx directly into SQLite DB with --group-blank-id
+    # 1. Import .xlsx directly into SQLite DB via migrated ask_workbench.xlsx_codec
     subprocess.run(
         [
             sys.executable,
-            str(xlsx_script),
+            "-m",
+            "ask_workbench.xlsx_codec",
             "import",
             str(xlsx_in),
             "--db",
@@ -184,41 +181,49 @@ def test_skill_scripts_db_mode_import_run_replay_and_export(tmp_path: Path) -> N
             },
         )
 
-        # 3. Run batch via CLI in --db --no-eval mode (writes to SQLite, zero writes to target repo)
+        # 3. Run batch via CLI in --db --no-eval mode with arbitrary --runs 3
         db.create_run(
             job_id="job_full",
             project_id=proj.id,
             env="dev",
             suite_id=suite_id,
             endpoint=f"http://127.0.0.1:{port}/chat",
+            runs_requested=3,
         )
         subprocess.run(
             [
                 sys.executable,
-                str(run_script),
+                "-m",
+                "ask_workbench.eval_runner",
                 "--db",
                 str(db_path),
                 "--suite-id",
                 suite_id,
                 "--job-id",
                 "job_full",
+                "--runs",
+                "3",
                 "--no-eval",
             ],
             cwd=str(repo),
             check=True,
         )
 
-        detail_e1 = db.get_case_detail(suite_id, "E1")
+        detail_e1 = db.get_case_detail(suite_id, "E1", job_id="job_full")
         assert len(detail_e1["turns"]) == 2
         assert "Mock reply" in detail_e1["turns"][0]["raw_response"]["text"]
         assert detail_e1["turns"][1]["raw_response"]["sources"] == ["doc.pdf"]
+        assert detail_e1["runs_count"] == 3
+        assert len(detail_e1["iterations"]) == 3
+        assert [it["run_index"] for it in detail_e1["iterations"]] == [1, 2, 3]
 
         # 4. Turn 2 replay for --id E1 --turn 2 should replay turn 1 from DB without hitting server for Turn 1!
         seen_questions.clear()
         subprocess.run(
             [
                 sys.executable,
-                str(run_script),
+                "-m",
+                "ask_workbench.eval_runner",
                 "--db",
                 str(db_path),
                 "--suite-id",
@@ -234,19 +239,24 @@ def test_skill_scripts_db_mode_import_run_replay_and_export(tmp_path: Path) -> N
         )
         assert len(seen_questions) == 1  # Only Turn 2 hit the HTTP server; Turn 1 replayed from DB
 
-        # 5. Export back to .xlsx and .csv from DB
+        # 5. Export back to .xlsx and .csv from DB (including multi-iteration CSV with Run column)
         out_xlsx = tmp_path / "updated.xlsx"
         out_csv = tmp_path / "exported.csv"
         subprocess.run(
             [
                 sys.executable,
-                str(xlsx_script),
+                "-m",
+                "ask_workbench.xlsx_codec",
                 "update-xlsx",
                 str(xlsx_in),
                 "--db",
                 str(db_path),
                 "--suite-id",
                 suite_id,
+                "--job-id",
+                "job_full",
+                "--run-index",
+                "2",
                 "--group-blank-id",
                 "-o",
                 str(out_xlsx),
@@ -256,26 +266,31 @@ def test_skill_scripts_db_mode_import_run_replay_and_export(tmp_path: Path) -> N
         subprocess.run(
             [
                 sys.executable,
-                str(xlsx_script),
+                "-m",
+                "ask_workbench.xlsx_codec",
                 "export",
                 "--db",
                 str(db_path),
                 "--suite-id",
                 suite_id,
+                "--job-id",
+                "job_full",
                 "-o",
                 str(out_csv),
             ],
             check=True,
         )
         assert out_xlsx.is_file()
-        assert "Mock reply" in out_csv.read_text(encoding="utf-8")
+        csv_text = out_csv.read_text(encoding="utf-8")
+        assert "Mock reply" in csv_text
+        assert "Run" in csv_text.splitlines()[0]
 
-        # Verify EvalService.run_and_collect builds valid --db command
+        # Verify EvalService.build_run_command encodes N runs & DB flags cleanly
         svc = EvalService(db, templates_dir=tmp_path / "tmpl", exports_dir=tmp_path / "exp")
         cmd, resolved_env, _ = svc.build_run_command(
-            proj, EvalRunRequest(suite_id=suite_id, case_ids="E1", no_eval=True), job_id="job_svc"
+            proj, EvalRunRequest(suite_id=suite_id, case_ids="E1", runs=5, no_eval=True), job_id="job_svc"
         )
-        assert "--db" in cmd and "--suite-id" in cmd and resolved_env == "dev"
+        assert "--db" in cmd and "--suite-id" in cmd and "--runs" in cmd and "5" in cmd and resolved_env == "dev"
 
         # Zero files written inside target repo!
         repo_files = sorted(p.relative_to(repo).as_posix() for p in repo.rglob("*") if p.is_file())

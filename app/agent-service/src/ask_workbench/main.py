@@ -31,7 +31,7 @@ from .deploy_service import (
     execute_deploy,
     preview_deploy,
 )
-from .uat_service import EvalRunRequest, EvalService
+from .eval_service import EvalRunRequest, EvalService
 from .workspaces import ProjectEntry, ProjectRegistry, inspect_workspace_git
 
 
@@ -78,6 +78,10 @@ class UpsertCasesRequest(BaseModel):
     replace_all: bool = False
 
 
+class PinRunRequest(BaseModel):
+    pinned: bool
+
+
 class DeployExecuteRequest(BaseModel):
     target_env: TargetEnv
     source_env: TargetEnv | None = None
@@ -102,6 +106,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     )
 
     db = AskWorkbenchDB(cfg.workbench_db_file)
+    db.mark_interrupted_runs()
     registry = ProjectRegistry(
         db,
         legacy_registry_file=cfg.workspaces_file,
@@ -340,6 +345,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         project_id: str,
         env: EnvName | None = Query(default=None),
         suite_id: str | None = Query(default=None),
+        job_id: str | None = Query(default=None),
         status: str = Query(default="ALL"),
         turn_filter: str = Query(default="ALL"),
         search: str = Query(default=""),
@@ -353,6 +359,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 entry,
                 env=env,
                 suite_id=suite_id,
+                job_id=job_id,
                 status=status,
                 turn_filter=turn_filter,
                 search=search,
@@ -465,6 +472,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         project_id: str,
         suite_id: str,
         env: EnvName | None = Query(default=None),
+        job_id: str | None = Query(default=None),
         status: str = Query(default="ALL"),
         turn_filter: str = Query(default="ALL"),
         search: str = Query(default=""),
@@ -480,6 +488,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 entry,
                 env=target_env,
                 suite_id=suite_id,
+                job_id=job_id,
                 status=status,
                 turn_filter=turn_filter,
                 search=search,
@@ -523,12 +532,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         suite_id: str,
         case_id: str,
         env: EnvName | None = Query(default=None),
+        job_id: str | None = Query(default=None),
     ) -> dict[str, Any]:
         entry = _get_project_or_404(project_id)
         try:
             target_env = env or db.get_suite(suite_id)["env"]
             return eval_service.get_case_detail(
-                entry, case_id, env=target_env, suite_id=suite_id
+                entry, case_id, env=target_env, suite_id=suite_id, job_id=job_id
             )
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -564,8 +574,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if not content:
             raise HTTPException(status_code=400, detail="Uploaded Excel file is empty.")
         try:
-            return eval_service.inspect_xlsx_bytes(
-                content, file.filename or "upload.xlsx", sheet_name=sheet
+            return await asyncio.to_thread(
+                eval_service.inspect_xlsx_bytes,
+                content,
+                file.filename or "upload.xlsx",
+                sheet_name=sheet,
             )
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -593,7 +606,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(status_code=400, detail=f"Invalid JSON field: {exc}") from exc
 
         try:
-            return eval_service.import_xlsx_bytes(
+            return await asyncio.to_thread(
+                eval_service.import_xlsx_bytes,
                 entry,
                 env=env,
                 content=content,
@@ -631,6 +645,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "job_id": job.job_id,
                 "suite_id": job.suite_id,
                 "env": job.env,
+                "runs_requested": job.runs_requested,
                 "command": job.command,
             }
         except KeyError as exc:
@@ -655,6 +670,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             headers={"Cache-Control": "no-cache, no-transform", "X-Accel-Buffering": "no"},
         )
 
+    @app.post("/eval/jobs/{job_id}/cancel")
+    async def cancel_eval_job(job_id: str) -> dict[str, Any]:
+        try:
+            return eval_service.cancel_job(job_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
     @app.get("/eval/jobs/{job_id}")
     async def get_eval_job_logs(job_id: str) -> dict[str, Any]:
         try:
@@ -666,7 +688,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def list_eval_suite_runs(
         project_id: str,
         suite_id: str,
-        limit: int = Query(default=20, ge=1, le=100),
+        limit: int = Query(default=30, ge=1, le=200),
     ) -> dict[str, Any]:
         _get_project_or_404(project_id)
         try:
@@ -677,25 +699,92 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         return {"runs": db.list_runs(suite_id, limit=limit)}
 
+    @app.get("/projects/{project_id}/eval/suites/{suite_id}/runs/compare")
+    async def compare_eval_suite_runs(
+        project_id: str,
+        suite_id: str,
+        base_job_id: str = Query(...),
+        target_job_id: str = Query(...),
+    ) -> dict[str, Any]:
+        _get_project_or_404(project_id)
+        try:
+            suite = db.get_suite(suite_id)
+            if suite["project_id"] != project_id:
+                raise HTTPException(status_code=404, detail=f"Eval suite '{suite_id}' not found in project.")
+            return db.compare_runs(suite_id, base_job_id, target_job_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.patch("/projects/{project_id}/eval/suites/{suite_id}/runs/{job_id}")
+    async def pin_eval_suite_run(
+        project_id: str,
+        suite_id: str,
+        job_id: str,
+        req: PinRunRequest,
+    ) -> dict[str, Any]:
+        _get_project_or_404(project_id)
+        try:
+            suite = db.get_suite(suite_id)
+            if suite["project_id"] != project_id:
+                raise HTTPException(status_code=404, detail=f"Eval suite '{suite_id}' not found in project.")
+            run_rec = db.get_run(job_id)
+            if run_rec["suite_id"] != suite_id:
+                raise HTTPException(status_code=404, detail=f"Eval run '{job_id}' not found in suite.")
+            updated = db.set_run_pinned(job_id, req.pinned)
+            return {"ok": True, "run": updated}
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.delete("/projects/{project_id}/eval/suites/{suite_id}/runs/{job_id}")
+    async def delete_eval_suite_run(
+        project_id: str,
+        suite_id: str,
+        job_id: str,
+    ) -> dict[str, Any]:
+        _get_project_or_404(project_id)
+        try:
+            suite = db.get_suite(suite_id)
+            if suite["project_id"] != project_id:
+                raise HTTPException(status_code=404, detail=f"Eval suite '{suite_id}' not found in project.")
+            run_rec = db.get_run(job_id)
+            if run_rec["suite_id"] != suite_id:
+                raise HTTPException(status_code=404, detail=f"Eval run '{job_id}' not found in suite.")
+            if run_rec["status"] == "running":
+                raise HTTPException(status_code=409, detail="Cannot delete an active running eval job. Cancel it first.")
+            deleted = db.delete_run(job_id)
+            return {"ok": True, "deleted": deleted, "job_id": job_id}
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
     @app.get("/projects/{project_id}/eval/suites/{suite_id}/export-csv")
     async def export_eval_csv(
         project_id: str,
         suite_id: str,
         env: EnvName | None = Query(default=None),
+        job_id: str | None = Query(default=None),
+        run_index: int | None = Query(default=None, ge=1),
     ) -> FileResponse:
         entry = _get_project_or_404(project_id)
         try:
             target_env = env or db.get_suite(suite_id)["env"]
-            csv_path = eval_service.export_csv(entry, env=target_env, suite_id=suite_id)
+            csv_path = await asyncio.to_thread(
+                eval_service.export_csv,
+                entry,
+                env=target_env,
+                suite_id=suite_id,
+                job_id=job_id,
+                run_index=run_index,
+            )
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+        dl_name = f"{suite_id}_{job_id}_eval_results.csv" if job_id else f"{suite_id}_eval_results.csv"
         return FileResponse(
             path=csv_path,
-            filename=f"{suite_id}_eval_results.csv",
+            filename=dl_name,
             media_type="text/csv; charset=utf-8",
         )
 
@@ -704,20 +793,30 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         project_id: str,
         suite_id: str,
         env: EnvName | None = Query(default=None),
+        job_id: str | None = Query(default=None),
+        run_index: int | None = Query(default=None, ge=1),
     ) -> FileResponse:
         entry = _get_project_or_404(project_id)
         try:
             target_env = env or db.get_suite(suite_id)["env"]
-            xlsx_path = eval_service.export_xlsx(entry, env=target_env, suite_id=suite_id)
+            xlsx_path = await asyncio.to_thread(
+                eval_service.export_xlsx,
+                entry,
+                env=target_env,
+                suite_id=suite_id,
+                job_id=job_id,
+                run_index=run_index,
+            )
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+        dl_name = f"{suite_id}_{job_id}_eval_updated.xlsx" if job_id else f"{suite_id}_eval_updated.xlsx"
         return FileResponse(
             path=xlsx_path,
-            filename=f"{suite_id}_eval_updated.xlsx",
+            filename=dl_name,
             media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         )
 

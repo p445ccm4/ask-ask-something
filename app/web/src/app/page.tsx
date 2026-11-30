@@ -39,21 +39,21 @@ const askToolSummarizer: ToolSummarizer = (name, args) => {
   if (name === "get_eval_summary") {
     return {
       summary: `${prefix}Eval suite summary`,
-      consumedKeys: ["env", "suite_id"],
+      consumedKeys: ["env", "suite_id", "job_id"],
     };
   }
   if (name === "query_eval_cases") {
     const status = typeof args?.status === "string" ? args.status : "ALL";
     return {
       summary: `${prefix}Query Eval cases (${status})`,
-      consumedKeys: ["env", "suite_id", "status"],
+      consumedKeys: ["env", "suite_id", "status", "job_id"],
     };
   }
   if (name === "get_eval_case_detail") {
     const caseId = typeof args?.case_id === "string" ? args.case_id.trim() : "";
     return {
       summary: caseId ? `${prefix}Case ${caseId}` : `${prefix}Case detail`,
-      consumedKeys: ["case_id", "env", "suite_id"],
+      consumedKeys: ["case_id", "env", "suite_id", "job_id"],
     };
   }
   if (name === "run_eval_check") {
@@ -126,6 +126,10 @@ export default function WorkbenchPage() {
   const activeSuiteIdRef = useRef<string>("");
   activeSuiteIdRef.current = activeSuiteId;
 
+  const [selectedJobId, setSelectedJobId] = useState<string>("");
+  const selectedJobIdRef = useRef<string>("");
+  selectedJobIdRef.current = selectedJobId;
+
   const [overview, setOverview] = useState<EvalOverview | null>(null);
   const [overviewLoading, setOverviewLoading] = useState(false);
   const [overviewVersion, setOverviewVersion] = useState(0);
@@ -150,6 +154,8 @@ export default function WorkbenchPage() {
   const [importXlsxOpen, setImportXlsxOpen] = useState(false);
 
   const [evalRunning, setEvalRunning] = useState(false);
+  const [activeJobId, setActiveJobId] = useState<string | null>(null);
+  const streamingJobIdRef = useRef<string | null>(null);
   const [evalLogs, setEvalLogs] = useState<string[]>([]);
 
   const [widgetOpen, setWidgetOpen] = useState(false);
@@ -220,12 +226,13 @@ export default function WorkbenchPage() {
   );
 
   const loadOverview = useCallback(
-    async (projId: string, env: EnvName, suiteId?: string) => {
+    async (projId: string, env: EnvName, suiteId?: string, jobId?: string) => {
       if (!projId) return;
       setOverviewLoading(true);
       try {
         const params = new URLSearchParams({ env });
         if (suiteId && suiteId.trim()) params.set("suite_id", suiteId.trim());
+        if (jobId && jobId.trim()) params.set("job_id", jobId.trim());
         const res = await fetch(
           apiUrl(
             `/api/projects/${encodeURIComponent(
@@ -282,6 +289,7 @@ export default function WorkbenchPage() {
     if (!activeProject) return;
     setEvalLogs([]);
     setActiveSuiteId("");
+    setSelectedJobId("");
     void loadOverview(activeProject.id, activeEnv);
     void loadAllGitDiffs(activeProject);
   }, [activeProject?.id, activeEnv]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -317,7 +325,12 @@ export default function WorkbenchPage() {
       const projId = activeProjectIdRef.current;
       if (!projId) return;
       void loadProjects(projId, activeEnvRef.current);
-      void loadOverview(projId, activeEnvRef.current, activeSuiteIdRef.current);
+      void loadOverview(
+        projId,
+        activeEnvRef.current,
+        activeSuiteIdRef.current,
+        selectedJobIdRef.current
+      );
     },
     notifications: {
       appId: "ask-ask-something",
@@ -490,6 +503,124 @@ export default function WorkbenchPage() {
     await loadProjects();
   };
 
+  const attachToJobStream = useCallback(
+    async (
+      jobId: string,
+      projId: string,
+      env: EnvName,
+      chosenSuiteId: string,
+      opts?: { resetLogs?: boolean }
+    ) => {
+      if (!jobId || streamingJobIdRef.current === jobId) return;
+      streamingJobIdRef.current = jobId;
+      setActiveJobId(jobId);
+      setEvalRunning(true);
+      if (opts?.resetLogs) {
+        setEvalLogs([
+          `Attached to Eval job ${jobId} on ${activeProject?.name || projId} (${env.toUpperCase()})...`,
+        ]);
+      }
+      try {
+        const streamRes = await fetch(
+          apiUrl(`/api/eval/jobs/${encodeURIComponent(jobId)}/stream`)
+        );
+        if (!streamRes.body) return;
+        const reader = streamRes.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = "";
+
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const frames = buffer.split("\n\n");
+          buffer = frames.pop() || "";
+
+          for (const frame of frames) {
+            const line = frame.trim();
+            if (!line.startsWith("data:")) continue;
+            try {
+              const ev = JSON.parse(line.slice(5).trim());
+              if (ev.type === "log") {
+                setEvalLogs((prev) => [...prev, ev.line]);
+              } else if (ev.type === "done") {
+                setEvalLogs((prev) => [
+                  ...prev,
+                  `Finished (${ev.status}, exit=${ev.exit_code}).`,
+                ]);
+                wb.notify({
+                  title:
+                    ev.exit_code === 0 ? "Eval run passed" : "Eval run finished",
+                  body: `${activeProject?.name || projId} (${env.toUpperCase()}) · ${ev.status} (exit=${ev.exit_code})`,
+                  tag: `eval:${projId}:${env}`,
+                });
+                setSelectedJobId("");
+                await loadOverview(projId, env, chosenSuiteId, "");
+                await loadProjects(projId, env);
+              }
+            } catch {
+              // ignore malformed frame
+            }
+          }
+        }
+      } finally {
+        if (streamingJobIdRef.current === jobId) {
+          streamingJobIdRef.current = null;
+        }
+        setActiveJobId(null);
+        setEvalRunning(false);
+      }
+    },
+    [activeProject?.name, loadOverview, loadProjects, wb]
+  );
+
+  // Reconnect automatically if overview reports an active running job for this suite
+  useEffect(() => {
+    const liveJob = overview?.active_job_id;
+    if (
+      liveJob &&
+      activeProjectId &&
+      streamingJobIdRef.current !== liveJob &&
+      overview?.active_suite?.id
+    ) {
+      void attachToJobStream(
+        liveJob,
+        activeProjectId,
+        activeEnv,
+        overview.active_suite.id,
+        { resetLogs: true }
+      );
+    }
+  }, [
+    overview?.active_job_id,
+    overview?.active_suite?.id,
+    activeProjectId,
+    activeEnv,
+    attachToJobStream,
+  ]);
+
+  const handleCancelEvalRun = useCallback(
+    async (jobId?: string) => {
+      const targetId = jobId || activeJobId;
+      if (!targetId) return;
+      try {
+        const res = await fetch(
+          apiUrl(`/api/eval/jobs/${encodeURIComponent(targetId)}/cancel`),
+          { method: "POST" }
+        );
+        if (res.ok) {
+          setEvalLogs((prev) => [
+            ...prev,
+            `Cancellation requested for ${targetId}...`,
+          ]);
+        }
+      } catch {
+        // ignore network error; stream closes when stopped
+      }
+    },
+    [activeJobId]
+  );
+
   const handleStartEvalRun = async (req: {
     suite_id?: string;
     case_ids?: string;
@@ -530,51 +661,15 @@ export default function WorkbenchPage() {
         return;
       }
 
-      const streamRes = await fetch(
-        apiUrl(`/api/eval/jobs/${encodeURIComponent(data.job_id)}/stream`)
+      await attachToJobStream(
+        data.job_id,
+        activeProjectId,
+        activeEnv,
+        chosenSuiteId
       );
-      if (!streamRes.body) {
-        setEvalRunning(false);
-        return;
-      }
-      const reader = streamRes.body.getReader();
-      const decoder = new TextDecoder();
-      let buffer = "";
-
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
-        const frames = buffer.split("\n\n");
-        buffer = frames.pop() || "";
-
-        for (const frame of frames) {
-          const line = frame.trim();
-          if (!line.startsWith("data:")) continue;
-          try {
-            const ev = JSON.parse(line.slice(5).trim());
-            if (ev.type === "log") {
-              setEvalLogs((prev) => [...prev, ev.line]);
-            } else if (ev.type === "done") {
-              setEvalLogs((prev) => [
-                ...prev,
-                `Finished (${ev.status}, exit=${ev.exit_code}).`,
-              ]);
-              wb.notify({
-                title: ev.exit_code === 0 ? "Eval run passed" : "Eval run finished",
-                body: `${activeProject?.name || activeProjectId} (${activeEnv.toUpperCase()}) · ${ev.status} (exit=${ev.exit_code})`,
-                tag: `eval:${activeProjectId}:${activeEnv}`,
-              });
-              await loadOverview(activeProjectId, activeEnv, chosenSuiteId);
-              await loadProjects(activeProjectId, activeEnv);
-            }
-          } catch {
-            // ignore malformed frame
-          }
-        }
-      }
-    } finally {
+    } catch {
       setEvalRunning(false);
+      setActiveJobId(null);
     }
   };
 
@@ -637,6 +732,8 @@ export default function WorkbenchPage() {
         activeRepoPath={activeRepoPath}
         activeBranch={activeBranch}
         activeSuiteId={activeSuiteId}
+        selectedJobId={selectedJobId}
+        activeJobId={activeJobId}
         overview={overview}
         overviewVersion={overviewVersion}
         loading={overviewLoading}
@@ -644,15 +741,28 @@ export default function WorkbenchPage() {
         isEvalRunning={evalRunning}
         onSelectSuite={(sid) => {
           setActiveSuiteId(sid);
-          if (activeProjectId) void loadOverview(activeProjectId, activeEnv, sid);
+          setSelectedJobId("");
+          if (activeProjectId) void loadOverview(activeProjectId, activeEnv, sid, "");
+        }}
+        onSelectJobId={(jid) => {
+          setSelectedJobId(jid);
+          if (activeProjectId) {
+            void loadOverview(activeProjectId, activeEnv, activeSuiteId, jid);
+          }
         }}
         onRefresh={() => {
           if (activeProjectId) {
-            void loadOverview(activeProjectId, activeEnv, activeSuiteId);
+            void loadOverview(
+              activeProjectId,
+              activeEnv,
+              activeSuiteId,
+              selectedJobId
+            );
             void loadProjects(activeProjectId, activeEnv);
           }
         }}
         onStartRun={handleStartEvalRun}
+        onCancelRun={(jid) => void handleCancelEvalRun(jid)}
         onDiagnoseCase={handleDiagnoseCase}
         onOpenCreateSuite={() =>
           setSuiteModalState({ open: true, mode: "create" })

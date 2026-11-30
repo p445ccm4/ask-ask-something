@@ -178,6 +178,23 @@ export interface EvalCaseSummary {
   comment: string;
   updated_at: number | null;
   job_id: string | null;
+  runs_count?: number;
+  run_pass_count?: number;
+  run_partial_count?: number;
+  run_fail_count?: number;
+  mean_score?: number | null;
+  stddev_score?: number;
+  is_flaky?: boolean;
+}
+
+export interface EvalCaseIteration {
+  run_index: number;
+  status: string;
+  score: number;
+  comment: string;
+  eval_review: EvalReview;
+  turns: EvalTurnResult[];
+  updated_at: number | null;
 }
 
 export interface EvalCaseDetail {
@@ -190,16 +207,43 @@ export interface EvalCaseDetail {
   turns: EvalTurnResult[];
   job_id: string | null;
   updated_at: number | null;
+  runs_count?: number;
+  run_pass_count?: number;
+  run_partial_count?: number;
+  run_fail_count?: number;
+  mean_score?: number | null;
+  stddev_score?: number;
+  is_flaky?: boolean;
+  iterations?: EvalCaseIteration[];
+}
+
+export interface EvalPerRunStat {
+  run_index: number;
+  evaluated_cases: number;
+  pass_count: number;
+  partial_count: number;
+  fail_count: number;
+  score_pct: number;
 }
 
 export interface EvalSummaryStats {
+  job_id?: string | null;
   total_cases: number;
   evaluated_cases: number;
   pass_count: number;
   partial_count: number;
   fail_count: number;
+  flaky_count?: number;
   total_score: number;
   score_pct: number;
+  mean_score_pct?: number;
+  stddev_score_pct?: number;
+  pass_at_k_count?: number;
+  pass_at_k_pct?: number;
+  pass_all_k_count?: number;
+  pass_all_k_pct?: number;
+  runs_requested?: number;
+  per_run?: EvalPerRunStat[];
   failing_ids: string[];
   updated_at?: number | null;
 }
@@ -264,8 +308,35 @@ export interface EvalRunRecord {
   exit_code: number | null;
   endpoint: string;
   summary: Partial<EvalSummaryStats>;
+  runs_requested?: number;
+  case_ids_filter?: string;
+  pinned?: boolean;
+  git_sha?: string;
   started_at: number;
   finished_at: number | null;
+}
+
+export interface EvalRunCompareCaseDiff {
+  case_id: string;
+  base_status: string;
+  target_status: string;
+  base_score: number | null;
+  target_score: number | null;
+  score_delta: number | null;
+  base_runs: number;
+  target_runs: number;
+  base_pass_count: number;
+  target_pass_count: number;
+}
+
+export interface EvalRunCompareResult {
+  suite_id: string;
+  base_run: EvalRunRecord;
+  target_run: EvalRunRecord;
+  score_delta_pct: number;
+  regressions: EvalRunCompareCaseDiff[];
+  improvements: EvalRunCompareCaseDiff[];
+  unchanged_count: number;
 }
 
 export interface EvalOverview {
@@ -275,6 +346,8 @@ export interface EvalOverview {
   suites_total: number;
   suites: EvalSuiteSummary[];
   active_suite: EvalActiveSuiteMeta | null;
+  selected_job_id?: string | null;
+  active_job_id?: string | null;
   has_config: boolean;
   has_questions: boolean;
   has_results: boolean;

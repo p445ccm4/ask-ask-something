@@ -1,0 +1,1191 @@
+from __future__ import annotations
+
+import asyncio
+import json
+from pathlib import Path
+import subprocess
+import time
+from collections.abc import AsyncIterator
+from dataclasses import dataclass, field
+from typing import Any
+from uuid import uuid4
+
+from pydantic import BaseModel, Field
+
+from . import eval_runner, xlsx_codec
+from .ask_workbench_db import VALID_ENVS, AskWorkbenchDB, EnvName
+from .config import get_settings
+from .workspaces import ProjectEntry, WorkspaceEntry
+
+
+def _as_project(project_or_ws: ProjectEntry | WorkspaceEntry) -> ProjectEntry:
+    if isinstance(project_or_ws, ProjectEntry):
+        return project_or_ws
+    return project_or_ws.to_project_entry()
+
+
+def _read_git_sha(repo_path: Path) -> str:
+    if not repo_path.is_dir():
+        return ""
+    try:
+        res = subprocess.run(
+            ["git", "rev-parse", "--short", "HEAD"],
+            cwd=str(repo_path),
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=3,
+        )
+        return res.stdout.strip()
+    except Exception:
+        return ""
+
+
+class EvalRunRequest(BaseModel):
+    suite_id: str | None = None
+    case_ids: str = ""
+    turn: int | None = None
+    runs: int = Field(default=1, ge=1, le=1000)
+    limit: int | None = None
+    no_eval: bool = False
+    concurrency: int | None = None
+    env: EnvName | None = None
+    repo: EnvName | None = None
+
+
+UatRunRequest = EvalRunRequest
+
+
+class EvalSummaryStats(BaseModel):
+    job_id: str | None = None
+    total_cases: int = 0
+    evaluated_cases: int = 0
+    pass_count: int = 0
+    partial_count: int = 0
+    fail_count: int = 0
+    flaky_count: int = 0
+    total_score: float = 0.0
+    score_pct: float = 0.0
+    mean_score_pct: float = 0.0
+    stddev_score_pct: float = 0.0
+    pass_at_k_count: int = 0
+    pass_at_k_pct: float = 0.0
+    pass_all_k_count: int = 0
+    pass_all_k_pct: float = 0.0
+    runs_requested: int = 1
+    per_run: list[dict[str, Any]] = Field(default_factory=list)
+    failing_ids: list[str] = Field(default_factory=list)
+    updated_at: float | None = None
+
+
+UatSummaryStats = EvalSummaryStats
+
+
+@dataclass
+class EvalJob:
+    job_id: str
+    project_id: str
+    env: EnvName
+    suite_id: str
+    command: list[str]
+    runs_requested: int = 1
+    status: str = "running"  # running, completed, failed, cancelled, interrupted
+    exit_code: int | None = None
+    started_at: float = field(default_factory=time.time)
+    finished_at: float | None = None
+    lines: list[str] = field(default_factory=list)
+    _subscribers: set[asyncio.Queue[dict[str, Any]]] = field(default_factory=set)
+    _task: asyncio.Task[None] | None = field(default=None, repr=False)
+
+    def publish(self, event: dict[str, Any]) -> None:
+        for q in list(self._subscribers):
+            q.put_nowait(event)
+
+
+UatJob = EvalJob
+
+
+def compute_summary(results: list[dict[str, Any]]) -> EvalSummaryStats:
+    pass_cnt = 0
+    partial_cnt = 0
+    fail_cnt = 0
+    total_score = 0.0
+    failing_ids: list[str] = []
+
+    for item in results:
+        rev = item.get("eval_review") or item.get("uat_review") or {}
+        status = str(rev.get("status") or "").upper()
+        score = float(rev.get("score") or 0.0)
+        total_score += score
+        if status == "PASS":
+            pass_cnt += 1
+        elif status == "PARTIAL":
+            partial_cnt += 1
+            failing_ids.append(str(item.get("id", "")))
+        elif status == "FAIL":
+            fail_cnt += 1
+            failing_ids.append(str(item.get("id", "")))
+
+    evaluated = len(results)
+    pct = round((total_score / evaluated) * 100, 1) if evaluated else 0.0
+    return EvalSummaryStats(
+        total_cases=evaluated,
+        evaluated_cases=evaluated,
+        pass_count=pass_cnt,
+        partial_count=partial_cnt,
+        fail_count=fail_cnt,
+        total_score=round(total_score, 2),
+        score_pct=pct,
+        mean_score_pct=pct,
+        pass_at_k_count=pass_cnt,
+        pass_at_k_pct=round((pass_cnt / evaluated) * 100, 1) if evaluated else 0.0,
+        pass_all_k_count=pass_cnt,
+        pass_all_k_pct=round((pass_cnt / evaluated) * 100, 1) if evaluated else 0.0,
+        failing_ids=[fid for fid in failing_ids if fid],
+    )
+
+
+class EvalService:
+    """SQLite-backed Eval Suite, Excel import/export, and in-process N-run batch service."""
+
+    def __init__(
+        self,
+        db: AskWorkbenchDB | None = None,
+        *,
+        scripts_dir: Path | None = None,  # Deprecated, kept for backward compatibility
+        templates_dir: Path | None = None,
+        exports_dir: Path | None = None,
+    ) -> None:
+        cfg = get_settings()
+        self._db = db or AskWorkbenchDB(cfg.workbench_db_file)
+        self._scripts_dir = scripts_dir
+        self._templates_dir = Path(templates_dir or cfg.templates_dir)
+        self._exports_dir = Path(exports_dir or cfg.exports_dir)
+        self._jobs: dict[str, EvalJob] = {}
+
+    @property
+    def db(self) -> AskWorkbenchDB:
+        return self._db
+
+    @staticmethod
+    def _resolve_env(proj: ProjectEntry, env: EnvName | str | None = None) -> EnvName:
+        chosen = (env or proj.active_env).lower()
+        if chosen not in VALID_ENVS:
+            raise ValueError(
+                f"Unsupported environment '{chosen}'. Expected one of {', '.join(VALID_ENVS)}."
+            )
+        if chosen not in proj.environments or not proj.environments[chosen].strip():
+            raise ValueError(
+                f"No {chosen.upper()} repository path is configured for project '{proj.name}'."
+            )
+        return chosen  # type: ignore[return-value]
+
+    # ------------------------------------------------------------------
+    # Read-only Legacy Import (never writes to target repo)
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _discover_legacy_paths(repo_path: Path) -> dict[str, Path]:
+        uat_dir = repo_path / "scripts" / "uat"
+        dev_dir = repo_path / "scripts" / "dev"
+
+        base_dir = uat_dir
+        if not (uat_dir / "uat_questions.json").is_file() and (
+            (dev_dir / "uat_questions_full.json").is_file()
+            or (dev_dir / "uat_questions.json").is_file()
+            or (dev_dir / "uat_results.json").is_file()
+        ):
+            base_dir = dev_dir
+
+        cfg_path = base_dir / "uat_config.json"
+        if not cfg_path.is_file() and (uat_dir / "uat_config.json").is_file():
+            cfg_path = uat_dir / "uat_config.json"
+
+        q_path = base_dir / "uat_questions.json"
+        if not q_path.is_file() and (base_dir / "uat_questions_full.json").is_file():
+            q_path = base_dir / "uat_questions_full.json"
+
+        rubric_path = base_dir / "judge_rubric.md"
+        if not rubric_path.is_file() and (uat_dir / "judge_rubric.md").is_file():
+            rubric_path = uat_dir / "judge_rubric.md"
+
+        mapping_path = base_dir / "excel_mapping.json"
+        if not mapping_path.is_file() and (uat_dir / "excel_mapping.json").is_file():
+            mapping_path = uat_dir / "excel_mapping.json"
+
+        results_path = base_dir / "results" / "uat_results.json"
+        if not results_path.is_file() and (base_dir / "uat_results.json").is_file():
+            results_path = base_dir / "uat_results.json"
+
+        return {
+            "base_dir": base_dir,
+            "config": cfg_path,
+            "questions": q_path,
+            "rubric": rubric_path,
+            "mapping": mapping_path,
+            "results": results_path,
+        }
+
+    def import_legacy_from_repo(
+        self,
+        project_or_ws: ProjectEntry | WorkspaceEntry,
+        env: EnvName | str | None = None,
+        *,
+        only_if_empty: bool = True,
+    ) -> dict[str, Any]:
+        proj = _as_project(project_or_ws)
+        target_env = self._resolve_env(proj, env)
+        if only_if_empty:
+            existing = self._db.list_suites(proj.id, target_env, limit=1, offset=0)
+            if existing["total"] > 0:
+                return {"imported": False, "reason": "already_exists"}
+
+        ws = Path(proj.path_for_env(target_env)).expanduser()
+        if not ws.is_dir():
+            return {"imported": False, "reason": "directory_missing"}
+
+        paths = self._discover_legacy_paths(ws)
+        has_any = any(
+            paths[k].is_file()
+            for k in ("config", "questions", "rubric", "mapping", "results")
+        )
+        if not has_any:
+            return {"imported": False, "reason": "no_legacy_files"}
+
+        cfg: dict[str, Any] = {}
+        if paths["config"].is_file():
+            try:
+                loaded = json.loads(paths["config"].read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    cfg = loaded
+            except json.JSONDecodeError:
+                pass
+
+        rubric_md = ""
+        if paths["rubric"].is_file():
+            rubric_md = paths["rubric"].read_text(encoding="utf-8")
+        elif cfg and isinstance((cfg.get("judge") or {}).get("rubric_file"), str):
+            rf = Path(cfg["judge"]["rubric_file"])
+            cand = rf if rf.is_absolute() else (paths["base_dir"] / rf)
+            if cand.is_file():
+                rubric_md = cand.read_text(encoding="utf-8")
+
+        excel_mapping: dict[str, Any] = {}
+        if paths["mapping"].is_file():
+            try:
+                loaded_m = json.loads(paths["mapping"].read_text(encoding="utf-8"))
+                if isinstance(loaded_m, dict):
+                    excel_mapping = loaded_m
+            except json.JSONDecodeError:
+                pass
+
+        questions: list[dict[str, Any]] = []
+        if paths["questions"].is_file():
+            try:
+                loaded_q = json.loads(paths["questions"].read_text(encoding="utf-8"))
+                if isinstance(loaded_q, list):
+                    questions = [q for q in loaded_q if isinstance(q, dict)]
+            except json.JSONDecodeError:
+                pass
+
+        results: list[dict[str, Any]] = []
+        if paths["results"].is_file():
+            try:
+                loaded_r = json.loads(paths["results"].read_text(encoding="utf-8"))
+                if isinstance(loaded_r, list):
+                    results = [r for r in loaded_r if isinstance(r, dict)]
+            except json.JSONDecodeError:
+                pass
+
+        if not questions and results:
+            for item in results:
+                cid = str(item.get("id") or "").strip()
+                if not cid:
+                    continue
+                turns = item.get("turns") if isinstance(item.get("turns"), list) else []
+                questions.append(
+                    {
+                        "id": cid,
+                        "turns": [
+                            {
+                                "question": str(t.get("question") or f"Case {cid} Turn {idx}"),
+                                "expected_answer": str(t.get("expected_answer") or ""),
+                                "expected_behavior": str(t.get("expected_behavior") or ""),
+                            }
+                            for idx, t in enumerate(turns, 1)
+                            if isinstance(t, dict)
+                        ]
+                        or [{"question": f"Case {cid}", "expected_answer": "", "expected_behavior": ""}],
+                    }
+                )
+
+        suite_name = str(cfg.get("agent_name") or "").strip() or f"{proj.name} ({target_env.upper()}) Eval"
+        suite = self._db.upsert_suite(
+            proj.id,
+            target_env,
+            suite_name,
+            slug="default",
+            description=f"Imported read-only from legacy {paths['base_dir'].relative_to(ws)}",
+            config=cfg,
+            rubric_md=rubric_md,
+            excel_mapping=excel_mapping,
+            is_default=True,
+        )
+        cases_cnt = self._db.upsert_cases(suite["id"], questions, replace_all=False)
+        res_cnt = 0
+        for item in results:
+            cid = str(item.get("id") or "").strip()
+            if cid:
+                self._db.record_case_result(suite_id=suite["id"], case_id=cid, record=item, job_id=None)
+                res_cnt += 1
+
+        return {
+            "imported": True,
+            "suite_id": suite["id"],
+            "cases_count": cases_cnt,
+            "results_count": res_cnt,
+        }
+
+    def ensure_env_seeded(self, proj: ProjectEntry, env: EnvName) -> None:
+        existing = self._db.list_suites(proj.id, env, limit=1, offset=0)
+        if existing["total"] == 0:
+            self.import_legacy_from_repo(proj, env, only_if_empty=True)
+
+    # ------------------------------------------------------------------
+    # Suites & Cases CRUD / Queries
+    # ------------------------------------------------------------------
+    def list_suites(
+        self,
+        project_or_ws: ProjectEntry | WorkspaceEntry,
+        env: EnvName | str | None = None,
+        *,
+        search: str = "",
+        limit: int = 50,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        proj = _as_project(project_or_ws)
+        target_env = self._resolve_env(proj, env)
+        self.ensure_env_seeded(proj, target_env)
+        return self._db.list_suites(
+            proj.id,
+            target_env,
+            search=search,
+            limit=limit,
+            offset=offset,
+        )
+
+    def _resolve_suite(
+        self,
+        proj: ProjectEntry,
+        env: EnvName,
+        suite_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        self.ensure_env_seeded(proj, env)
+        if suite_id and suite_id.strip():
+            suite = self._db.get_suite(suite_id.strip())
+            if suite["project_id"] != proj.id or suite["env"] != env:
+                raise KeyError(
+                    f"Eval suite '{suite_id}' does not belong to {proj.name} ({env.upper()})."
+                )
+            return suite
+        return self._db.get_default_or_first_suite(proj.id, env)
+
+    def create_or_update_suite(
+        self,
+        project_or_ws: ProjectEntry | WorkspaceEntry,
+        env: EnvName | str | None = None,
+        *,
+        suite_id: str | None = None,
+        name: str = "New Eval Suite",
+        slug: str | None = None,
+        description: str | None = None,
+        config: dict[str, Any] | None = None,
+        rubric_md: str | None = None,
+        excel_mapping: dict[str, Any] | None = None,
+        is_default: bool | None = None,
+    ) -> dict[str, Any]:
+        proj = _as_project(project_or_ws)
+        target_env = self._resolve_env(proj, env)
+        return self._db.upsert_suite(
+            proj.id,
+            target_env,
+            name,
+            suite_id=suite_id,
+            slug=slug,
+            description=description,
+            config=config,
+            rubric_md=rubric_md,
+            excel_mapping=excel_mapping,
+            is_default=is_default,
+        )
+
+    def delete_suite(self, suite_id: str) -> bool:
+        tmpl = self._templates_dir / f"{suite_id}.xlsx"
+        if tmpl.is_file():
+            tmpl.unlink(missing_ok=True)
+        return self._db.delete_suite(suite_id)
+
+    def _active_job_for_suite(self, suite_id: str) -> EvalJob | None:
+        for job in self._jobs.values():
+            if job.suite_id == suite_id and job.status == "running":
+                return job
+        return None
+
+    def get_overview(
+        self,
+        project_or_ws: ProjectEntry | WorkspaceEntry,
+        env: EnvName | str | None = None,
+        *,
+        repo: EnvName | str | None = None,
+        suite_id: str | None = None,
+        job_id: str | None = None,
+        status: str = "ALL",
+        turn_filter: str = "ALL",
+        search: str = "",
+        sort_by: str = "ORDER",
+        limit: int = 200,
+        offset: int = 0,
+        include_details: bool = False,
+    ) -> dict[str, Any]:
+        proj = _as_project(project_or_ws)
+        target_env = self._resolve_env(proj, env or repo)
+        suite = self._resolve_suite(proj, target_env, suite_id=suite_id)
+        suites_page = self._db.list_suites(proj.id, target_env, limit=50, offset=0)
+
+        if not suite:
+            return {
+                "project_id": proj.id,
+                "project_name": proj.name,
+                "env": target_env,
+                "workspace_id": proj.id,
+                "workspace_name": proj.name,
+                "repo": target_env,
+                "suites_total": suites_page["total"],
+                "suites": suites_page["suites"],
+                "active_suite": None,
+                "selected_job_id": None,
+                "active_job_id": None,
+                "has_config": False,
+                "has_questions": False,
+                "has_results": False,
+                "has_template_xlsx": False,
+                "config": None,
+                "rubric_preview": "",
+                "questions_count": 0,
+                "summary": EvalSummaryStats().model_dump(),
+                "cases": [],
+                "cases_total": 0,
+                "cases_has_more": False,
+                "runs": [],
+                "results_updated_at": None,
+            }
+
+        selected_job = job_id.strip() if job_id and job_id.strip() else None
+        summary_raw = self._db.get_suite_summary(suite["id"], job_id=selected_job)
+        cases_page = self._db.query_cases(
+            suite["id"],
+            status=status,
+            turn_filter=turn_filter,
+            search=search,
+            sort_by=sort_by,
+            limit=limit,
+            offset=offset,
+            include_details=include_details,
+            job_id=selected_job,
+        )
+        runs = self._db.list_runs(suite["id"], limit=50)
+        cfg = suite.get("config") or {}
+        has_template = (self._templates_dir / f"{suite['id']}.xlsx").is_file()
+        active_job = self._active_job_for_suite(suite["id"])
+
+        return {
+            "project_id": proj.id,
+            "project_name": proj.name,
+            "env": target_env,
+            "workspace_id": proj.id,
+            "workspace_name": proj.name,
+            "repo": target_env,
+            "suites_total": suites_page["total"],
+            "suites": suites_page["suites"],
+            "active_suite": {
+                "id": suite["id"],
+                "slug": suite["slug"],
+                "name": suite["name"],
+                "description": suite["description"],
+                "endpoint": str(cfg.get("endpoint") or ""),
+                "source_xlsx_name": suite["source_xlsx_name"],
+                "is_default": suite["is_default"],
+                "has_template_xlsx": has_template,
+                "excel_mapping": suite.get("excel_mapping") or {},
+                "updated_at": suite["updated_at"],
+            },
+            "selected_job_id": selected_job,
+            "active_job_id": active_job.job_id if active_job else None,
+            "has_config": bool(cfg.get("endpoint")),
+            "has_questions": summary_raw["total_cases"] > 0,
+            "has_results": summary_raw["evaluated_cases"] > 0,
+            "has_template_xlsx": has_template,
+            "config": cfg,
+            "rubric_preview": suite.get("rubric_md") or "",
+            "questions_count": summary_raw["total_cases"],
+            "summary": summary_raw,
+            "cases": cases_page["cases"],
+            "cases_total": cases_page["total"],
+            "cases_has_more": cases_page["has_more"],
+            "runs": runs,
+            "results_updated_at": summary_raw.get("updated_at"),
+        }
+
+    def query_cases(
+        self,
+        project_or_ws: ProjectEntry | WorkspaceEntry,
+        env: EnvName | str | None = None,
+        *,
+        suite_id: str | None = None,
+        job_id: str | None = None,
+        status: str = "ALL",
+        turn_filter: str = "ALL",
+        search: str = "",
+        sort_by: str = "ORDER",
+        limit: int = 200,
+        offset: int = 0,
+        include_details: bool = False,
+    ) -> dict[str, Any]:
+        proj = _as_project(project_or_ws)
+        target_env = self._resolve_env(proj, env)
+        suite = self._resolve_suite(proj, target_env, suite_id=suite_id)
+        if not suite:
+            return {"cases": [], "total": 0, "limit": limit, "offset": offset, "has_more": False}
+        res = self._db.query_cases(
+            suite["id"],
+            status=status,
+            turn_filter=turn_filter,
+            search=search,
+            sort_by=sort_by,
+            limit=limit,
+            offset=offset,
+            include_details=include_details,
+            job_id=job_id.strip() if job_id and job_id.strip() else None,
+        )
+        res["suite_id"] = suite["id"]
+        return res
+
+    def get_case_detail(
+        self,
+        project_or_ws: ProjectEntry | WorkspaceEntry,
+        case_id: str,
+        env: EnvName | str | None = None,
+        *,
+        repo: EnvName | str | None = None,
+        suite_id: str | None = None,
+        job_id: str | None = None,
+    ) -> dict[str, Any]:
+        proj = _as_project(project_or_ws)
+        target_env = self._resolve_env(proj, env or repo)
+        suite = self._resolve_suite(proj, target_env, suite_id=suite_id)
+        if not suite:
+            raise KeyError(
+                f"No eval suite found in {target_env.upper()} environment of project '{proj.name}'."
+            )
+        detail = self._db.get_case_detail(
+            suite["id"],
+            case_id,
+            job_id=job_id.strip() if job_id and job_id.strip() else None,
+        )
+        return {
+            "found_in": "sqlite",
+            "env": target_env,
+            "repo": target_env,
+            "suite_id": suite["id"],
+            "suite_name": suite["name"],
+            "case": detail,
+        }
+
+    def upsert_cases(
+        self,
+        suite_id: str,
+        cases: list[dict[str, Any]],
+        *,
+        replace_all: bool = False,
+    ) -> int:
+        return self._db.upsert_cases(suite_id, cases, replace_all=replace_all)
+
+    def delete_case(self, suite_id: str, case_id: str) -> bool:
+        return self._db.delete_case(suite_id, case_id)
+
+    # ------------------------------------------------------------------
+    # Excel (.xlsx) Inspection, Import & Export (In-Memory, Zero Temp Files)
+    # ------------------------------------------------------------------
+    def inspect_xlsx_bytes(
+        self,
+        content: bytes,
+        filename: str = "upload.xlsx",
+        *,
+        sheet_name: str | None = None,
+    ) -> dict[str, Any]:
+        safe_name = Path(filename or "upload.xlsx").name
+        info = xlsx_codec.inspect_workbook(content, sheet_name=sheet_name, filename=safe_name)
+        suggested = xlsx_codec.auto_detect_mapping(content, sheet_name=sheet_name)
+        return {
+            "filename": safe_name,
+            "sheets": info["sheets"],
+            "details": info["details"],
+            "suggested_mapping": suggested,
+        }
+
+    def import_xlsx_bytes(
+        self,
+        project_or_ws: ProjectEntry | WorkspaceEntry,
+        env: EnvName | str | None = None,
+        *,
+        content: bytes,
+        filename: str,
+        suite_name: str | None = None,
+        suite_id: str | None = None,
+        mapping: dict[str, Any] | None = None,
+        config: dict[str, Any] | None = None,
+        rubric_md: str | None = None,
+        replace_all: bool = True,
+    ) -> dict[str, Any]:
+        proj = _as_project(project_or_ws)
+        target_env = self._resolve_env(proj, env)
+        self.ensure_env_seeded(proj, target_env)
+
+        safe_name = Path(filename or "eval_suite.xlsx").name
+        chosen_sheet, resolved_cfg, cases, skipped_empty = xlsx_codec.parse_xlsx_cases(
+            content, mapping
+        )
+
+        # For new suites without explicit config/rubric, inherit endpoint config/rubric from existing default suite
+        inherited_cfg = config
+        inherited_rubric = rubric_md
+        if inherited_cfg is None or inherited_rubric is None:
+            fallback_suite = self._db.get_default_or_first_suite(proj.id, target_env)
+            if fallback_suite and not suite_id:
+                if inherited_cfg is None:
+                    inherited_cfg = fallback_suite.get("config") or {}
+                if inherited_rubric is None:
+                    inherited_rubric = fallback_suite.get("rubric_md") or ""
+
+        display_name = (suite_name or "").strip() or Path(safe_name).stem
+        suite = self._db.upsert_suite(
+            proj.id,
+            target_env,
+            display_name,
+            suite_id=suite_id,
+            config=inherited_cfg,
+            rubric_md=inherited_rubric,
+            excel_mapping=resolved_cfg,
+            source_xlsx_name=safe_name,
+        )
+
+        # Store uploaded template safely inside agent-service/.data/templates/
+        self._templates_dir.mkdir(parents=True, exist_ok=True)
+        (self._templates_dir / f"{suite['id']}.xlsx").write_bytes(content)
+
+        imported_cnt = self._db.upsert_cases(suite["id"], cases, replace_all=replace_all)
+        total_turns = sum(len(c.get("turns") or []) for c in cases)
+        summary = self._db.get_suite_summary(suite["id"])
+
+        return {
+            "suite": suite,
+            "sheet": chosen_sheet,
+            "excel_mapping": resolved_cfg,
+            "imported_cases": imported_cnt,
+            "total_turns": total_turns,
+            "skipped_empty_rows": skipped_empty,
+            "summary": summary,
+        }
+
+    def export_csv(
+        self,
+        project_or_ws: ProjectEntry | WorkspaceEntry,
+        env: EnvName | str | None = None,
+        *,
+        suite_id: str | None = None,
+        job_id: str | None = None,
+        run_index: int | None = None,
+    ) -> Path:
+        proj = _as_project(project_or_ws)
+        target_env = self._resolve_env(proj, env)
+        suite = self._resolve_suite(proj, target_env, suite_id=suite_id)
+        if not suite:
+            raise FileNotFoundError(f"No eval suite found for {proj.name} ({target_env.upper()}).")
+
+        clean_job = job_id.strip() if job_id and job_id.strip() else None
+        records = self._db.list_full_results_for_export(
+            suite["id"],
+            job_id=clean_job,
+            run_index=run_index,
+            all_iterations=bool(clean_job and run_index is None),
+        )
+        self._exports_dir.mkdir(parents=True, exist_ok=True)
+        suffix = f"_{clean_job}" if clean_job else ""
+        if run_index is not None:
+            suffix += f"_r{run_index}"
+        out_path = self._exports_dir / f"{suite['id']}{suffix}.csv"
+        xlsx_codec.export_records_to_csv(records, out_path)
+        return out_path
+
+    def export_xlsx(
+        self,
+        project_or_ws: ProjectEntry | WorkspaceEntry,
+        env: EnvName | str | None = None,
+        *,
+        suite_id: str | None = None,
+        job_id: str | None = None,
+        run_index: int | None = None,
+    ) -> Path:
+        proj = _as_project(project_or_ws)
+        target_env = self._resolve_env(proj, env)
+        suite = self._resolve_suite(proj, target_env, suite_id=suite_id)
+        if not suite:
+            raise FileNotFoundError(f"No eval suite found for {proj.name} ({target_env.upper()}).")
+
+        template_path = self._templates_dir / f"{suite['id']}.xlsx"
+        if not template_path.is_file():
+            raise FileNotFoundError(
+                "No .xlsx template is stored for this eval suite. Re-import the original .xlsx or use Export CSV."
+            )
+
+        clean_job = job_id.strip() if job_id and job_id.strip() else None
+        records = self._db.list_full_results_for_export(
+            suite["id"],
+            job_id=clean_job,
+            run_index=run_index,
+            all_iterations=False,
+        )
+        mapping = suite.get("excel_mapping") or None
+        self._exports_dir.mkdir(parents=True, exist_ok=True)
+        suffix = f"_{clean_job}" if clean_job else ""
+        if run_index is not None:
+            suffix += f"_r{run_index}"
+        out_path = self._exports_dir / f"{suite['id']}{suffix}_updated.xlsx"
+        xlsx_codec.update_xlsx_from_records(template_path, records, out_path, mapping)
+        return out_path
+
+    # ------------------------------------------------------------------
+    # Eval Batch Execution (In-Process N-Run Runner & Live SSE Streaming)
+    # ------------------------------------------------------------------
+    def build_run_command(
+        self,
+        project_or_ws: ProjectEntry | WorkspaceEntry,
+        req: EvalRunRequest,
+        *,
+        job_id: str | None = None,
+    ) -> tuple[list[str], EnvName, dict[str, Any]]:
+        proj = _as_project(project_or_ws)
+        target_env = self._resolve_env(proj, req.env or req.repo)
+        suite = self._resolve_suite(proj, target_env, suite_id=req.suite_id)
+        if not suite:
+            raise FileNotFoundError(
+                f"No eval suite found in {target_env.upper()} environment of project '{proj.name}'."
+            )
+        cfg = suite.get("config") or {}
+        if not str(cfg.get("endpoint") or "").strip():
+            raise ValueError(
+                f"Eval suite '{suite['name']}' is missing an endpoint URL. Configure Endpoint in Suite Settings."
+            )
+        summary = self._db.get_suite_summary(suite["id"])
+        if summary["total_cases"] <= 0:
+            raise ValueError(
+                f"Eval suite '{suite['name']}' has no eval cases. Import an .xlsx workbook or add cases first."
+            )
+
+        cmd = [
+            "ask-eval-run",
+            "--db",
+            str(self._db.db_path),
+            "--suite-id",
+            suite["id"],
+        ]
+        if job_id:
+            cmd.extend(["--job-id", job_id])
+        if req.case_ids.strip():
+            cmd.extend(["--id", req.case_ids.strip()])
+        if req.turn is not None:
+            cmd.extend(["--turn", str(req.turn)])
+        if req.runs > 1:
+            cmd.extend(["--runs", str(req.runs)])
+        if req.limit is not None and req.limit > 0:
+            cmd.extend(["--limit", str(req.limit)])
+        if req.concurrency is not None and req.concurrency > 0:
+            cmd.extend(["--concurrency", str(req.concurrency)])
+        if req.no_eval:
+            cmd.append("--no-eval")
+
+        return cmd, target_env, suite
+
+    def _prepare_run(
+        self,
+        proj: ProjectEntry,
+        req: EvalRunRequest,
+        *,
+        job_id: str,
+    ) -> tuple[EnvName, dict[str, Any], dict[str, Any], str, list[str], str]:
+        cmd, target_env, suite = self.build_run_command(proj, req, job_id=job_id)
+
+        active = self._active_job_for_suite(suite["id"])
+        if active is not None:
+            raise ValueError(
+                f"Eval run '{active.job_id}' is already running on suite '{suite['name']}'. Cancel it or wait for it to finish."
+            )
+
+        repo_cwd = Path(proj.path_for_env(target_env)).expanduser()
+        if not repo_cwd.is_dir():
+            raise FileNotFoundError(f"{target_env.upper()} directory not found: {repo_cwd}")
+
+        overrides = {}
+        if req.concurrency is not None and req.concurrency > 0:
+            overrides["concurrency"] = req.concurrency
+        runner_cfg, domain_rubric = eval_runner.load_suite_eval_config(
+            db=self._db,
+            suite_id=suite["id"],
+            overrides=overrides or None,
+        )
+        git_sha = _read_git_sha(repo_cwd)
+        return target_env, suite, runner_cfg, domain_rubric, cmd, git_sha
+
+    async def start_run_job(
+        self,
+        project_or_ws: ProjectEntry | WorkspaceEntry,
+        req: EvalRunRequest,
+    ) -> EvalJob:
+        proj = _as_project(project_or_ws)
+        job_id = f"eval_{uuid4().hex[:10]}"
+        target_env, suite, runner_cfg, domain_rubric, cmd, git_sha = self._prepare_run(
+            proj, req, job_id=job_id
+        )
+
+        endpoint = str(runner_cfg.get("endpoint") or "")
+        self._db.create_run(
+            job_id=job_id,
+            project_id=proj.id,
+            env=target_env,
+            suite_id=suite["id"],
+            endpoint=endpoint,
+            command=cmd,
+            runs_requested=req.runs,
+            case_ids_filter=req.case_ids,
+            git_sha=git_sha,
+            config_snapshot=runner_cfg,
+            rubric_snapshot_md=domain_rubric,
+        )
+
+        job = EvalJob(
+            job_id=job_id,
+            project_id=proj.id,
+            env=target_env,
+            suite_id=suite["id"],
+            command=cmd,
+            runs_requested=req.runs,
+        )
+        self._jobs[job_id] = job
+        job._task = asyncio.create_task(
+            self._execute_job(job, req, runner_cfg, domain_rubric)
+        )
+        return job
+
+    def _prune_finished_jobs(self, max_finished: int = 10) -> None:
+        finished = [
+            (j.finished_at or j.started_at, jid)
+            for jid, j in self._jobs.items()
+            if j.status != "running" and not j._subscribers
+        ]
+        if len(finished) <= max_finished:
+            return
+        finished.sort()
+        for _, jid in finished[:-max_finished]:
+            self._jobs.pop(jid, None)
+
+    async def _execute_job(
+        self,
+        job: EvalJob,
+        req: EvalRunRequest,
+        runner_cfg: dict[str, Any],
+        domain_rubric: str,
+    ) -> None:
+        seq = 0
+        log_buffer: list[tuple[int, str]] = []
+        buffer_lock = asyncio.Lock()
+        done_flag = False
+
+        def _append_log(raw_msg: str) -> None:
+            nonlocal seq
+            lines = raw_msg.splitlines() or [""]
+            for line in lines:
+                seq += 1
+                job.lines.append(line)
+                log_buffer.append((seq, line))
+                job.publish({"type": "log", "line": line})
+
+        async def _flush_logs() -> None:
+            async with buffer_lock:
+                if not log_buffer:
+                    return
+                batch = list(log_buffer)
+                log_buffer.clear()
+            await asyncio.to_thread(self._db.append_run_logs_batch, job.job_id, batch)
+
+        async def _periodic_flusher() -> None:
+            while not done_flag:
+                await asyncio.sleep(0.25)
+                if log_buffer:
+                    await _flush_logs()
+
+        flusher_task = asyncio.create_task(_periodic_flusher())
+
+        try:
+            await eval_runner.run_eval_batch(
+                config=runner_cfg,
+                filter_id=req.case_ids.strip() or None,
+                limit=req.limit,
+                evaluate=not req.no_eval,
+                domain_rubric=domain_rubric,
+                target_turn=req.turn,
+                runs=req.runs,
+                db=self._db,
+                suite_id=job.suite_id,
+                job_id=job.job_id,
+                log_callback=_append_log,
+            )
+
+            job.exit_code = 0
+            job.status = "completed"
+            job.finished_at = time.time()
+            summary = self._db.compute_run_summary(job.job_id, suite_id=job.suite_id)
+            self._db.finish_run(
+                job.job_id,
+                status=job.status,
+                exit_code=0,
+                summary=summary,
+            )
+            job.publish(
+                {
+                    "type": "done",
+                    "status": job.status,
+                    "exit_code": 0,
+                    "suite_id": job.suite_id,
+                    "summary": summary,
+                }
+            )
+        except asyncio.CancelledError:
+            job.status = "cancelled"
+            job.exit_code = -2
+            job.finished_at = time.time()
+            _append_log("Eval run cancelled by user.")
+            summary = self._db.compute_run_summary(job.job_id, suite_id=job.suite_id)
+            self._db.finish_run(
+                job.job_id,
+                status="cancelled",
+                exit_code=-2,
+                summary=summary,
+            )
+            job.publish(
+                {
+                    "type": "done",
+                    "status": "cancelled",
+                    "exit_code": -2,
+                    "suite_id": job.suite_id,
+                    "summary": summary,
+                }
+            )
+        except Exception as exc:
+            job.status = "failed"
+            job.exit_code = -1
+            job.finished_at = time.time()
+            _append_log(f"ERROR: {exc}")
+            summary = self._db.compute_run_summary(job.job_id, suite_id=job.suite_id)
+            self._db.finish_run(
+                job.job_id,
+                status="failed",
+                exit_code=-1,
+                summary=summary,
+            )
+            job.publish(
+                {
+                    "type": "done",
+                    "status": "failed",
+                    "exit_code": -1,
+                    "suite_id": job.suite_id,
+                    "summary": summary,
+                }
+            )
+        finally:
+            done_flag = True
+            flusher_task.cancel()
+            try:
+                await flusher_task
+            except asyncio.CancelledError:
+                pass
+            await _flush_logs()
+            self._prune_finished_jobs()
+
+    def cancel_job(self, job_id: str) -> dict[str, Any]:
+        job = self._jobs.get(job_id)
+        if job is not None:
+            if job.status == "running" and job._task is not None and not job._task.done():
+                job._task.cancel()
+                return {"ok": True, "job_id": job_id, "cancelling": True, "status": "cancelling"}
+            return {"ok": True, "job_id": job_id, "cancelling": False, "status": job.status}
+
+        run_rec = self._db.get_run(job_id)
+        if run_rec["status"] == "running":
+            self._db.finish_run(job_id, status="cancelled", exit_code=-2)
+            return {"ok": True, "job_id": job_id, "cancelling": False, "status": "cancelled"}
+        return {"ok": True, "job_id": job_id, "cancelling": False, "status": run_rec["status"]}
+
+    def get_job(self, job_id: str) -> EvalJob:
+        if job_id in self._jobs:
+            return self._jobs[job_id]
+        run_rec = self._db.get_run(job_id)
+        logs = self._db.get_run_logs(job_id)
+        return EvalJob(
+            job_id=run_rec["job_id"],
+            project_id=run_rec["project_id"],
+            env=run_rec["env"],
+            suite_id=run_rec["suite_id"],
+            command=run_rec["command"],
+            runs_requested=run_rec.get("runs_requested", 1),
+            status=run_rec["status"],
+            exit_code=run_rec["exit_code"],
+            started_at=run_rec["started_at"],
+            finished_at=run_rec["finished_at"],
+            lines=logs,
+        )
+
+    async def stream_job(self, job_id: str) -> AsyncIterator[dict[str, Any]]:
+        if job_id not in self._jobs:
+            job = self.get_job(job_id)
+            for line in job.lines:
+                yield {"type": "log", "line": line}
+            yield {
+                "type": "done",
+                "status": job.status,
+                "exit_code": job.exit_code,
+                "suite_id": job.suite_id,
+                "summary": self._db.compute_run_summary(job.job_id, suite_id=job.suite_id),
+            }
+            return
+
+        job = self._jobs[job_id]
+        q: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+        job._subscribers.add(q)
+        try:
+            for line in list(job.lines):
+                yield {"type": "log", "line": line}
+            if job.status != "running":
+                yield {
+                    "type": "done",
+                    "status": job.status,
+                    "exit_code": job.exit_code,
+                    "suite_id": job.suite_id,
+                    "summary": self._db.compute_run_summary(job.job_id, suite_id=job.suite_id),
+                }
+                return
+            while True:
+                ev = await q.get()
+                yield ev
+                if ev.get("type") == "done":
+                    break
+        finally:
+            job._subscribers.discard(q)
+            self._prune_finished_jobs()
+
+    def get_run_logs(self, job_id: str) -> dict[str, Any]:
+        run_rec = self._db.get_run(job_id)
+        lines = (
+            list(self._jobs[job_id].lines)
+            if job_id in self._jobs
+            else self._db.get_run_logs(job_id)
+        )
+        return {**run_rec, "lines": lines}
+
+    async def run_and_collect(
+        self,
+        project_or_ws: ProjectEntry | WorkspaceEntry,
+        req: EvalRunRequest,
+    ) -> dict[str, Any]:
+        proj = _as_project(project_or_ws)
+        job_id = f"eval_{uuid4().hex[:10]}"
+        target_env, suite, runner_cfg, domain_rubric, cmd, git_sha = self._prepare_run(
+            proj, req, job_id=job_id
+        )
+
+        endpoint = str(runner_cfg.get("endpoint") or "")
+        self._db.create_run(
+            job_id=job_id,
+            project_id=proj.id,
+            env=target_env,
+            suite_id=suite["id"],
+            endpoint=endpoint,
+            command=cmd,
+            runs_requested=req.runs,
+            case_ids_filter=req.case_ids,
+            git_sha=git_sha,
+            config_snapshot=runner_cfg,
+            rubric_snapshot_md=domain_rubric,
+        )
+
+        lines: list[str] = []
+
+        def _collect_log(raw_msg: str) -> None:
+            for ln in raw_msg.splitlines() or [""]:
+                lines.append(ln)
+
+        rc = 0
+        try:
+            await eval_runner.run_eval_batch(
+                config=runner_cfg,
+                filter_id=req.case_ids.strip() or None,
+                limit=req.limit,
+                evaluate=not req.no_eval,
+                domain_rubric=domain_rubric,
+                target_turn=req.turn,
+                runs=req.runs,
+                db=self._db,
+                suite_id=suite["id"],
+                job_id=job_id,
+                log_callback=_collect_log,
+            )
+            status = "completed"
+        except Exception as exc:
+            rc = -1
+            status = "failed"
+            _collect_log(f"ERROR: {exc}")
+
+        if lines:
+            await asyncio.to_thread(
+                self._db.append_run_logs_batch,
+                job_id,
+                list(enumerate(lines, 1)),
+            )
+
+        summary = self._db.compute_run_summary(job_id, suite_id=suite["id"])
+        self._db.finish_run(
+            job_id,
+            status=status,
+            exit_code=rc,
+            summary=summary,
+        )
+        cases_page = self._db.query_cases(
+            suite["id"],
+            limit=200,
+            offset=0,
+            include_details=False,
+            job_id=job_id,
+        )
+        return {
+            "project_id": proj.id,
+            "env": target_env,
+            "repo": target_env,
+            "suite_id": suite["id"],
+            "job_id": job_id,
+            "runs_requested": req.runs,
+            "exit_code": rc,
+            "summary": summary,
+            "cases": cases_page["cases"],
+            "logs_tail": "\n".join(lines[-60:]),
+        }
+
+
+UatService = EvalService
