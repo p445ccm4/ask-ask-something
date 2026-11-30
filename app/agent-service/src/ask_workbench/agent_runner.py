@@ -276,7 +276,7 @@ def build_host_tools(
         limit: int = 50,
         offset: int = 0,
     ) -> dict[str, Any]:
-        """Search/filter paginated eval cases in SQLite by status (ALL/PASS/PARTIAL/FAIL/PENDING), turn_filter (ALL/SINGLE/MULTI), or search keyword."""
+        """Search/filter paginated eval cases in SQLite by status (ALL, or comma-separated PASS/PARTIAL/FAIL/PENDING), turn_filter (ALL/SINGLE/MULTI), or search keyword."""
         proj = _current_project()
         target_env = env or proj.active_env
         try:

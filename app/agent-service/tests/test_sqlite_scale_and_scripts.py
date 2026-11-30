@@ -283,3 +283,73 @@ def test_skill_scripts_db_mode_import_run_replay_and_export(tmp_path: Path) -> N
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_query_cases_multi_status_filter(tmp_path: Path) -> None:
+    db = AskWorkbenchDB(tmp_path / "filter.db")
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    proj = db.create_project("AskFilter", {"dev": str(repo)}, project_id="askfilter")
+    suite = db.upsert_suite(proj["id"], "dev", "Filter Suite")
+    suite_id = suite["id"]
+
+    db.upsert_cases(
+        suite_id,
+        [
+            {"id": "C_PASS", "turns": [{"turn": 1, "question": "Q pass"}]},
+            {"id": "C_FAIL", "turns": [{"turn": 1, "question": "Q fail"}]},
+            {"id": "C_PARTIAL", "turns": [{"turn": 1, "question": "Q partial"}]},
+            {"id": "C_PENDING", "turns": [{"turn": 1, "question": "Q pending"}]},
+            {"id": "C_PENDING_REV", "turns": [{"turn": 1, "question": "Q pending review"}]},
+        ],
+    )
+    db.record_case_result(
+        suite_id=suite_id,
+        case_id="C_PASS",
+        record={"eval_review": {"status": "PASS", "score": 1.0, "comment": "ok"}},
+    )
+    db.record_case_result(
+        suite_id=suite_id,
+        case_id="C_FAIL",
+        record={"eval_review": {"status": "FAIL", "score": 0.0, "comment": "bad"}},
+    )
+    db.record_case_result(
+        suite_id=suite_id,
+        case_id="C_PARTIAL",
+        record={"eval_review": {"status": "PARTIAL", "score": 0.5, "comment": "meh"}},
+    )
+    db.record_case_result(
+        suite_id=suite_id,
+        case_id="C_PENDING_REV",
+        record={"eval_review": {"status": "PENDING_REVIEW", "score": 0.0, "comment": ""}},
+    )
+
+    assert [c["id"] for c in db.query_cases(suite_id, status="ALL")["cases"]] == [
+        "C_PASS",
+        "C_FAIL",
+        "C_PARTIAL",
+        "C_PENDING",
+        "C_PENDING_REV",
+    ]
+    assert [c["id"] for c in db.query_cases(suite_id, status="FAIL")["cases"]] == ["C_FAIL"]
+    assert [c["id"] for c in db.query_cases(suite_id, status="PENDING")["cases"]] == [
+        "C_PENDING",
+        "C_PENDING_REV",
+    ]
+    assert [c["id"] for c in db.query_cases(suite_id, status="FAIL,PARTIAL")["cases"]] == [
+        "C_FAIL",
+        "C_PARTIAL",
+    ]
+    assert [c["id"] for c in db.query_cases(suite_id, status="PASS, PENDING")["cases"]] == [
+        "C_PASS",
+        "C_PENDING",
+        "C_PENDING_REV",
+    ]
+    assert [c["id"] for c in db.query_cases(suite_id, status="PASS,PARTIAL,FAIL,PENDING")["cases"]] == [
+        "C_PASS",
+        "C_FAIL",
+        "C_PARTIAL",
+        "C_PENDING",
+        "C_PENDING_REV",
+    ]
+

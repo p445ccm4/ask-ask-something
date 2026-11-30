@@ -758,12 +758,23 @@ class AskWorkbenchDB:
         where_parts = ["c.suite_id = ?"]
         params: list[Any] = [suite_id]
 
-        st_upper = (status or "ALL").upper()
-        if st_upper in ("PASS", "PARTIAL", "FAIL"):
-            where_parts.append("r.status = ?")
-            params.append(st_upper)
-        elif st_upper == "PENDING":
-            where_parts.append("(r.status IS NULL OR r.status NOT IN ('PASS','PARTIAL','FAIL'))")
+        raw_tokens = [tok.strip().upper() for tok in (status or "ALL").split(",") if tok.strip()]
+        if raw_tokens and "ALL" not in raw_tokens:
+            valid_tokens: list[str] = []
+            for tok in raw_tokens:
+                if tok in ("PASS", "PARTIAL", "FAIL", "PENDING") and tok not in valid_tokens:
+                    valid_tokens.append(tok)
+            if valid_tokens and len(valid_tokens) < 4:
+                status_clauses: list[str] = []
+                eval_statuses = [tok for tok in valid_tokens if tok in ("PASS", "PARTIAL", "FAIL")]
+                if eval_statuses:
+                    placeholders = ", ".join("?" for _ in eval_statuses)
+                    status_clauses.append(f"r.status IN ({placeholders})")
+                    params.extend(eval_statuses)
+                if "PENDING" in valid_tokens:
+                    status_clauses.append("(r.status IS NULL OR r.status NOT IN ('PASS','PARTIAL','FAIL'))")
+                if status_clauses:
+                    where_parts.append("(" + " OR ".join(status_clauses) + ")")
 
         tf_upper = (turn_filter or "ALL").upper()
         if tf_upper == "MULTI":

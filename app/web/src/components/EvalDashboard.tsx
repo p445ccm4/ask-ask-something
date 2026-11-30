@@ -7,12 +7,12 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
-  ClipboardCheck,
   Database,
   Download,
   FileSpreadsheet,
   FileText,
   FlaskConical,
+  FoldVertical,
   MessageSquare,
   PanelLeftClose,
   PanelLeftOpen,
@@ -23,6 +23,7 @@ import {
   Search,
   SlidersHorizontal,
   Sparkles,
+  UnfoldVertical,
   User,
   Wrench,
   X,
@@ -62,7 +63,8 @@ interface EvalDashboardProps {
   onOpenImportXlsx: () => void;
 }
 
-type StatusFilter = "ALL" | "FAIL" | "PARTIAL" | "PASS" | "PENDING";
+type StatusValue = "FAIL" | "PARTIAL" | "PASS" | "PENDING";
+const ALL_STATUSES: StatusValue[] = ["FAIL", "PARTIAL", "PASS", "PENDING"];
 type TurnFilter = "ALL" | "MULTI" | "SINGLE";
 type SortBy = "ORDER" | "STATUS" | "ID";
 
@@ -139,14 +141,12 @@ export function EvalDashboard({
   onOpenImportXlsx,
 }: EvalDashboardProps) {
   // Dropdown & popover open states
-  const [headerFilterOpen, setHeaderFilterOpen] = useState(false);
   const [exportMenuOpen, setExportMenuOpen] = useState(false);
   const [runMenuOpen, setRunMenuOpen] = useState(false);
   const [sidebarFilterOpen, setSidebarFilterOpen] = useState(false);
   const [detailRunMenuOpen, setDetailRunMenuOpen] = useState(false);
   const [detailAgyMenuOpen, setDetailAgyMenuOpen] = useState(false);
 
-  const headerFilterRef = useRef<HTMLDivElement | null>(null);
   const exportMenuRef = useRef<HTMLDivElement | null>(null);
   const runMenuRef = useRef<HTMLDivElement | null>(null);
   const sidebarFilterRef = useRef<HTMLDivElement | null>(null);
@@ -156,6 +156,10 @@ export function EvalDashboard({
   // Transcript custom scroller refs & active turn
   const chatScrollRef = useRef<HTMLDivElement | null>(null);
   const scrollerTrackRef = useRef<HTMLDivElement | null>(null);
+  const scrollerThumbRef = useRef<HTMLDivElement | null>(null);
+  const thumbPctRef = useRef<number>(100);
+  const dragGrabOffsetRef = useRef<number>(0);
+  const scrollRafRef = useRef<number | null>(null);
   const turnRefs = useRef<Record<number, HTMLDivElement | null>>({});
   const [activeTranscriptTurn, setActiveTranscriptTurn] = useState<number>(1);
   const [isDraggingScroller, setIsDraggingScroller] = useState(false);
@@ -173,9 +177,9 @@ export function EvalDashboard({
     turnRatios: {},
   });
 
-  // Sidebar & shared filter state
+  // Sidebar & filter state
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
-  const [statusFilter, setStatusFilter] = useState<StatusFilter>("ALL");
+  const [statusFilters, setStatusFilters] = useState<StatusValue[]>([]);
   const [turnFilter, setTurnFilter] = useState<TurnFilter>("ALL");
   const [sortBy, setSortBy] = useState<SortBy>("ORDER");
   const [caseSearch, setCaseSearch] = useState("");
@@ -214,8 +218,19 @@ export function EvalDashboard({
   const activeSuite = overview?.active_suite || null;
   const resolvedSuiteId = activeSuite?.id || activeSuiteId || "";
 
+  const toggleStatusFilter = useCallback((st: StatusValue) => {
+    setStatusFilters((prev) => {
+      const next = prev.includes(st)
+        ? prev.filter((item) => item !== st)
+        : [...prev, st];
+      if (next.length >= ALL_STATUSES.length) {
+        return [];
+      }
+      return next;
+    });
+  }, []);
+
   const closeAllMenus = useCallback(() => {
-    setHeaderFilterOpen(false);
     setExportMenuOpen(false);
     setRunMenuOpen(false);
     setSidebarFilterOpen(false);
@@ -226,7 +241,6 @@ export function EvalDashboard({
   // Outside-click & Escape dismissal for all dropdowns/popovers
   useEffect(() => {
     const anyOpen =
-      headerFilterOpen ||
       exportMenuOpen ||
       runMenuOpen ||
       sidebarFilterOpen ||
@@ -235,7 +249,6 @@ export function EvalDashboard({
     if (!anyOpen) return;
 
     const refs = [
-      headerFilterRef,
       exportMenuRef,
       runMenuRef,
       sidebarFilterRef,
@@ -258,7 +271,6 @@ export function EvalDashboard({
       window.removeEventListener("keydown", onKeyDown);
     };
   }, [
-    headerFilterOpen,
     exportMenuOpen,
     runMenuOpen,
     sidebarFilterOpen,
@@ -306,6 +318,7 @@ export function EvalDashboard({
       scrollHeight > 0
         ? Math.min(100, Math.max(14, (clientHeight / scrollHeight) * 100))
         : 100;
+    thumbPctRef.current = thumbPct;
 
     const containerRect = container.getBoundingClientRect();
     const contentHeight = Math.max(scrollHeight, clientHeight, 1);
@@ -346,6 +359,14 @@ export function EvalDashboard({
     };
   }, [caseDetail, expandedTurns, updateScrollMetrics]);
 
+  useEffect(() => {
+    return () => {
+      if (scrollRafRef.current !== null) {
+        window.cancelAnimationFrame(scrollRafRef.current);
+      }
+    };
+  }, []);
+
   const scrollToTurn = useCallback((turnNum: number) => {
     setActiveTranscriptTurn(turnNum);
     const container = chatScrollRef.current;
@@ -358,23 +379,53 @@ export function EvalDashboard({
   }, []);
 
   const handleTranscriptScroll = useCallback(() => {
-    updateScrollMetrics();
     const container = chatScrollRef.current;
-    if (!container || !caseDetail?.turns?.length) return;
-    const containerTop = container.getBoundingClientRect().top;
-    let closestTurn = caseDetail.turns[0].turn;
-    let minDist = Infinity;
-    for (const t of caseDetail.turns) {
-      const el = turnRefs.current[t.turn];
-      if (!el) continue;
-      const dist = Math.abs(el.getBoundingClientRect().top - containerTop - 20);
-      if (dist < minDist) {
-        minDist = dist;
-        closestTurn = t.turn;
-      }
+    if (!container) return;
+    const { scrollTop, scrollHeight, clientHeight } = container;
+    const maxScroll = Math.max(0, scrollHeight - clientHeight);
+    const ratio =
+      maxScroll > 4 ? Math.min(1, Math.max(0, scrollTop / maxScroll)) : 0;
+
+    if (scrollerThumbRef.current) {
+      scrollerThumbRef.current.style.top = `${
+        ratio * (100 - thumbPctRef.current)
+      }%`;
     }
-    setActiveTranscriptTurn(closestTurn);
-  }, [caseDetail, updateScrollMetrics]);
+
+    if (scrollRafRef.current !== null) return;
+    scrollRafRef.current = window.requestAnimationFrame(() => {
+      scrollRafRef.current = null;
+      const elContainer = chatScrollRef.current;
+      if (!elContainer) return;
+      const max = Math.max(
+        0,
+        elContainer.scrollHeight - elContainer.clientHeight
+      );
+      const nextRatio =
+        max > 4 ? Math.min(1, Math.max(0, elContainer.scrollTop / max)) : 0;
+
+      setScrollMetrics((prev) =>
+        Math.abs(prev.ratio - nextRatio) < 0.0005
+          ? prev
+          : { ...prev, ratio: nextRatio }
+      );
+
+      if (!caseDetail?.turns?.length) return;
+      const containerTop = elContainer.getBoundingClientRect().top;
+      let closestTurn = caseDetail.turns[0].turn;
+      let minDist = Infinity;
+      for (const t of caseDetail.turns) {
+        const el = turnRefs.current[t.turn];
+        if (!el) continue;
+        const dist = Math.abs(el.getBoundingClientRect().top - containerTop - 20);
+        if (dist < minDist) {
+          minDist = dist;
+          closestTurn = t.turn;
+        }
+      }
+      setActiveTranscriptTurn(closestTurn);
+    });
+  }, [caseDetail]);
 
   const scrollFromClientY = useCallback((clientY: number) => {
     const container = chatScrollRef.current;
@@ -382,16 +433,24 @@ export function EvalDashboard({
     if (!container || !track) return;
     const rect = track.getBoundingClientRect();
     if (rect.height <= 0) return;
-    const pct = Math.min(1, Math.max(0, (clientY - rect.top) / rect.height));
+    const thumbHeight = rect.height * (thumbPctRef.current / 100);
+    const usableTravel = Math.max(1, rect.height - thumbHeight);
+    const desiredTop = clientY - rect.top - dragGrabOffsetRef.current;
+    const pct = Math.min(1, Math.max(0, desiredTop / usableTravel));
     const maxScroll = Math.max(0, container.scrollHeight - container.clientHeight);
     container.scrollTop = pct * maxScroll;
+    if (scrollerThumbRef.current) {
+      scrollerThumbRef.current.style.top = `${
+        pct * (100 - thumbPctRef.current)
+      }%`;
+    }
   }, []);
 
   useEffect(() => {
     if (!isDraggingScroller) return;
     const onMove = (e: MouseEvent) => scrollFromClientY(e.clientY);
     const onUp = () => setIsDraggingScroller(false);
-    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mousemove", onMove, { passive: true });
     window.addEventListener("mouseup", onUp);
     return () => {
       window.removeEventListener("mousemove", onMove);
@@ -416,9 +475,11 @@ export function EvalDashboard({
       }
       setCasesLoading(true);
       try {
+        const statusParam =
+          statusFilters.length > 0 ? statusFilters.join(",") : "ALL";
         const params = new URLSearchParams({
           env: activeEnv,
-          status: statusFilter,
+          status: statusParam,
           turn_filter: turnFilter,
           sort_by: sortBy,
           limit: "200",
@@ -454,7 +515,7 @@ export function EvalDashboard({
       projectId,
       resolvedSuiteId,
       activeEnv,
-      statusFilter,
+      statusFilters,
       turnFilter,
       sortBy,
       debouncedSearch,
@@ -584,7 +645,7 @@ export function EvalDashboard({
   const scorePct = summary?.score_pct ?? 0;
 
   const activeFilterCount =
-    (statusFilter !== "ALL" ? 1 : 0) +
+    (statusFilters.length > 0 ? 1 : 0) +
     (turnFilter !== "ALL" ? 1 : 0) +
     (sortBy !== "ORDER" ? 1 : 0);
 
@@ -769,112 +830,8 @@ export function EvalDashboard({
           </div>
         </div>
 
-        {/* Right: Icon-Only Toolbar (Filter + Refresh + Export Dropdown + Run Test Dropdown) */}
+        {/* Right: Icon-Only Toolbar (Refresh + Export Dropdown + Run Test Dropdown) */}
         <div className="flex flex-wrap items-center gap-2">
-          {/* Header Filter Button (icon-only) */}
-          <div className="relative" ref={headerFilterRef}>
-            <button
-              type="button"
-              onClick={() => {
-                const next = !headerFilterOpen;
-                closeAllMenus();
-                setHeaderFilterOpen(next);
-              }}
-              title={
-                statusFilter !== "ALL" || turnFilter !== "ALL"
-                  ? `Filters active (${statusFilter} / ${turnFilter})`
-                  : "Filter cases"
-              }
-              aria-label="Filter cases"
-              className="btn btn-sm btn-icon btn-secondary relative"
-            >
-              <SlidersHorizontal className="size-3.5 shrink-0 text-bea-text-secondary" />
-              {(statusFilter !== "ALL" || turnFilter !== "ALL") && (
-                <span className="absolute top-1 right-1 size-1.5 rounded-full bg-solar-red" />
-              )}
-            </button>
-
-            {headerFilterOpen && (
-              <div className="dropdown-menu absolute right-0 z-30 mt-1.5 w-64 space-y-3 p-3">
-                <div>
-                  <div className="mb-1.5 text-[11px] font-bold tracking-wide text-bea-text-secondary uppercase">
-                    Case Status
-                  </div>
-                  <div className="space-y-0.5">
-                    {(
-                      [
-                        ["ALL", `All (${totalCases})`],
-                        ["FAIL", `Fail (${failCount})`],
-                        ["PARTIAL", `Partial (${partialCount})`],
-                        ["PASS", `Pass (${passCount})`],
-                        ["PENDING", `Pending (${pendingCount})`],
-                      ] as const
-                    ).map(([val, label]) => (
-                      <button
-                        key={val}
-                        type="button"
-                        role="option"
-                        aria-selected={statusFilter === val}
-                        onClick={() => setStatusFilter(val)}
-                        className="dropdown-item text-xs"
-                      >
-                        <span>{label}</span>
-                        {statusFilter === val && (
-                          <Check className="size-3.5 shrink-0" />
-                        )}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-
-                <div className="border-t border-bea-border pt-2">
-                  <div className="mb-1.5 text-[11px] font-bold tracking-wide text-bea-text-secondary uppercase">
-                    Turn Type
-                  </div>
-                  <div className="space-y-0.5">
-                    {(
-                      [
-                        ["ALL", "All turns"],
-                        ["MULTI", "Multi-turn only"],
-                        ["SINGLE", "Single-turn only"],
-                      ] as const
-                    ).map(([val, label]) => (
-                      <button
-                        key={val}
-                        type="button"
-                        role="option"
-                        aria-selected={turnFilter === val}
-                        onClick={() => setTurnFilter(val)}
-                        className="dropdown-item text-xs"
-                      >
-                        <span>{label}</span>
-                        {turnFilter === val && (
-                          <Check className="size-3.5 shrink-0" />
-                        )}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-
-                {(statusFilter !== "ALL" || turnFilter !== "ALL") && (
-                  <div className="border-t border-bea-border pt-2">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setStatusFilter("ALL");
-                        setTurnFilter("ALL");
-                        setHeaderFilterOpen(false);
-                      }}
-                      className="btn btn-sm btn-ghost w-full text-xs"
-                    >
-                      Reset Filters
-                    </button>
-                  </div>
-                )}
-              </div>
-            )}
-          </div>
-
           <button
             type="button"
             onClick={onRefresh}
@@ -884,7 +841,9 @@ export function EvalDashboard({
             className="btn btn-sm btn-icon btn-secondary"
           >
             <RefreshCw
-              className={`size-3.5 shrink-0 ${loading ? "animate-spin" : ""}`}
+              className={`size-3.5 shrink-0 text-bea-text-secondary ${
+                loading ? "animate-spin" : ""
+              }`}
             />
           </button>
 
@@ -900,9 +859,15 @@ export function EvalDashboard({
               }}
               title="Export or import Excel / CSV"
               aria-label="Export or import"
-              className="btn btn-sm btn-icon btn-secondary"
+              className={`btn btn-sm btn-icon ${
+                exportMenuOpen ? "btn-primary" : "btn-secondary"
+              }`}
             >
-              <Download className="size-3.5 shrink-0 text-bea-text-secondary" />
+              <Download
+                className={`size-3.5 shrink-0 ${
+                  exportMenuOpen ? "" : "text-bea-text-secondary"
+                }`}
+              />
             </button>
 
             {exportMenuOpen && (
@@ -1190,40 +1155,99 @@ export function EvalDashboard({
                       closeAllMenus();
                       setSidebarFilterOpen(next);
                     }}
-                    title="Filter & sort cases"
+                    title={
+                      activeFilterCount > 0
+                        ? `Filters active (${
+                            statusFilters.length > 0
+                              ? statusFilters.join(", ")
+                              : "ALL"
+                          } · ${turnFilter} · ${sortBy})`
+                        : "Filter & sort cases"
+                    }
                     aria-label="Filter and sort cases"
-                    className="btn btn-sm btn-icon btn-secondary relative"
+                    className={`btn btn-sm btn-icon ${
+                      activeFilterCount > 0 ? "btn-primary" : "btn-secondary"
+                    }`}
                   >
-                    <SlidersHorizontal className="size-3.5 shrink-0 text-bea-text-secondary" />
-                    {activeFilterCount > 0 && (
-                      <span className="absolute top-1 right-1 size-1.5 rounded-full bg-solar-red" />
-                    )}
+                    <SlidersHorizontal
+                      className={`size-3.5 shrink-0 ${
+                        activeFilterCount > 0 ? "" : "text-bea-text-secondary"
+                      }`}
+                    />
                   </button>
 
                   {sidebarFilterOpen && (
                     <div className="dropdown-menu absolute right-0 z-30 mt-1.5 w-64 space-y-3 p-3">
                       <div>
-                        <div className="mb-1.5 text-[11px] font-bold tracking-wide text-bea-text-secondary uppercase">
-                          Status
+                        <div className="mb-1.5 flex items-center justify-between text-[11px] font-bold tracking-wide text-bea-text-secondary uppercase">
+                          <span>Status</span>
+                          {statusFilters.length > 0 && (
+                            <span className="font-mono text-[10px] font-semibold text-solar-red">
+                              {statusFilters.length} selected
+                            </span>
+                          )}
                         </div>
-                        <div className="space-y-0.5">
+                        <div
+                          className="space-y-0.5"
+                          role="listbox"
+                          aria-label="Filter by case status"
+                          aria-multiselectable="true"
+                        >
+                          <button
+                            type="button"
+                            role="option"
+                            aria-selected={statusFilters.length === 0}
+                            onClick={() => setStatusFilters([])}
+                            className="dropdown-item text-xs"
+                          >
+                            <span>All ({totalCases})</span>
+                            {statusFilters.length === 0 && (
+                              <Check className="size-3.5 shrink-0" />
+                            )}
+                          </button>
                           {(
-                            ["ALL", "FAIL", "PARTIAL", "PASS", "PENDING"] as const
-                          ).map((st) => (
-                            <button
-                              key={st}
-                              type="button"
-                              role="option"
-                              aria-selected={statusFilter === st}
-                              onClick={() => setStatusFilter(st)}
-                              className="dropdown-item text-xs"
-                            >
-                              <span>{st}</span>
-                              {statusFilter === st && (
-                                <Check className="size-3.5 shrink-0" />
-                              )}
-                            </button>
-                          ))}
+                            [
+                              ["FAIL", "Fail", failCount],
+                              ["PARTIAL", "Partial", partialCount],
+                              ["PASS", "Pass", passCount],
+                              ["PENDING", "Pending", pendingCount],
+                            ] as const
+                          ).map(([st, label, count]) => {
+                            const selected = statusFilters.includes(st);
+                            return (
+                              <button
+                                key={st}
+                                type="button"
+                                role="option"
+                                aria-selected={selected}
+                                onClick={() => toggleStatusFilter(st)}
+                                className="dropdown-item text-xs"
+                              >
+                                <span className="inline-flex items-center gap-2">
+                                  <span
+                                    className={`size-2 shrink-0 rounded-full ${getStatusDotClass(
+                                      st
+                                    )}`}
+                                  />
+                                  <span>
+                                    {label} ({count})
+                                  </span>
+                                </span>
+                                <span
+                                  aria-hidden="true"
+                                  className={`flex size-3.5 shrink-0 items-center justify-center rounded-[3px] border transition ${
+                                    selected
+                                      ? "border-solar-red bg-solar-red text-white"
+                                      : "border-bea-border-strong bg-transparent"
+                                  }`}
+                                >
+                                  {selected && (
+                                    <Check className="size-2.5 stroke-[3]" />
+                                  )}
+                                </span>
+                              </button>
+                            );
+                          })}
                         </div>
                       </div>
 
@@ -1290,7 +1314,7 @@ export function EvalDashboard({
                           <button
                             type="button"
                             onClick={() => {
-                              setStatusFilter("ALL");
+                              setStatusFilters([]);
                               setTurnFilter("ALL");
                               setSortBy("ORDER");
                               setSidebarFilterOpen(false);
@@ -1526,7 +1550,11 @@ export function EvalDashboard({
                         anyExpectationExpanded ? "btn-primary" : "btn-secondary"
                       }`}
                     >
-                      <ClipboardCheck className="size-3.5 shrink-0" />
+                      {anyExpectationExpanded ? (
+                        <FoldVertical className="size-3.5 shrink-0" />
+                      ) : (
+                        <UnfoldVertical className="size-3.5 shrink-0 text-bea-text-secondary" />
+                      )}
                     </button>
 
                     {overview?.has_config && (
@@ -1541,9 +1569,15 @@ export function EvalDashboard({
                           }}
                           title={`Run or stability-test ${caseDetail.id}`}
                           aria-label="Run Case"
-                          className="btn btn-sm btn-icon btn-secondary"
+                          className={`btn btn-sm btn-icon ${
+                            detailRunMenuOpen ? "btn-primary" : "btn-secondary"
+                          }`}
                         >
-                          <Play className="size-3.5 shrink-0 text-solar-red" />
+                          <Play
+                            className={`size-3.5 shrink-0 ${
+                              detailRunMenuOpen ? "" : "text-bea-text-secondary"
+                            }`}
+                          />
                         </button>
 
                         {detailRunMenuOpen && (
@@ -1620,7 +1654,7 @@ export function EvalDashboard({
                         }}
                         title={`Ask${projectName} — Diagnose or Fix ${caseDetail.id}`}
                         aria-label={`Ask${projectName}`}
-                        className="btn btn-sm btn-icon btn-primary"
+                        className="btn btn-sm btn-icon btn-solar"
                       >
                         <Sparkles className="size-3.5 shrink-0" />
                       </button>
@@ -1686,7 +1720,7 @@ export function EvalDashboard({
                   <div
                     ref={chatScrollRef}
                     onScroll={handleTranscriptScroll}
-                    className="scrollbar-none max-h-[calc(100vh-20rem)] min-w-0 space-y-4 overflow-y-auto scroll-smooth bg-bea-canvas/40 p-5"
+                    className="scrollbar-none max-h-[calc(100vh-20rem)] min-w-0 space-y-4 overflow-y-auto bg-bea-canvas/40 p-5"
                   >
                     {visibleTurns.map((turn) => {
                       const turnReview = turn.eval_review || turn.uat_review;
@@ -1961,10 +1995,21 @@ export function EvalDashboard({
                         ref={scrollerTrackRef}
                         onMouseDown={(e) => {
                           e.preventDefault();
+                          const thumb = scrollerThumbRef.current;
+                          const track = scrollerTrackRef.current;
+                          if (thumb && thumb.contains(e.target as Node)) {
+                            dragGrabOffsetRef.current =
+                              e.clientY - thumb.getBoundingClientRect().top;
+                          } else if (track) {
+                            const trackHeight =
+                              track.getBoundingClientRect().height;
+                            dragGrabOffsetRef.current =
+                              (trackHeight * (thumbPctRef.current / 100)) / 2;
+                            scrollFromClientY(e.clientY);
+                          }
                           setIsDraggingScroller(true);
-                          scrollFromClientY(e.clientY);
                         }}
-                        className={`relative my-1.5 w-1.5 shrink-0 cursor-pointer rounded-full bg-bea-border/45 ${
+                        className={`relative my-1.5 w-1.5 shrink-0 cursor-pointer rounded-full bg-bea-border/45 before:absolute before:-inset-x-1.5 before:inset-y-0 before:content-[''] ${
                           isDraggingScroller
                             ? "pointer-events-auto"
                             : "pointer-events-none group-hover/transcript:pointer-events-auto"
@@ -1985,7 +2030,12 @@ export function EvalDashboard({
                           );
                         })}
                         <div
-                          className="absolute right-0 left-0 rounded-full bg-bea-text-secondary/60 transition-colors hover:bg-solar-red"
+                          ref={scrollerThumbRef}
+                          className={`absolute right-0 left-0 rounded-full transition-colors ${
+                            isDraggingScroller
+                              ? "bg-solar-red"
+                              : "bg-bea-text-secondary/60 hover:bg-solar-red"
+                          }`}
                           style={{
                             height: `${scrollMetrics.thumbPct}%`,
                             top: `${
