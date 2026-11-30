@@ -12,12 +12,15 @@ import {
 } from "@ag-workbench/index";
 import type { ProjectSummary } from "@/lib/types";
 
-export type WidgetMode = "minimized" | "compact" | "expanded";
+export type WidgetSize = "compact" | "expanded";
 
 interface AgentWidgetProps {
   project: ProjectSummary | null;
-  widgetMode: WidgetMode;
-  onChangeWidgetMode: (mode: WidgetMode) => void;
+  isOpen: boolean;
+  widgetSize: WidgetSize;
+  onOpen: () => void;
+  onMinimize: () => void;
+  onToggleSize: () => void;
   conversations: ConversationSummary[];
   activeConversationId: string;
   sessionStates: Record<string, SessionRuntimeState>;
@@ -44,16 +47,17 @@ const STATUS_LABEL: Record<BrowserIconStatus, string> = {
 
 export function AgentWidget({
   project,
-  widgetMode,
-  onChangeWidgetMode,
+  isOpen,
+  widgetSize,
+  onOpen,
+  onMinimize,
+  onToggleSize,
   conversations,
   activeConversationId,
   sessionStates,
   onClearUnread,
   workbenchProps,
 }: AgentWidgetProps) {
-  const isOpen = widgetMode !== "minimized";
-
   const iconStatus = useMemo<BrowserIconStatus>(() => {
     return deriveBrowserIconStatus({
       activeConversationId,
@@ -73,7 +77,7 @@ export function AgentWidget({
         <button
           type="button"
           onClick={() => {
-            onChangeWidgetMode("compact");
+            onOpen();
             onClearUnread();
           }}
           title={`${widgetTitle} (${STATUS_LABEL[iconStatus]})`}
@@ -91,7 +95,7 @@ export function AgentWidget({
         className={`widget-shadow flex flex-col overflow-hidden rounded-2xl border border-[var(--bea-border-strong)] bg-bea-card transition-all ${
           !isOpen
             ? "hidden"
-            : widgetMode === "expanded"
+            : widgetSize === "expanded"
             ? "h-[84vh] w-[min(760px,calc(100vw-2rem))]"
             : "h-[min(580px,calc(100vh-2.5rem))] w-[min(450px,calc(100vw-2rem))]"
         }`}
@@ -111,24 +115,20 @@ export function AgentWidget({
           <div className="flex shrink-0 items-center gap-1">
             <button
               type="button"
-              onClick={() =>
-                onChangeWidgetMode(
-                  widgetMode === "expanded" ? "compact" : "expanded"
-                )
-              }
+              onClick={onToggleSize}
               title={
-                widgetMode === "expanded"
+                widgetSize === "expanded"
                   ? "Compact size"
                   : "Expand drawer size"
               }
               aria-label={
-                widgetMode === "expanded"
+                widgetSize === "expanded"
                   ? "Compact size"
                   : "Expand drawer size"
               }
               className="btn btn-sm btn-icon btn-ghost"
             >
-              {widgetMode === "expanded" ? (
+              {widgetSize === "expanded" ? (
                 <Minimize2 className="size-3.5 shrink-0" />
               ) : (
                 <Maximize2 className="size-3.5 shrink-0" />
@@ -136,7 +136,7 @@ export function AgentWidget({
             </button>
             <button
               type="button"
-              onClick={() => onChangeWidgetMode("minimized")}
+              onClick={onMinimize}
               title="Minimize widget"
               aria-label="Minimize widget"
               className="btn btn-sm btn-icon btn-ghost"

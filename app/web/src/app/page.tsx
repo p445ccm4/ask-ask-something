@@ -2,7 +2,7 @@
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AuthLoginModal, useAgentWorkbench, type ToolSummarizer, type WorkbenchTheme } from "@ag-workbench/index";
-import { AgentWidget, type WidgetMode } from "@/components/AgentWidget";
+import { AgentWidget, type WidgetSize } from "@/components/AgentWidget";
 import { EvalDashboard } from "@/components/EvalDashboard";
 import { GitDeployModal } from "@/components/GitDeployModal";
 import { HeaderBar } from "@/components/HeaderBar";
@@ -21,6 +21,7 @@ import type {
 } from "@/lib/types";
 
 const WORKBENCH_API_BASE = apiUrl("/api/workbench");
+const WIDGET_SIZE_STORAGE_KEY = "ag-widget-size";
 
 const askToolSummarizer: ToolSummarizer = (name, args) => {
   const envTag =
@@ -151,7 +152,31 @@ export default function WorkbenchPage() {
   const [evalRunning, setEvalRunning] = useState(false);
   const [evalLogs, setEvalLogs] = useState<string[]>([]);
 
-  const [widgetMode, setWidgetMode] = useState<WidgetMode>("minimized");
+  const [widgetOpen, setWidgetOpen] = useState(false);
+  const [widgetSize, setWidgetSize] = useState<WidgetSize>("compact");
+
+  useEffect(() => {
+    try {
+      const saved = window.sessionStorage.getItem(WIDGET_SIZE_STORAGE_KEY);
+      if (saved === "compact" || saved === "expanded") {
+        setWidgetSize(saved);
+      }
+    } catch {
+      // ignore storage errors
+    }
+  }, []);
+
+  const handleToggleWidgetSize = useCallback(() => {
+    setWidgetSize((prev) => {
+      const next: WidgetSize = prev === "expanded" ? "compact" : "expanded";
+      try {
+        window.sessionStorage.setItem(WIDGET_SIZE_STORAGE_KEY, next);
+      } catch {
+        // ignore storage errors
+      }
+      return next;
+    });
+  }, []);
 
   const applyDocumentTheme = useCallback((nextTheme: WorkbenchTheme) => {
     document.documentElement.classList.toggle("dark", nextTheme === "dark");
@@ -266,7 +291,7 @@ export default function WorkbenchPage() {
     workspaceName: activeProject?.name,
     apiBase: WORKBENCH_API_BASE,
     initialMode: "read_only",
-    isChatVisible: widgetMode !== "minimized",
+    isChatVisible: widgetOpen,
     onEvent: (ev) => {
       if (ev.type === "git_diff_updated") {
         const evProjId =
@@ -562,8 +587,8 @@ export default function WorkbenchPage() {
       nextMode = "read_only";
       wb.setMode("read_only");
     }
-    if (widgetMode === "minimized") {
-      setWidgetMode("compact");
+    if (!widgetOpen) {
+      setWidgetOpen(true);
     }
     wb.markActiveSessionRead();
     void wb.sendMessage(prompt, nextMode);
@@ -638,8 +663,11 @@ export default function WorkbenchPage() {
       {/* Bottom-Right Floating Ask[Project] Widget */}
       <AgentWidget
         project={activeProject}
-        widgetMode={widgetMode}
-        onChangeWidgetMode={setWidgetMode}
+        isOpen={widgetOpen}
+        widgetSize={widgetSize}
+        onOpen={() => setWidgetOpen(true)}
+        onMinimize={() => setWidgetOpen(false)}
+        onToggleSize={handleToggleWidgetSize}
         conversations={wb.conversations}
         activeConversationId={wb.activeConvId}
         sessionStates={wb.sessionStates}
