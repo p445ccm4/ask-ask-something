@@ -805,6 +805,18 @@ class EvalService:
         asyncio.create_task(self._execute_job(job, repo_cwd))
         return job
 
+    def _prune_finished_jobs(self, max_finished: int = 10) -> None:
+        finished = [
+            (j.finished_at or j.started_at, jid)
+            for jid, j in self._jobs.items()
+            if j.status != "running" and not j._subscribers
+        ]
+        if len(finished) <= max_finished:
+            return
+        finished.sort()
+        for _, jid in finished[:-max_finished]:
+            self._jobs.pop(jid, None)
+
     async def _execute_job(self, job: EvalJob, cwd: Path) -> None:
         seq = 0
         try:
@@ -856,6 +868,8 @@ class EvalService:
             self._db.finish_run(job.job_id, status="failed", exit_code=-1)
             job.publish({"type": "log", "line": err_line})
             job.publish({"type": "done", "status": "failed", "exit_code": -1, "suite_id": job.suite_id})
+        finally:
+            self._prune_finished_jobs()
 
     def get_job(self, job_id: str) -> EvalJob:
         if job_id in self._jobs:
@@ -909,6 +923,7 @@ class EvalService:
                     break
         finally:
             job._subscribers.discard(q)
+            self._prune_finished_jobs()
 
     def get_run_logs(self, job_id: str) -> dict[str, Any]:
         run_rec = self._db.get_run(job_id)

@@ -38,23 +38,44 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
+_ask_apply_dev_node_options() {
+  if [[ "${NODE_OPTIONS:-}" == *"--max-old-space-size="* ]]; then
+    return 0
+  fi
+  local max_mb="${ASK_DEV_NODE_MAX_MB:-${AG_DEV_NODE_MAX_MB:-}}"
+  if [[ -z "$max_mb" ]]; then
+    local mem_kb=""
+    if [[ -r /proc/meminfo ]]; then
+      mem_kb="$(awk '/^MemTotal:/ {print $2}' /proc/meminfo 2>/dev/null || true)"
+    fi
+    if [[ "${CLOUD_SHELL:-}" == "true" ]] || { [[ "$mem_kb" =~ ^[0-9]+$ ]] && (( mem_kb <= 12582912 )); }; then
+      max_mb=768
+    fi
+  fi
+  if [[ -n "$max_mb" && "$max_mb" != "0" ]]; then
+    export NODE_OPTIONS="${NODE_OPTIONS:+$NODE_OPTIONS }--max-old-space-size=${max_mb}"
+  fi
+}
+_ask_apply_dev_node_options
+
 echo "[AskAsk* Workbench] Starting FastAPI + Antigravity service on http://127.0.0.1:${AGENT_PORT} ..."
 (
   cd "$APP_DIR/agent-service"
-  PYTHONPATH="$APP_DIR/agent-service/src:$APP_DIR/vendor/antigravity-workbench/backend/src${PYTHONPATH:+:$PYTHONPATH}" \
-    UV_PYTHON_INSTALL_DIR=/tmp/uv-python uv run --no-sync uvicorn ask_workbench.main:app \
+  exec env PYTHONPATH="$APP_DIR/agent-service/src:$APP_DIR/vendor/antigravity-workbench/backend/src${PYTHONPATH:+:$PYTHONPATH}" \
+    ./.venv/bin/python -m uvicorn ask_workbench.main:app \
     --host 127.0.0.1 \
     --port "$AGENT_PORT" \
-    --reload
+    --reload \
+    --reload-dir src
 ) &
 AGENT_PID=$!
 
 echo "[AskAsk* Workbench] Starting Next.js UI + BFF on http://0.0.0.0:${WEB_PORT}${NEXT_PUBLIC_BASE_PATH} ..."
 (
   cd "$APP_DIR/web"
-  AGENT_SERVICE_URL="http://127.0.0.1:${AGENT_PORT}" \
+  exec env AGENT_SERVICE_URL="http://127.0.0.1:${AGENT_PORT}" \
     NEXT_PUBLIC_BASE_PATH="$NEXT_PUBLIC_BASE_PATH" \
-    npm run dev -- --hostname 0.0.0.0 --port "$WEB_PORT"
+    ./node_modules/.bin/next dev --hostname 0.0.0.0 --port "$WEB_PORT"
 ) &
 WEB_PID=$!
 

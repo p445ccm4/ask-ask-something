@@ -80,7 +80,7 @@ echo "[AskAsk* Workbench] Starting FastAPI + Antigravity service (prod) on http:
 (
   cd "$APP_DIR/agent-service"
   exec env PYTHONPATH="$APP_DIR/agent-service/src:$APP_DIR/vendor/antigravity-workbench/backend/src${PYTHONPATH:+:$PYTHONPATH}" \
-    UV_PYTHON_INSTALL_DIR=/tmp/uv-python uv run --no-sync uvicorn ask_workbench.main:app \
+    ./.venv/bin/python -m uvicorn ask_workbench.main:app \
     --host 127.0.0.1 \
     --port "$AGENT_PORT"
 ) &
@@ -91,7 +91,7 @@ echo "[AskAsk* Workbench] Starting Next.js UI + BFF (prod) on http://0.0.0.0:${W
   cd "$APP_DIR/web"
   exec env AGENT_SERVICE_URL="http://127.0.0.1:${AGENT_PORT}" \
     NEXT_PUBLIC_BASE_PATH="$NEXT_PUBLIC_BASE_PATH" \
-    npm run start -- --hostname 0.0.0.0 --port "$WEB_PORT"
+    ./node_modules/.bin/next start --hostname 0.0.0.0 --port "$WEB_PORT"
 ) &
 WEB_PID=$!
 
