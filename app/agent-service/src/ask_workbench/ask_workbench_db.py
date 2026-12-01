@@ -61,25 +61,50 @@ class AskWorkbenchDB:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
+        self._conn: sqlite3.Connection | None = None
+        self._tx_depth = 0
         self._init_schema()
 
-    @contextmanager
-    def _connect(self) -> Iterator[sqlite3.Connection]:
-        with self._lock:
-            conn = sqlite3.connect(str(self.db_path), timeout=10.0)
+    def _get_conn_locked(self) -> sqlite3.Connection:
+        if self._conn is None:
+            conn = sqlite3.connect(
+                str(self.db_path),
+                timeout=30.0,
+                check_same_thread=False,
+            )
             conn.row_factory = sqlite3.Row
             conn.execute("PRAGMA journal_mode=WAL;")
             conn.execute("PRAGMA synchronous=NORMAL;")
             conn.execute("PRAGMA foreign_keys=ON;")
             conn.execute("PRAGMA busy_timeout=5000;")
+            self._conn = conn
+        return self._conn
+
+    def close(self) -> None:
+        with self._lock:
+            if self._conn is not None:
+                try:
+                    self._conn.close()
+                except Exception:
+                    pass
+                self._conn = None
+
+    @contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
+        with self._lock:
+            conn = self._get_conn_locked()
+            is_outer = self._tx_depth == 0
+            self._tx_depth += 1
             try:
                 yield conn
-                conn.commit()
+                if is_outer and conn.in_transaction:
+                    conn.commit()
             except Exception:
-                conn.rollback()
+                if is_outer and conn.in_transaction:
+                    conn.rollback()
                 raise
             finally:
-                conn.close()
+                self._tx_depth -= 1
 
     def _init_schema(self) -> None:
         with self._connect() as conn:
@@ -217,6 +242,8 @@ class AskWorkbenchDB:
             for row in conn.execute("PRAGMA table_info(eval_run_results)").fetchall()
         }
         if "run_index" not in res_cols:
+            if conn.in_transaction:
+                conn.commit()
             conn.execute("PRAGMA foreign_keys=OFF;")
             try:
                 conn.execute("ALTER TABLE eval_run_results RENAME TO eval_run_results_legacy")
@@ -565,10 +592,20 @@ class AskWorkbenchDB:
         now = time.time()
         with self._connect() as conn:
             existing_row = None
-            if suite_id:
+            clean_suite_id = suite_id.strip() if isinstance(suite_id, str) and suite_id.strip() else None
+            if clean_suite_id:
                 existing_row = conn.execute(
-                    "SELECT * FROM eval_suites WHERE id = ?", (suite_id,)
+                    "SELECT * FROM eval_suites WHERE id = ?", (clean_suite_id,)
                 ).fetchone()
+                if existing_row and (
+                    existing_row["project_id"] != project_id
+                    or existing_row["env"] != env
+                ):
+                    raise ValueError(
+                        f"Eval suite '{existing_row['id']}' belongs to project "
+                        f"'{existing_row['project_id']}' ({existing_row['env']}), "
+                        f"not '{project_id}' ({env})."
+                    )
             elif slug:
                 existing_row = conn.execute(
                     "SELECT * FROM eval_suites WHERE project_id = ? AND env = ? AND slug = ?",
@@ -627,20 +664,16 @@ class AskWorkbenchDB:
                 return self.get_suite(target_id)
 
             base_slug = slugify_id(slug or name, fallback="suite")
-            existing_slugs = {
-                r["slug"]
-                for r in conn.execute(
-                    "SELECT slug FROM eval_suites WHERE project_id = ? AND env = ?",
-                    (project_id, env),
-                ).fetchall()
-            }
             final_slug = base_slug
             cnt = 2
-            while final_slug in existing_slugs:
+            while conn.execute(
+                "SELECT 1 FROM eval_suites WHERE project_id = ? AND env = ? AND slug = ?",
+                (project_id, env, final_slug),
+            ).fetchone():
                 final_slug = f"{base_slug}-{cnt}"
                 cnt += 1
 
-            final_id = suite_id or self._suite_id_for(project_id, env, final_slug)
+            final_id = clean_suite_id or self._suite_id_for(project_id, env, final_slug)
             while conn.execute("SELECT 1 FROM eval_suites WHERE id = ?", (final_id,)).fetchone():
                 final_id = f"{final_id}-{cnt}"
                 cnt += 1
