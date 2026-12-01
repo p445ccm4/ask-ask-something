@@ -852,23 +852,29 @@ class EvalService:
     ) -> EvalJob:
         proj = _as_project(project_or_ws)
         job_id = f"eval_{uuid4().hex[:10]}"
-        target_env, suite, runner_cfg, domain_rubric, cmd, git_sha = self._prepare_run(
-            proj, req, job_id=job_id
-        )
 
-        endpoint = str(runner_cfg.get("endpoint") or "")
-        self._db.create_run(
-            job_id=job_id,
-            project_id=proj.id,
-            env=target_env,
-            suite_id=suite["id"],
-            endpoint=endpoint,
-            command=cmd,
-            runs_requested=req.runs,
-            case_ids_filter=req.case_ids,
-            git_sha=git_sha,
-            config_snapshot=runner_cfg,
-            rubric_snapshot_md=domain_rubric,
+        def _prepare_and_create() -> tuple[EnvName, dict[str, Any], dict[str, Any], str, list[str]]:
+            target_env, suite, runner_cfg, domain_rubric, cmd, git_sha = self._prepare_run(
+                proj, req, job_id=job_id
+            )
+            endpoint = str(runner_cfg.get("endpoint") or "")
+            self._db.create_run(
+                job_id=job_id,
+                project_id=proj.id,
+                env=target_env,
+                suite_id=suite["id"],
+                endpoint=endpoint,
+                command=cmd,
+                runs_requested=req.runs,
+                case_ids_filter=req.case_ids,
+                git_sha=git_sha,
+                config_snapshot=runner_cfg,
+                rubric_snapshot_md=domain_rubric,
+            )
+            return target_env, suite, runner_cfg, domain_rubric, cmd
+
+        target_env, suite, runner_cfg, domain_rubric, cmd = await asyncio.to_thread(
+            _prepare_and_create
         )
 
         job = EvalJob(
@@ -896,6 +902,23 @@ class EvalService:
         finished.sort()
         for _, jid in finished[:-max_finished]:
             self._jobs.pop(jid, None)
+
+    def _finalize_run_sync(
+        self,
+        job_id: str,
+        suite_id: str,
+        *,
+        status: str,
+        exit_code: int,
+    ) -> dict[str, Any]:
+        summary = self._db.compute_run_summary(job_id, suite_id=suite_id)
+        self._db.finish_run(
+            job_id,
+            status=status,
+            exit_code=exit_code,
+            summary=summary,
+        )
+        return summary
 
     async def _execute_job(
         self,
@@ -952,12 +975,12 @@ class EvalService:
             job.exit_code = 0
             job.status = "completed"
             job.finished_at = time.time()
-            summary = self._db.compute_run_summary(job.job_id, suite_id=job.suite_id)
-            self._db.finish_run(
+            summary = await asyncio.to_thread(
+                self._finalize_run_sync,
                 job.job_id,
+                job.suite_id,
                 status=job.status,
                 exit_code=0,
-                summary=summary,
             )
             job.publish(
                 {
@@ -973,12 +996,12 @@ class EvalService:
             job.exit_code = -2
             job.finished_at = time.time()
             _append_log("Eval run cancelled by user.")
-            summary = self._db.compute_run_summary(job.job_id, suite_id=job.suite_id)
-            self._db.finish_run(
+            summary = await asyncio.to_thread(
+                self._finalize_run_sync,
                 job.job_id,
+                job.suite_id,
                 status="cancelled",
                 exit_code=-2,
-                summary=summary,
             )
             job.publish(
                 {
@@ -994,12 +1017,12 @@ class EvalService:
             job.exit_code = -1
             job.finished_at = time.time()
             _append_log(f"ERROR: {exc}")
-            summary = self._db.compute_run_summary(job.job_id, suite_id=job.suite_id)
-            self._db.finish_run(
+            summary = await asyncio.to_thread(
+                self._finalize_run_sync,
                 job.job_id,
+                job.suite_id,
                 status="failed",
                 exit_code=-1,
-                summary=summary,
             )
             job.publish(
                 {
@@ -1020,6 +1043,13 @@ class EvalService:
             await _flush_logs()
             self._prune_finished_jobs()
 
+    def _cancel_db_run(self, job_id: str) -> dict[str, Any]:
+        run_rec = self._db.get_run(job_id)
+        if run_rec["status"] == "running":
+            self._db.finish_run(job_id, status="cancelled", exit_code=-2)
+            return {"ok": True, "job_id": job_id, "cancelling": False, "status": "cancelled"}
+        return {"ok": True, "job_id": job_id, "cancelling": False, "status": run_rec["status"]}
+
     def cancel_job(self, job_id: str) -> dict[str, Any]:
         job = self._jobs.get(job_id)
         if job is not None:
@@ -1027,12 +1057,16 @@ class EvalService:
                 job._task.cancel()
                 return {"ok": True, "job_id": job_id, "cancelling": True, "status": "cancelling"}
             return {"ok": True, "job_id": job_id, "cancelling": False, "status": job.status}
+        return self._cancel_db_run(job_id)
 
-        run_rec = self._db.get_run(job_id)
-        if run_rec["status"] == "running":
-            self._db.finish_run(job_id, status="cancelled", exit_code=-2)
-            return {"ok": True, "job_id": job_id, "cancelling": False, "status": "cancelled"}
-        return {"ok": True, "job_id": job_id, "cancelling": False, "status": run_rec["status"]}
+    async def acancel_job(self, job_id: str) -> dict[str, Any]:
+        job = self._jobs.get(job_id)
+        if job is not None:
+            if job.status == "running" and job._task is not None and not job._task.done():
+                job._task.cancel()
+                return {"ok": True, "job_id": job_id, "cancelling": True, "status": "cancelling"}
+            return {"ok": True, "job_id": job_id, "cancelling": False, "status": job.status}
+        return await asyncio.to_thread(self._cancel_db_run, job_id)
 
     def get_job(self, job_id: str) -> EvalJob:
         if job_id in self._jobs:
@@ -1055,15 +1089,18 @@ class EvalService:
 
     async def stream_job(self, job_id: str) -> AsyncIterator[dict[str, Any]]:
         if job_id not in self._jobs:
-            job = self.get_job(job_id)
+            job = await asyncio.to_thread(self.get_job, job_id)
             for line in job.lines:
                 yield {"type": "log", "line": line}
+            summary = await asyncio.to_thread(
+                self._db.compute_run_summary, job.job_id, suite_id=job.suite_id
+            )
             yield {
                 "type": "done",
                 "status": job.status,
                 "exit_code": job.exit_code,
                 "suite_id": job.suite_id,
-                "summary": self._db.compute_run_summary(job.job_id, suite_id=job.suite_id),
+                "summary": summary,
             }
             return
 
@@ -1074,12 +1111,15 @@ class EvalService:
             for line in list(job.lines):
                 yield {"type": "log", "line": line}
             if job.status != "running":
+                summary = await asyncio.to_thread(
+                    self._db.compute_run_summary, job.job_id, suite_id=job.suite_id
+                )
                 yield {
                     "type": "done",
                     "status": job.status,
                     "exit_code": job.exit_code,
                     "suite_id": job.suite_id,
-                    "summary": self._db.compute_run_summary(job.job_id, suite_id=job.suite_id),
+                    "summary": summary,
                 }
                 return
             while True:
@@ -1107,23 +1147,29 @@ class EvalService:
     ) -> dict[str, Any]:
         proj = _as_project(project_or_ws)
         job_id = f"eval_{uuid4().hex[:10]}"
-        target_env, suite, runner_cfg, domain_rubric, cmd, git_sha = self._prepare_run(
-            proj, req, job_id=job_id
-        )
 
-        endpoint = str(runner_cfg.get("endpoint") or "")
-        self._db.create_run(
-            job_id=job_id,
-            project_id=proj.id,
-            env=target_env,
-            suite_id=suite["id"],
-            endpoint=endpoint,
-            command=cmd,
-            runs_requested=req.runs,
-            case_ids_filter=req.case_ids,
-            git_sha=git_sha,
-            config_snapshot=runner_cfg,
-            rubric_snapshot_md=domain_rubric,
+        def _prepare_and_create() -> tuple[EnvName, dict[str, Any], dict[str, Any], str]:
+            target_env, suite, runner_cfg, domain_rubric, cmd, git_sha = self._prepare_run(
+                proj, req, job_id=job_id
+            )
+            endpoint = str(runner_cfg.get("endpoint") or "")
+            self._db.create_run(
+                job_id=job_id,
+                project_id=proj.id,
+                env=target_env,
+                suite_id=suite["id"],
+                endpoint=endpoint,
+                command=cmd,
+                runs_requested=req.runs,
+                case_ids_filter=req.case_ids,
+                git_sha=git_sha,
+                config_snapshot=runner_cfg,
+                rubric_snapshot_md=domain_rubric,
+            )
+            return target_env, suite, runner_cfg, domain_rubric
+
+        target_env, suite, runner_cfg, domain_rubric = await asyncio.to_thread(
+            _prepare_and_create
         )
 
         lines: list[str] = []
@@ -1160,20 +1206,23 @@ class EvalService:
                 list(enumerate(lines, 1)),
             )
 
-        summary = self._db.compute_run_summary(job_id, suite_id=suite["id"])
-        self._db.finish_run(
-            job_id,
-            status=status,
-            exit_code=rc,
-            summary=summary,
-        )
-        cases_page = self._db.query_cases(
-            suite["id"],
-            limit=200,
-            offset=0,
-            include_details=False,
-            job_id=job_id,
-        )
+        def _finalize_and_query() -> tuple[dict[str, Any], dict[str, Any]]:
+            summary = self._finalize_run_sync(
+                job_id,
+                suite["id"],
+                status=status,
+                exit_code=rc,
+            )
+            cases_page = self._db.query_cases(
+                suite["id"],
+                limit=200,
+                offset=0,
+                include_details=False,
+                job_id=job_id,
+            )
+            return summary, cases_page
+
+        summary, cases_page = await asyncio.to_thread(_finalize_and_query)
         return {
             "project_id": proj.id,
             "env": target_env,

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
@@ -197,16 +198,20 @@ def build_host_tools(
         offset: int = 0,
     ) -> dict[str, Any]:
         """List Eval Suites stored in SQLite for the active (or specified) project environment."""
-        proj = _current_project()
-        try:
-            res = eval_service.list_suites(proj, env=env, search=search, limit=limit, offset=offset)
-            return {
-                "project": proj.name,
-                "env": env or proj.active_env,
-                **res,
-            }
-        except (ValueError, KeyError, FileNotFoundError) as exc:
-            return {"error": str(exc), "env": env or proj.active_env}
+
+        def _run() -> dict[str, Any]:
+            proj = _current_project()
+            try:
+                res = eval_service.list_suites(proj, env=env, search=search, limit=limit, offset=offset)
+                return {
+                    "project": proj.name,
+                    "env": env or proj.active_env,
+                    **res,
+                }
+            except (ValueError, KeyError, FileNotFoundError) as exc:
+                return {"error": str(exc), "env": env or proj.active_env}
+
+        return await asyncio.to_thread(_run)
 
     async def get_eval_summary(
         env: EnvName | None = None,
@@ -214,62 +219,66 @@ def build_host_tools(
         job_id: str | None = None,
     ) -> dict[str, Any]:
         """Return overall Eval score, FAIL/PARTIAL case list, multi-run stats, endpoint config, and rubric preview from SQLite (latest or historical job_id)."""
-        proj = _current_project()
-        target_env = env or proj.active_env
-        try:
-            overview = eval_service.get_overview(
-                proj,
-                env=target_env,
-                suite_id=suite_id,
-                job_id=job_id,
-                status="ALL",
-                limit=50,
-                offset=0,
-                include_details=False,
-            )
-            flagged_page = None
-            active_suite = overview.get("active_suite")
-            if active_suite:
-                fail_res = eval_service.query_cases(
+
+        def _run() -> dict[str, Any]:
+            proj = _current_project()
+            target_env = env or proj.active_env
+            try:
+                overview = eval_service.get_overview(
                     proj,
                     env=target_env,
-                    suite_id=active_suite["id"],
+                    suite_id=suite_id,
                     job_id=job_id,
-                    status="FAIL",
+                    status="ALL",
                     limit=50,
+                    offset=0,
+                    include_details=False,
                 )
-                partial_res = eval_service.query_cases(
-                    proj,
-                    env=target_env,
-                    suite_id=active_suite["id"],
-                    job_id=job_id,
-                    status="PARTIAL",
-                    limit=50,
-                )
-                flagged_page = [
-                    {
-                        "id": c["id"],
-                        "status": c["status"],
-                        "score": c["score"],
-                        "comment": c["comment"],
-                    }
-                    for c in [*fail_res["cases"], *partial_res["cases"]]
-                ]
-            return {
-                "project": proj.name,
-                "env": target_env,
-                "suites_total": overview["suites_total"],
-                "active_suite": active_suite,
-                "selected_job_id": overview.get("selected_job_id"),
-                "has_config": overview["has_config"],
-                "has_questions": overview["has_questions"],
-                "has_results": overview["has_results"],
-                "summary": overview["summary"],
-                "flagged_cases": flagged_page or [],
-                "rubric_preview": (overview.get("rubric_preview") or "")[:3000],
-            }
-        except (ValueError, KeyError, FileNotFoundError) as exc:
-            return {"error": str(exc), "env": target_env}
+                flagged_page = None
+                active_suite = overview.get("active_suite")
+                if active_suite:
+                    fail_res = eval_service.query_cases(
+                        proj,
+                        env=target_env,
+                        suite_id=active_suite["id"],
+                        job_id=job_id,
+                        status="FAIL",
+                        limit=50,
+                    )
+                    partial_res = eval_service.query_cases(
+                        proj,
+                        env=target_env,
+                        suite_id=active_suite["id"],
+                        job_id=job_id,
+                        status="PARTIAL",
+                        limit=50,
+                    )
+                    flagged_page = [
+                        {
+                            "id": c["id"],
+                            "status": c["status"],
+                            "score": c["score"],
+                            "comment": c["comment"],
+                        }
+                        for c in [*fail_res["cases"], *partial_res["cases"]]
+                    ]
+                return {
+                    "project": proj.name,
+                    "env": target_env,
+                    "suites_total": overview["suites_total"],
+                    "active_suite": active_suite,
+                    "selected_job_id": overview.get("selected_job_id"),
+                    "has_config": overview["has_config"],
+                    "has_questions": overview["has_questions"],
+                    "has_results": overview["has_results"],
+                    "summary": overview["summary"],
+                    "flagged_cases": flagged_page or [],
+                    "rubric_preview": (overview.get("rubric_preview") or "")[:3000],
+                }
+            except (ValueError, KeyError, FileNotFoundError) as exc:
+                return {"error": str(exc), "env": target_env}
+
+        return await asyncio.to_thread(_run)
 
     async def query_eval_cases(
         env: EnvName | None = None,
@@ -283,25 +292,29 @@ def build_host_tools(
         offset: int = 0,
     ) -> dict[str, Any]:
         """Search/filter paginated eval cases in SQLite by status (ALL, or comma-separated PASS/PARTIAL/FAIL/PENDING), turn_filter (ALL/SINGLE/MULTI), optional historical job_id, or search keyword."""
-        proj = _current_project()
-        target_env = env or proj.active_env
-        try:
-            res = eval_service.query_cases(
-                proj,
-                env=target_env,
-                suite_id=suite_id,
-                job_id=job_id,
-                status=status,
-                turn_filter=turn_filter,
-                search=search,
-                sort_by=sort_by,
-                limit=limit,
-                offset=offset,
-                include_details=False,
-            )
-            return {"project": proj.name, "env": target_env, **res}
-        except (ValueError, KeyError, FileNotFoundError) as exc:
-            return {"error": str(exc), "env": target_env}
+
+        def _run() -> dict[str, Any]:
+            proj = _current_project()
+            target_env = env or proj.active_env
+            try:
+                res = eval_service.query_cases(
+                    proj,
+                    env=target_env,
+                    suite_id=suite_id,
+                    job_id=job_id,
+                    status=status,
+                    turn_filter=turn_filter,
+                    search=search,
+                    sort_by=sort_by,
+                    limit=limit,
+                    offset=offset,
+                    include_details=False,
+                )
+                return {"project": proj.name, "env": target_env, **res}
+            except (ValueError, KeyError, FileNotFoundError) as exc:
+                return {"error": str(exc), "env": target_env}
+
+        return await asyncio.to_thread(_run)
 
     async def get_eval_case_detail(
         case_id: str,
@@ -310,25 +323,33 @@ def build_host_tools(
         job_id: str | None = None,
     ) -> dict[str, Any]:
         """Fetch full turn questions, expected answers/behaviors, actual answers, retrieved sources, judge reviews, and multi-run iterations for an eval case ID (e.g. 'Q4')."""
-        proj = _current_project()
-        target_env = env or proj.active_env
-        try:
-            return eval_service.get_case_detail(
-                proj, case_id, env=target_env, suite_id=suite_id, job_id=job_id
-            )
-        except (ValueError, FileNotFoundError, KeyError) as exc:
-            return {"error": str(exc), "env": target_env, "case_id": case_id}
+
+        def _run() -> dict[str, Any]:
+            proj = _current_project()
+            target_env = env or proj.active_env
+            try:
+                return eval_service.get_case_detail(
+                    proj, case_id, env=target_env, suite_id=suite_id, job_id=job_id
+                )
+            except (ValueError, FileNotFoundError, KeyError) as exc:
+                return {"error": str(exc), "env": target_env, "case_id": case_id}
+
+        return await asyncio.to_thread(_run)
 
     async def get_git_diff(env: EnvName | None = None) -> dict[str, Any]:
         """Inspect branch, modified files, and unified git diff for the active (or specified: sbx/dev/uat/prod) repository."""
-        proj = _current_project()
-        target_env = (env or proj.active_env).lower()
-        try:
-            path_str = proj.path_for_env(target_env)
-        except ValueError as exc:
-            return {"error": str(exc), "env": target_env}
-        info = inspect_workspace_git(Path(path_str).expanduser())
-        return {**info.model_dump(), "env": target_env}
+
+        def _run() -> dict[str, Any]:
+            proj = _current_project()
+            target_env = (env or proj.active_env).lower()
+            try:
+                path_str = proj.path_for_env(target_env)
+            except ValueError as exc:
+                return {"error": str(exc), "env": target_env}
+            info = inspect_workspace_git(Path(path_str).expanduser())
+            return {**info.model_dump(), "env": target_env}
+
+        return await asyncio.to_thread(_run)
 
     async def compare_envs(
         source_env: EnvName = "dev",
@@ -337,14 +358,18 @@ def build_host_tools(
         max_diff_chars: int = 20000,
     ) -> dict[str, Any]:
         """Compare code/config files and unified diffs between any two configured project environments (sbx, dev, uat, prod)."""
-        proj = _current_project()
-        return _compare_envs(
-            proj,
-            source_env=source_env,
-            target_env=target_env,
-            include_config_py=include_config_py,
-            max_diff_chars=max_diff_chars,
-        )
+
+        def _run() -> dict[str, Any]:
+            proj = _current_project()
+            return _compare_envs(
+                proj,
+                source_env=source_env,
+                target_env=target_env,
+                include_config_py=include_config_py,
+                max_diff_chars=max_diff_chars,
+            )
+
+        return await asyncio.to_thread(_run)
 
     async def create_or_update_eval_suite(
         name: str,
@@ -356,21 +381,25 @@ def build_host_tools(
         is_default: bool | None = None,
     ) -> dict[str, Any]:
         """Create or update an Eval Suite's endpoint config, domain rubric, or metadata directly in SQLite (never writes to target repo)."""
-        proj = _current_project()
-        try:
-            suite = eval_service.create_or_update_suite(
-                proj,
-                env=env,
-                suite_id=suite_id,
-                name=name,
-                description=description,
-                config=config,
-                rubric_md=rubric_md,
-                is_default=is_default,
-            )
-            return {"ok": True, "suite": suite}
-        except (ValueError, KeyError) as exc:
-            return {"error": str(exc)}
+
+        def _run() -> dict[str, Any]:
+            proj = _current_project()
+            try:
+                suite = eval_service.create_or_update_suite(
+                    proj,
+                    env=env,
+                    suite_id=suite_id,
+                    name=name,
+                    description=description,
+                    config=config,
+                    rubric_md=rubric_md,
+                    is_default=is_default,
+                )
+                return {"ok": True, "suite": suite}
+            except (ValueError, KeyError) as exc:
+                return {"error": str(exc)}
+
+        return await asyncio.to_thread(_run)
 
     async def upsert_eval_cases(
         suite_id: str,
@@ -379,23 +408,27 @@ def build_host_tools(
         replace_all: bool = False,
     ) -> dict[str, Any]:
         """Insert or update eval test cases (with single/multi-turn questions, expected_answer, expected_behavior) directly in SQLite."""
-        proj = _current_project()
-        target_env = env or proj.active_env
-        try:
-            suite = eval_service.db.get_suite(suite_id)
-            if suite["project_id"] != proj.id or suite["env"] != target_env:
+
+        def _run() -> dict[str, Any]:
+            proj = _current_project()
+            target_env = env or proj.active_env
+            try:
+                suite = eval_service.db.get_suite(suite_id)
+                if suite["project_id"] != proj.id or suite["env"] != target_env:
+                    return {
+                        "error": f"Eval suite '{suite_id}' does not belong to {proj.name} ({target_env.upper()})."
+                    }
+                cnt = eval_service.upsert_cases(suite_id, cases, replace_all=replace_all)
                 return {
-                    "error": f"Eval suite '{suite_id}' does not belong to {proj.name} ({target_env.upper()})."
+                    "ok": True,
+                    "suite_id": suite_id,
+                    "upserted_count": cnt,
+                    "summary": eval_service.db.get_suite_summary(suite_id),
                 }
-            cnt = eval_service.upsert_cases(suite_id, cases, replace_all=replace_all)
-            return {
-                "ok": True,
-                "suite_id": suite_id,
-                "upserted_count": cnt,
-                "summary": eval_service.db.get_suite_summary(suite_id),
-            }
-        except (ValueError, KeyError) as exc:
-            return {"error": str(exc)}
+            except (ValueError, KeyError) as exc:
+                return {"error": str(exc)}
+
+        return await asyncio.to_thread(_run)
 
     async def import_xlsx_suite(
         xlsx_path: str,
@@ -405,30 +438,34 @@ def build_host_tools(
         mapping: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Import an Excel (.xlsx) test sheet from local disk directly into SQLite (and stores the template centrally outside target repos)."""
-        proj = _current_project()
-        p = Path(xlsx_path).expanduser()
-        if not p.is_file():
-            return {"error": f"Excel file not found: {p}"}
-        try:
-            res = eval_service.import_xlsx_bytes(
-                proj,
-                env=env,
-                content=p.read_bytes(),
-                filename=p.name,
-                suite_name=suite_name,
-                suite_id=suite_id,
-                mapping=mapping,
-            )
-            return {
-                "ok": True,
-                "suite_id": res["suite"]["id"],
-                "suite_name": res["suite"]["name"],
-                "imported_cases": res["imported_cases"],
-                "total_turns": res["total_turns"],
-                "skipped_empty_rows": res["skipped_empty_rows"],
-            }
-        except Exception as exc:
-            return {"error": str(exc)}
+
+        def _run() -> dict[str, Any]:
+            proj = _current_project()
+            p = Path(xlsx_path).expanduser()
+            if not p.is_file():
+                return {"error": f"Excel file not found: {p}"}
+            try:
+                res = eval_service.import_xlsx_bytes(
+                    proj,
+                    env=env,
+                    content=p.read_bytes(),
+                    filename=p.name,
+                    suite_name=suite_name,
+                    suite_id=suite_id,
+                    mapping=mapping,
+                )
+                return {
+                    "ok": True,
+                    "suite_id": res["suite"]["id"],
+                    "suite_name": res["suite"]["name"],
+                    "imported_cases": res["imported_cases"],
+                    "total_turns": res["total_turns"],
+                    "skipped_empty_rows": res["skipped_empty_rows"],
+                }
+            except Exception as exc:
+                return {"error": str(exc)}
+
+        return await asyncio.to_thread(_run)
 
     async def run_eval_check(
         case_ids: str = "",
@@ -525,36 +562,39 @@ def build_workbench_hooks(
             existing_only=True,
         )
 
-    def _on_mutated(ws: WorkspaceContext) -> dict[str, Any]:
-        env_git: dict[str, Any] = {}
-        active_git: dict[str, Any] | None = None
-        uat_git_dump: dict[str, Any] | None = None
-        try:
-            entry = registry.get_entry(ws.id)
-            for env in entry.configured_envs:
-                p = Path(entry.environments[env]).expanduser()
-                info = inspect_workspace_git(p).model_dump()
-                env_git[env] = info
-                if env == entry.active_env:
-                    active_git = info
-                if env == "uat":
-                    uat_git_dump = info
-        except KeyError:
-            pass
+    async def _on_mutated(ws: WorkspaceContext) -> dict[str, Any]:
+        def _collect_git() -> dict[str, Any]:
+            env_git: dict[str, Any] = {}
+            active_git: dict[str, Any] | None = None
+            uat_git_dump: dict[str, Any] | None = None
+            try:
+                entry = registry.get_entry(ws.id)
+                for env in entry.configured_envs:
+                    p = Path(entry.environments[env]).expanduser()
+                    info = inspect_workspace_git(p).model_dump()
+                    env_git[env] = info
+                    if env == entry.active_env:
+                        active_git = info
+                    if env == "uat":
+                        uat_git_dump = info
+            except KeyError:
+                pass
 
-        if active_git is None:
-            active_git = inspect_workspace_git(Path(ws.path)).model_dump()
-        if uat_git_dump is None and ws.extra_paths:
-            uat_git_dump = inspect_workspace_git(Path(ws.extra_paths[0])).model_dump()
+            if active_git is None:
+                active_git = inspect_workspace_git(Path(ws.path)).model_dump()
+            if uat_git_dump is None and ws.extra_paths:
+                uat_git_dump = inspect_workspace_git(Path(ws.extra_paths[0])).model_dump()
 
-        return {
-            "type": "git_diff_updated",
-            "workspace_id": ws.id,
-            "project_id": ws.id,
-            "git": active_git,
-            "env_git": env_git,
-            "uat_git": uat_git_dump,
-        }
+            return {
+                "type": "git_diff_updated",
+                "workspace_id": ws.id,
+                "project_id": ws.id,
+                "git": active_git,
+                "env_git": env_git,
+                "uat_git": uat_git_dump,
+            }
+
+        return await asyncio.to_thread(_collect_git)
 
     return WorkbenchHooks(
         resolve_workspace=_resolve_ws,
