@@ -36,8 +36,13 @@ import {
   X,
 } from "lucide-react";
 import { MarkdownContent } from "@ag-workbench/index";
+import {
+  CurrentSessionStreamButton,
+  EvalLogViewer,
+} from "@/components/EvalLogViewer";
 import { TranscriptTurnScroller } from "@/components/TranscriptTurnScroller";
 import { apiUrl } from "@/lib/basePath";
+import type { EvalLogStore } from "@/lib/evalLogStore";
 import type {
   EnvName,
   EvalCaseDetail,
@@ -59,7 +64,7 @@ interface EvalDashboardProps {
   overview: EvalOverview | null;
   overviewVersion: number;
   loading: boolean;
-  runningLogs: string[];
+  evalLogStore: EvalLogStore;
   isEvalRunning: boolean;
   onSelectSuite: (suiteId: string) => void;
   onSelectJobId?: (jobId: string) => void;
@@ -152,7 +157,7 @@ export function EvalDashboard({
   overview,
   overviewVersion,
   loading,
-  runningLogs,
+  evalLogStore,
   isEvalRunning,
   onSelectSuite,
   onSelectJobId,
@@ -163,6 +168,9 @@ export function EvalDashboard({
   onOpenCreateSuite,
   onOpenImportXlsx,
 }: EvalDashboardProps) {
+  const handleSelectLiveStream = useCallback(() => {
+    setSelectedHistoricalRun(null);
+  }, []);
   // Dropdown & popover open states
   const [exportMenuOpen, setExportMenuOpen] = useState(false);
   const [runMenuOpen, setRunMenuOpen] = useState(false);
@@ -2369,26 +2377,12 @@ export function EvalDashboard({
                       </button>
                     )}
                   </div>
-                  {runningLogs.length > 0 && (
-                    <button
-                      type="button"
-                      onClick={() => setSelectedHistoricalRun(null)}
-                      className={`w-full cursor-pointer rounded-lg border p-2.5 text-left text-xs ${
-                        selectedHistoricalRun === null
-                          ? "border-solar-red bg-bea-card font-bold"
-                          : "border-bea-border bg-bea-card"
-                      }`}
-                    >
-                      <div className="flex items-center justify-between">
-                        <span className="text-solar-red">
-                          Current Session Stream
-                        </span>
-                        {isEvalRunning && (
-                          <span className="size-2 animate-pulse rounded-full bg-solar-orange" />
-                        )}
-                      </div>
-                    </button>
-                  )}
+                  <CurrentSessionStreamButton
+                    evalLogStore={evalLogStore}
+                    isSelected={selectedHistoricalRun === null}
+                    isEvalRunning={isEvalRunning}
+                    onSelect={handleSelectLiveStream}
+                  />
                   {(overview?.runs || []).map((r) => {
                     const isViewingSnapshot = selectedJobId === r.job_id;
                     const isViewingLogs =
@@ -2521,39 +2515,11 @@ export function EvalDashboard({
 
                 {/* Log Output */}
                 <div className="col-span-2 flex min-h-0 flex-col bg-neutral-950 p-4 font-mono text-[11px] leading-5 text-neutral-100">
-                  {loadingRunLogs ? (
-                    <div className="py-8 text-center text-neutral-400">
-                      Loading logs from SQLite DB...
-                    </div>
-                  ) : selectedHistoricalRun ? (
-                    <div className="flex-1 overflow-auto">
-                      {selectedHistoricalRun.lines.length > 0 ? (
-                        selectedHistoricalRun.lines.map((ln, idx) => (
-                          <div key={idx} className="whitespace-pre-wrap">
-                            {ln}
-                          </div>
-                        ))
-                      ) : (
-                        <div className="text-neutral-400">
-                          No logs recorded for{" "}
-                          {selectedHistoricalRun.run.job_id}.
-                        </div>
-                      )}
-                    </div>
-                  ) : runningLogs.length > 0 ? (
-                    <div className="flex-1 overflow-auto">
-                      {runningLogs.map((ln, idx) => (
-                        <div key={idx} className="whitespace-pre-wrap">
-                          {ln}
-                        </div>
-                      ))}
-                    </div>
-                  ) : (
-                    <div className="py-8 text-center text-neutral-400">
-                      No active eval logs yet. Select a past run on the left or
-                      start an Eval Run.
-                    </div>
-                  )}
+                  <EvalLogViewer
+                    evalLogStore={evalLogStore}
+                    selectedHistoricalRun={selectedHistoricalRun}
+                    loadingRunLogs={loadingRunLogs}
+                  />
                 </div>
               </div>
             ) : (

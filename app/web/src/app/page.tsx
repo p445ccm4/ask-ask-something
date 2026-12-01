@@ -1,24 +1,66 @@
 "use client";
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { AuthLoginModal, useAgentWorkbench, type ToolSummarizer, type WorkbenchTheme } from "@ag-workbench/index";
-import { AgentWidget, type WidgetSize } from "@/components/AgentWidget";
-import { EvalDashboard } from "@/components/EvalDashboard";
-import { GitDeployModal } from "@/components/GitDeployModal";
-import { HeaderBar } from "@/components/HeaderBar";
-import { ImportXlsxModal } from "@/components/ImportXlsxModal";
+import dynamic from "next/dynamic";
 import {
-  ProjectConfigModal,
-  type ProjectConfigSavePayload,
-} from "@/components/ProjectConfigModal";
-import { SuiteModal } from "@/components/SuiteModal";
+  AuthLoginModal,
+  deriveBrowserIconStatus,
+  useAgentWorkbench,
+  type BrowserIconStatus,
+  type ToolSummarizer,
+  type WorkbenchTheme,
+} from "@ag-workbench/index";
+import type { WidgetSize } from "@/components/AgentWidget";
+import { EvalDashboard } from "@/components/EvalDashboard";
+import { HeaderBar } from "@/components/HeaderBar";
+import type { ProjectConfigSavePayload } from "@/components/ProjectConfigModal";
 import { apiUrl } from "@/lib/basePath";
+import { createEvalLogStore } from "@/lib/evalLogStore";
 import type {
   EnvName,
   EvalOverview,
   ProjectSummary,
   WorkspaceGitInfo,
 } from "@/lib/types";
+
+const AgentWidget = dynamic(
+  () => import("@/components/AgentWidget").then((mod) => mod.AgentWidget),
+  { ssr: false }
+);
+const GitDeployModal = dynamic(
+  () => import("@/components/GitDeployModal").then((mod) => mod.GitDeployModal),
+  { ssr: false }
+);
+const ImportXlsxModal = dynamic(
+  () =>
+    import("@/components/ImportXlsxModal").then((mod) => mod.ImportXlsxModal),
+  { ssr: false }
+);
+const ProjectConfigModal = dynamic(
+  () =>
+    import("@/components/ProjectConfigModal").then(
+      (mod) => mod.ProjectConfigModal
+    ),
+  { ssr: false }
+);
+const SuiteModal = dynamic(
+  () => import("@/components/SuiteModal").then((mod) => mod.SuiteModal),
+  { ssr: false }
+);
+
+const LAUNCHER_DOT_CLASS: Record<BrowserIconStatus, string> = {
+  idle: "bg-bea-emerald",
+  running: "bg-solar-orange animate-pulse",
+  unread: "bg-solar-red",
+  failed: "bg-bea-burgundy",
+};
+
+const LAUNCHER_STATUS_LABEL: Record<BrowserIconStatus, string> = {
+  idle: "Ready",
+  running: "Running...",
+  unread: "New",
+  failed: "Error",
+};
 
 const WORKBENCH_API_BASE = apiUrl("/api/workbench");
 const WIDGET_SIZE_STORAGE_KEY = "ag-widget-size";
@@ -156,9 +198,16 @@ export default function WorkbenchPage() {
   const [evalRunning, setEvalRunning] = useState(false);
   const [activeJobId, setActiveJobId] = useState<string | null>(null);
   const streamingJobIdRef = useRef<string | null>(null);
-  const [evalLogs, setEvalLogs] = useState<string[]>([]);
+  const [evalLogStore] = useState(() => createEvalLogStore());
+
+  useEffect(() => {
+    return () => {
+      evalLogStore.dispose();
+    };
+  }, [evalLogStore]);
 
   const [widgetOpen, setWidgetOpen] = useState(false);
+  const [widgetMounted, setWidgetMounted] = useState(false);
   const [widgetSize, setWidgetSize] = useState<WidgetSize>("compact");
 
   useEffect(() => {
@@ -287,7 +336,7 @@ export default function WorkbenchPage() {
 
   useEffect(() => {
     if (!activeProject) return;
-    setEvalLogs([]);
+    evalLogStore.reset();
     setActiveSuiteId("");
     setSelectedJobId("");
     void loadOverview(activeProject.id, activeEnv);
@@ -516,7 +565,7 @@ export default function WorkbenchPage() {
       setActiveJobId(jobId);
       setEvalRunning(true);
       if (opts?.resetLogs) {
-        setEvalLogs([
+        evalLogStore.reset([
           `Attached to Eval job ${jobId} on ${activeProject?.name || projId} (${env.toUpperCase()})...`,
         ]);
       }
@@ -542,12 +591,15 @@ export default function WorkbenchPage() {
             try {
               const ev = JSON.parse(line.slice(5).trim());
               if (ev.type === "log") {
-                setEvalLogs((prev) => [...prev, ev.line]);
+                evalLogStore.push(String(ev.line ?? ""));
+              } else if (ev.type === "error") {
+                const errMsg =
+                  ev.detail || ev.message || ev.line || "Eval stream error";
+                evalLogStore.pushImmediate(`ERROR: ${String(errMsg)}`);
               } else if (ev.type === "done") {
-                setEvalLogs((prev) => [
-                  ...prev,
-                  `Finished (${ev.status}, exit=${ev.exit_code}).`,
-                ]);
+                evalLogStore.pushImmediate(
+                  `Finished (${ev.status}, exit=${ev.exit_code}).`
+                );
                 wb.notify({
                   title:
                     ev.exit_code === 0 ? "Eval run passed" : "Eval run finished",
@@ -564,6 +616,7 @@ export default function WorkbenchPage() {
           }
         }
       } finally {
+        evalLogStore.flush();
         if (streamingJobIdRef.current === jobId) {
           streamingJobIdRef.current = null;
         }
@@ -571,7 +624,7 @@ export default function WorkbenchPage() {
         setEvalRunning(false);
       }
     },
-    [activeProject?.name, loadOverview, loadProjects, wb]
+    [activeProject?.name, evalLogStore, loadOverview, loadProjects, wb]
   );
 
   // Reconnect automatically if overview reports an active running job for this suite
@@ -609,16 +662,15 @@ export default function WorkbenchPage() {
           { method: "POST" }
         );
         if (res.ok) {
-          setEvalLogs((prev) => [
-            ...prev,
-            `Cancellation requested for ${targetId}...`,
-          ]);
+          evalLogStore.pushImmediate(
+            `Cancellation requested for ${targetId}...`
+          );
         }
       } catch {
         // ignore network error; stream closes when stopped
       }
     },
-    [activeJobId]
+    [activeJobId, evalLogStore]
   );
 
   const handleStartEvalRun = async (req: {
@@ -630,7 +682,7 @@ export default function WorkbenchPage() {
     if (!activeProjectId) return;
     const chosenSuiteId = req.suite_id || activeSuiteId;
     setEvalRunning(true);
-    setEvalLogs([
+    evalLogStore.reset([
       `Starting Eval runner on ${activeProject?.name || activeProjectId} (${activeEnv.toUpperCase()})...`,
     ]);
     try {
@@ -651,7 +703,7 @@ export default function WorkbenchPage() {
       const data = await res.json();
       if (!res.ok) {
         const errDetail = data.detail || "Failed to start Eval run";
-        setEvalLogs((prev) => [...prev, `ERROR: ${errDetail}`]);
+        evalLogStore.pushImmediate(`ERROR: ${errDetail}`);
         wb.notify({
           title: "Eval run failed to start",
           body: `${activeProject?.name || activeProjectId} (${activeEnv.toUpperCase()}) · ${errDetail}`,
@@ -668,6 +720,7 @@ export default function WorkbenchPage() {
         chosenSuiteId
       );
     } catch {
+      evalLogStore.flush();
       setEvalRunning(false);
       setActiveJobId(null);
     }
@@ -682,12 +735,32 @@ export default function WorkbenchPage() {
       nextMode = "read_only";
       wb.setMode("read_only");
     }
+    if (!widgetMounted) {
+      setWidgetMounted(true);
+    }
     if (!widgetOpen) {
       setWidgetOpen(true);
     }
     wb.markActiveSessionRead();
     void wb.sendMessage(prompt, nextMode);
   };
+
+  const launcherIconStatus = useMemo<BrowserIconStatus>(() => {
+    if (widgetMounted || widgetOpen) return "idle";
+    return deriveBrowserIconStatus({
+      activeConversationId: wb.activeConvId,
+      openTabIds: wb.conversations.map((c) => c.conversation_id),
+      sessionStates: wb.sessionStates,
+      streaming: wb.streaming,
+    });
+  }, [
+    widgetMounted,
+    widgetOpen,
+    wb.activeConvId,
+    wb.conversations,
+    wb.sessionStates,
+    wb.streaming,
+  ]);
 
   const quickPrompts = useMemo(() => {
     const pName = activeProject?.name || "this project";
@@ -703,6 +776,8 @@ export default function WorkbenchPage() {
     activeProject?.environments?.[activeEnv] || activeProject?.path || "";
   const activeBranch =
     activeProject?.env_git?.[activeEnv]?.branch ?? activeProject?.branch ?? null;
+
+  const isWidgetMounted = widgetMounted || widgetOpen;
 
   return (
     <div className="flex h-screen flex-col overflow-hidden bg-bea-canvas text-bea-text-primary">
@@ -737,7 +812,7 @@ export default function WorkbenchPage() {
         overview={overview}
         overviewVersion={overviewVersion}
         loading={overviewLoading}
-        runningLogs={evalLogs}
+        evalLogStore={evalLogStore}
         isEvalRunning={evalRunning}
         onSelectSuite={(sid) => {
           setActiveSuiteId(sid);
@@ -770,131 +845,170 @@ export default function WorkbenchPage() {
         onOpenImportXlsx={() => setImportXlsxOpen(true)}
       />
 
-      {/* Bottom-Right Floating Ask[Project] Widget */}
-      <AgentWidget
-        project={activeProject}
-        isOpen={widgetOpen}
-        widgetSize={widgetSize}
-        onOpen={() => setWidgetOpen(true)}
-        onMinimize={() => setWidgetOpen(false)}
-        onToggleSize={handleToggleWidgetSize}
-        conversations={wb.conversations}
-        activeConversationId={wb.activeConvId}
-        sessionStates={wb.sessionStates}
-        onClearUnread={wb.markActiveSessionRead}
-        workbenchProps={{
-          apiBase: WORKBENCH_API_BASE,
-          mode: wb.mode,
-          onChangeMode: wb.setMode,
-          sandboxStatus: wb.health?.sandbox_status,
-          availableModels: wb.availableModels,
-          selectedModel: wb.selectedModel,
-          onSelectModel: wb.setSelectedModel,
-          webSearchEnabled: wb.webSearchEnabled,
-          onChangeWebSearch: wb.setWebSearchEnabled,
-          webSearchHealth: wb.health?.web_search,
-          authStatus: wb.authStatus,
-          vertexProjectId: wb.health?.vertex_project_id,
-          vertexLocation: wb.health?.vertex_location,
-          slashCommands: wb.slashCommands,
-          onSearchFiles: wb.searchWorkspaceFiles,
-          conversations: wb.conversations,
-          totalConversations: wb.totalConversations,
-          hasMoreConversations: wb.hasMoreConversations,
-          activeConversationId: wb.activeConvId,
-          sessionStates: wb.sessionStates,
-          messages: wb.messages,
-          streaming: wb.streaming,
-          onSelectConversation: wb.selectConversation,
-          onNewConversation: () => {
-            if (activeProjectId) void wb.createConversation(activeProjectId);
-          },
-          onCloseConversation: wb.closeConversation,
-          onDeleteConversation: wb.deleteConversation,
-          onSearchConversations: wb.searchConversations,
-          onRenameConversation: wb.renameConversation,
-          onSendMessage: (txt, files) => wb.sendMessage(txt, undefined, files),
-          onStopStreaming: () => wb.stopStreaming(),
-          onDecideApproval: wb.decideApproval,
-          emptyTitle: `Maintainer ready for ${activeProject?.name || "Project"}`,
-          emptyDescription:
-            "Project-scoped chat across all configured environment repositories. Inspect Eval results, compare envs, apply fixes, and verify regressions.",
-          quickPrompts,
-          toolSummarizer: askToolSummarizer,
-          notifications: wb.notifications,
-          onChangeTheme: applyDocumentTheme,
-        }}
-      />
+      {/* Bottom-Right Floating Ask[Project] Widget (deferred until first open) */}
+      {isWidgetMounted ? (
+        <AgentWidget
+          project={activeProject}
+          isOpen={widgetOpen}
+          widgetSize={widgetSize}
+          onOpen={() => {
+            setWidgetMounted(true);
+            setWidgetOpen(true);
+          }}
+          onMinimize={() => setWidgetOpen(false)}
+          onToggleSize={handleToggleWidgetSize}
+          conversations={wb.conversations}
+          activeConversationId={wb.activeConvId}
+          sessionStates={wb.sessionStates}
+          onClearUnread={wb.markActiveSessionRead}
+          workbenchProps={{
+            apiBase: WORKBENCH_API_BASE,
+            mode: wb.mode,
+            onChangeMode: wb.setMode,
+            sandboxStatus: wb.health?.sandbox_status,
+            availableModels: wb.availableModels,
+            selectedModel: wb.selectedModel,
+            onSelectModel: wb.setSelectedModel,
+            webSearchEnabled: wb.webSearchEnabled,
+            onChangeWebSearch: wb.setWebSearchEnabled,
+            webSearchHealth: wb.health?.web_search,
+            authStatus: wb.authStatus,
+            vertexProjectId: wb.health?.vertex_project_id,
+            vertexLocation: wb.health?.vertex_location,
+            slashCommands: wb.slashCommands,
+            onSearchFiles: wb.searchWorkspaceFiles,
+            conversations: wb.conversations,
+            totalConversations: wb.totalConversations,
+            hasMoreConversations: wb.hasMoreConversations,
+            activeConversationId: wb.activeConvId,
+            sessionStates: wb.sessionStates,
+            messages: wb.messages,
+            streaming: wb.streaming,
+            onSelectConversation: wb.selectConversation,
+            onNewConversation: () => {
+              if (activeProjectId) void wb.createConversation(activeProjectId);
+            },
+            onCloseConversation: wb.closeConversation,
+            onDeleteConversation: wb.deleteConversation,
+            onSearchConversations: wb.searchConversations,
+            onRenameConversation: wb.renameConversation,
+            onSendMessage: (txt, files) => wb.sendMessage(txt, undefined, files),
+            onStopStreaming: () => wb.stopStreaming(),
+            onDecideApproval: wb.decideApproval,
+            emptyTitle: `Maintainer ready for ${activeProject?.name || "Project"}`,
+            emptyDescription:
+              "Project-scoped chat across all configured environment repositories. Inspect Eval results, compare envs, apply fixes, and verify regressions.",
+            quickPrompts,
+            toolSummarizer: askToolSummarizer,
+            notifications: wb.notifications,
+            onChangeTheme: applyDocumentTheme,
+          }}
+        />
+      ) : (
+        <div className="fixed right-5 bottom-5 z-40 flex flex-col items-end">
+          <button
+            type="button"
+            onClick={() => {
+              setWidgetMounted(true);
+              setWidgetOpen(true);
+              wb.markActiveSessionRead();
+            }}
+            onMouseEnter={() => {
+              void import("@/components/AgentWidget");
+            }}
+            onFocus={() => {
+              void import("@/components/AgentWidget");
+            }}
+            title={`Ask${activeProject?.name || "Project"} (${LAUNCHER_STATUS_LABEL[launcherIconStatus]})`}
+            className="widget-shadow inline-flex cursor-pointer items-center gap-2 rounded-full border border-[var(--bea-border-strong)] bg-bea-card px-4 py-2.5 text-xs font-bold text-bea-text-strong transition hover:-translate-y-0.5 hover:border-solar-red"
+          >
+            <span
+              className={`size-2.5 shrink-0 rounded-full ${LAUNCHER_DOT_CLASS[launcherIconStatus]}`}
+            />
+            <span className="leading-none">
+              Ask{activeProject?.name || "Project"}
+            </span>
+          </button>
+        </div>
+      )}
 
-      <ProjectConfigModal
-        open={projectModalState.open}
-        mode={projectModalState.mode}
-        project={activeProject}
-        activeEnv={activeEnv}
-        activeSuiteId={activeSuiteId}
-        onClose={() =>
-          setProjectModalState((prev) => ({ ...prev, open: false }))
-        }
-        onSwitchMode={(nextMode) =>
-          setProjectModalState({ open: true, mode: nextMode })
-        }
-        onSaveConfig={handleSaveProjectConfig}
-        onDeleteProject={handleDeleteProject}
-      />
-
-      <SuiteModal
-        open={suiteModalState.open}
-        mode={suiteModalState.mode}
-        projectId={activeProjectId}
-        env={activeEnv}
-        suiteId={suiteModalState.suiteId}
-        onClose={() =>
-          setSuiteModalState((prev) => ({ ...prev, open: false }))
-        }
-        onSaved={(sid) => {
-          setActiveSuiteId(sid);
-          if (activeProjectId) {
-            void loadOverview(activeProjectId, activeEnv, sid);
-            void loadProjects(activeProjectId, activeEnv);
+      {projectModalState.open && (
+        <ProjectConfigModal
+          open={projectModalState.open}
+          mode={projectModalState.mode}
+          project={activeProject}
+          activeEnv={activeEnv}
+          activeSuiteId={activeSuiteId}
+          onClose={() =>
+            setProjectModalState((prev) => ({ ...prev, open: false }))
           }
-        }}
-        onDeleted={() => {
-          setActiveSuiteId("");
-          if (activeProjectId) {
-            void loadOverview(activeProjectId, activeEnv);
-            void loadProjects(activeProjectId, activeEnv);
+          onSwitchMode={(nextMode) =>
+            setProjectModalState({ open: true, mode: nextMode })
           }
-        }}
-      />
+          onSaveConfig={handleSaveProjectConfig}
+          onDeleteProject={handleDeleteProject}
+        />
+      )}
 
-      <ImportXlsxModal
-        open={importXlsxOpen}
-        projectId={activeProjectId}
-        env={activeEnv}
-        activeSuiteId={activeSuiteId}
-        onClose={() => setImportXlsxOpen(false)}
-        onImported={(sid) => {
-          setActiveSuiteId(sid);
-          if (activeProjectId) {
-            void loadOverview(activeProjectId, activeEnv, sid);
-            void loadProjects(activeProjectId, activeEnv);
+      {suiteModalState.open && (
+        <SuiteModal
+          open={suiteModalState.open}
+          mode={suiteModalState.mode}
+          projectId={activeProjectId}
+          env={activeEnv}
+          suiteId={suiteModalState.suiteId}
+          onClose={() =>
+            setSuiteModalState((prev) => ({ ...prev, open: false }))
           }
-        }}
-      />
+          onSaved={(sid) => {
+            setActiveSuiteId(sid);
+            if (activeProjectId) {
+              void loadOverview(activeProjectId, activeEnv, sid);
+              void loadProjects(activeProjectId, activeEnv);
+            }
+          }}
+          onDeleted={() => {
+            setActiveSuiteId("");
+            if (activeProjectId) {
+              void loadOverview(activeProjectId, activeEnv);
+              void loadProjects(activeProjectId, activeEnv);
+            }
+          }}
+        />
+      )}
 
-      <GitDeployModal
-        open={gitDeployOpen}
-        onClose={() => setGitDeployOpen(false)}
-        project={activeProject}
-        activeEnv={activeEnv}
-        gitInfoByEnv={gitInfoByEnv}
-        loading={gitLoading}
-        onRefresh={() => void loadAllGitDiffs(activeProject)}
-        onDeployed={() => {
-          void loadProjects(activeProjectId, activeEnv);
-          void loadAllGitDiffs(activeProject);
-        }}
-      />
+      {importXlsxOpen && (
+        <ImportXlsxModal
+          open={importXlsxOpen}
+          projectId={activeProjectId}
+          env={activeEnv}
+          activeSuiteId={activeSuiteId}
+          onClose={() => setImportXlsxOpen(false)}
+          onImported={(sid) => {
+            setActiveSuiteId(sid);
+            if (activeProjectId) {
+              void loadOverview(activeProjectId, activeEnv, sid);
+              void loadProjects(activeProjectId, activeEnv);
+            }
+          }}
+        />
+      )}
+
+      {gitDeployOpen && (
+        <GitDeployModal
+          open={gitDeployOpen}
+          onClose={() => setGitDeployOpen(false)}
+          project={activeProject}
+          activeEnv={activeEnv}
+          gitInfoByEnv={gitInfoByEnv}
+          loading={gitLoading}
+          onRefresh={() => void loadAllGitDiffs(activeProject)}
+          onDeployed={() => {
+            void loadProjects(activeProjectId, activeEnv);
+            void loadAllGitDiffs(activeProject);
+          }}
+        />
+      )}
 
       <AuthLoginModal
         apiBase={WORKBENCH_API_BASE}
