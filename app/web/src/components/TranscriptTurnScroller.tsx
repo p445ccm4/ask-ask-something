@@ -1,33 +1,52 @@
 "use client";
 
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { PanelLeftOpen, PanelRightClose } from "lucide-react";
 import type { EvalTurnResult } from "@/lib/types";
 import {
+  buildTranscriptMinimapEntries,
+  computeAlignedTranscriptPositions,
   computeTranscriptThumbMetrics,
   computeTranscriptTurnWindow,
-  findActiveTranscriptTurnIndex,
+  type EvalMinimapStatus,
   type TranscriptTurnWindow,
 } from "@/lib/turnScrollerWindow";
 
 const PROXIMITY_EDGE_PX = 56;
+const MINIMAP_WIDTH_THRESHOLD = 800;
+const MINIMAP_COLLAPSE_STORAGE_KEY = "ask-transcript-minimap-collapsed";
 const WINDOW_MAX_ITEMS = 10;
-const WINDOW_ROW_STEP = 24;
-const WINDOW_EDGE_PADDING = 8;
+const COMPACT_ROW_STEP = 20;
+const COMPACT_EDGE_PADDING = 12;
+
+interface MeasuredTranscriptBox {
+  topPct: number;
+  heightPct: number;
+  topRatio: number;
+}
 
 export interface TranscriptTurnScrollerProps {
   scrollContainerRef: React.RefObject<HTMLDivElement | null>;
   turns: readonly EvalTurnResult[];
   caseKey: string;
   expandedTurns: Readonly<Record<number, boolean>>;
-  onScrollToTurn: (turnNum: number) => void;
+  onScrollToTurn: (turnNum: number, msgKey?: string) => void;
 }
 
-function getStatusDotClass(status?: string): string {
+function getEvalStatusDotClass(status: EvalMinimapStatus | string): string | null {
   const s = (status || "PENDING").toUpperCase();
   if (s === "PASS") return "bg-bea-emerald";
   if (s === "PARTIAL") return "bg-solar-orange";
   if (s === "FAIL") return "bg-solar-red";
-  return "bg-bea-border-strong";
+  return null;
+}
+
+function getEvalTickClass(status?: string): string {
+  const s = (status || "PENDING").toUpperCase();
+  if (s === "PASS") return "h-[2.5px] bg-bea-emerald opacity-90";
+  if (s === "PARTIAL") return "h-[2.5px] bg-solar-orange opacity-90";
+  if (s === "FAIL") return "h-[3px] bg-solar-red opacity-100";
+  return "h-0.5 bg-bea-text-secondary/45 opacity-75";
 }
 
 export const TranscriptTurnScroller = React.memo(function TranscriptTurnScroller({
@@ -40,9 +59,17 @@ export const TranscriptTurnScroller = React.memo(function TranscriptTurnScroller
   const turnsRef = useRef(turns);
   turnsRef.current = turns;
 
+  const minimapEntries = useMemo(
+    () => buildTranscriptMinimapEntries(turns, 34),
+    [turns]
+  );
+
   const trackRef = useRef<HTMLDivElement | null>(null);
   const thumbRef = useRef<HTMLDivElement | null>(null);
   const labelsColRef = useRef<HTMLDivElement | null>(null);
+  const minimapCanvasRef = useRef<HTMLDivElement | null>(null);
+  const lensFillRef = useRef<HTMLDivElement | null>(null);
+  const lensFrameRef = useRef<HTMLDivElement | null>(null);
 
   const ratiosRef = useRef<number[]>([]);
   const containerHeightRef = useRef<number>(0);
@@ -52,19 +79,45 @@ export const TranscriptTurnScroller = React.memo(function TranscriptTurnScroller
   const measureRafRef = useRef<number | null>(null);
   const isRevealedRef = useRef(false);
   const isDraggingRef = useRef(false);
+  const isDraggingMinimapRef = useRef(false);
 
   const [isFinePointer, setIsFinePointer] = useState(true);
   const [isScrollable, setIsScrollable] = useState(false);
+  const [containerWidth, setContainerWidth] = useState(0);
+  const [minimapCollapsed, setMinimapCollapsed] = useState(false);
   const [isRevealed, setIsRevealed] = useState(false);
   const [isDragging, setIsDragging] = useState(false);
+  const [isDraggingMinimap, setIsDraggingMinimap] = useState(false);
   const [tickRatios, setTickRatios] = useState<number[]>([]);
-  const [activeTurnIdx, setActiveTurnIdx] = useState(0);
+  const [msgBoxes, setMsgBoxes] = useState<Record<string, MeasuredTranscriptBox>>({});
   const [windowSlice, setWindowSlice] = useState<TranscriptTurnWindow>({
     start: 0,
     end: 0,
-    anchorTopPx: WINDOW_EDGE_PADDING,
+    anchorTopPx: COMPACT_EDGE_PADDING,
     centerIndex: 0,
   });
+
+  useEffect(() => {
+    try {
+      setMinimapCollapsed(
+        window.localStorage.getItem(MINIMAP_COLLAPSE_STORAGE_KEY) === "1"
+      );
+    } catch {
+      // Ignore storage access errors
+    }
+  }, []);
+
+  const toggleMinimapCollapsed = useCallback(() => {
+    setMinimapCollapsed((prev) => {
+      const next = !prev;
+      try {
+        window.localStorage.setItem(MINIMAP_COLLAPSE_STORAGE_KEY, next ? "1" : "0");
+      } catch {
+        // Ignore storage errors
+      }
+      return next;
+    });
+  }, []);
 
   useEffect(() => {
     if (typeof window === "undefined" || !window.matchMedia) return;
@@ -82,7 +135,7 @@ export const TranscriptTurnScroller = React.memo(function TranscriptTurnScroller
     };
   }, []);
 
-  const syncThumbVisual = useCallback(() => {
+  const syncThumbAndLens = useCallback(() => {
     const el = scrollContainerRef.current;
     if (!el) return;
     const metrics = computeTranscriptThumbMetrics(
@@ -100,13 +153,20 @@ export const TranscriptTurnScroller = React.memo(function TranscriptTurnScroller
       thumbRef.current.style.top = `${metrics.thumbTopPct}%`;
     }
 
-    if (isRevealedRef.current) {
-      const nextActive = findActiveTranscriptTurnIndex(
-        ratiosRef.current,
-        el.scrollTop,
-        el.scrollHeight
-      );
-      setActiveTurnIdx((prev) => (prev === nextActive ? prev : nextActive));
+    const totalH = Math.max(1, el.scrollHeight);
+    const lensHeightPct = Math.min(100, (el.clientHeight / totalH) * 100);
+    const lensTopPct = Math.min(
+      Math.max(0, 100 - lensHeightPct),
+      (el.scrollTop / totalH) * 100
+    );
+
+    if (lensFillRef.current) {
+      lensFillRef.current.style.height = `${lensHeightPct}%`;
+      lensFillRef.current.style.top = `${lensTopPct}%`;
+    }
+    if (lensFrameRef.current) {
+      lensFrameRef.current.style.height = `${lensHeightPct}%`;
+      lensFrameRef.current.style.top = `${lensTopPct}%`;
     }
   }, [scrollContainerRef]);
 
@@ -114,19 +174,43 @@ export const TranscriptTurnScroller = React.memo(function TranscriptTurnScroller
     const el = scrollContainerRef.current;
     if (!el) return;
 
+    const parentEl = el.parentElement;
+    if (parentEl) {
+      const nextWidth = parentEl.clientWidth;
+      setContainerWidth((prev) => (prev === nextWidth ? prev : nextWidth));
+    }
+
     const totalH = Math.max(el.scrollHeight, el.clientHeight, 1);
     containerHeightRef.current = el.clientHeight;
 
     const containerTop = el.getBoundingClientRect().top;
     const currentScrollTop = el.scrollTop;
-    const nodes = el.querySelectorAll<HTMLElement>("[data-transcript-turn]");
-    const byTurn = new Map<number, number>();
 
-    nodes.forEach((node) => {
+    const nextBoxes: Record<string, MeasuredTranscriptBox> = {};
+    const msgNodes = el.querySelectorAll<HTMLElement>("[data-transcript-msg]");
+    msgNodes.forEach((node) => {
+      const key = node.dataset.transcriptMsg;
+      if (!key) return;
+      const rect = node.getBoundingClientRect();
+      const top = Math.max(0, rect.top - containerTop + currentScrollTop);
+      const height = Math.max(16, rect.height);
+      const topPct = Math.min(97, Math.max(0.5, (top / totalH) * 100));
+      const heightPct = Math.min(100 - topPct, (height / totalH) * 100);
+      nextBoxes[key] = {
+        topPct,
+        heightPct,
+        topRatio: Math.min(0.97, Math.max(0.02, top / totalH)),
+      };
+    });
+    setMsgBoxes(nextBoxes);
+
+    const turnNodes = el.querySelectorAll<HTMLElement>("[data-transcript-turn]");
+    const byTurn = new Map<number, number>();
+    turnNodes.forEach((node) => {
       const turnNum = Number(node.dataset.transcriptTurn);
       if (!Number.isFinite(turnNum)) return;
       const top = node.getBoundingClientRect().top - containerTop + currentScrollTop;
-      const ratio = Math.min(0.98, Math.max(0.01, top / totalH));
+      const ratio = Math.min(0.97, Math.max(0.02, top / totalH));
       byTurn.set(turnNum, ratio);
     });
 
@@ -148,8 +232,8 @@ export const TranscriptTurnScroller = React.memo(function TranscriptTurnScroller
       return nextRatios;
     });
 
-    syncThumbVisual();
-  }, [scrollContainerRef, syncThumbVisual]);
+    syncThumbAndLens();
+  }, [scrollContainerRef, syncThumbAndLens]);
 
   const updateWindowFromClientY = useCallback(
     (clientY: number) => {
@@ -168,15 +252,14 @@ export const TranscriptTurnScroller = React.memo(function TranscriptTurnScroller
           containerHeightRef.current ||
           rect.height,
         maxVisible: WINDOW_MAX_ITEMS,
-        rowStep: WINDOW_ROW_STEP,
-        edgePadding: WINDOW_EDGE_PADDING,
+        rowStep: COMPACT_ROW_STEP,
+        edgePadding: COMPACT_EDGE_PADDING,
       });
 
       setWindowSlice((prev) => {
         if (
           prev.start === next.start &&
           prev.end === next.end &&
-          Math.abs(prev.anchorTopPx - next.anchorTopPx) < 2 &&
           prev.centerIndex === next.centerIndex
         ) {
           return prev;
@@ -207,12 +290,13 @@ export const TranscriptTurnScroller = React.memo(function TranscriptTurnScroller
         ? new ResizeObserver(scheduleMeasure)
         : null;
     observer?.observe(el);
+    if (el.parentElement) observer?.observe(el.parentElement);
 
     const onScroll = () => {
       if (scrollRafRef.current !== null) return;
       scrollRafRef.current = requestAnimationFrame(() => {
         scrollRafRef.current = null;
-        syncThumbVisual();
+        syncThumbAndLens();
       });
     };
     el.addEventListener("scroll", onScroll, { passive: true });
@@ -229,7 +313,7 @@ export const TranscriptTurnScroller = React.memo(function TranscriptTurnScroller
         scrollRafRef.current = null;
       }
     };
-  }, [caseKey, measurePositions, scrollContainerRef, syncThumbVisual]);
+  }, [caseKey, measurePositions, scrollContainerRef, syncThumbAndLens]);
 
   // Re-measure when turn count or expanded expectation drawers change
   useEffect(() => {
@@ -237,21 +321,27 @@ export const TranscriptTurnScroller = React.memo(function TranscriptTurnScroller
     return () => cancelAnimationFrame(rafId);
   }, [turns.length, expandedTurns, measurePositions]);
 
-  // Ensure newly mounted thumb gets initial geometry immediately when scrollable flips true
+  // Sync thumb & lens when scrollable flips true or mode switches
   useEffect(() => {
     if (isFinePointer && isScrollable) {
-      syncThumbVisual();
+      syncThumbAndLens();
     }
-  }, [isFinePointer, isScrollable, syncThumbVisual]);
+  }, [isFinePointer, isScrollable, containerWidth, minimapCollapsed, syncThumbAndLens]);
 
   useEffect(() => {
     isRevealedRef.current = false;
     setIsRevealed(false);
   }, [caseKey]);
 
-  // Proximity detection on parent transcript container
+  const showMinimap =
+    isFinePointer &&
+    isScrollable &&
+    containerWidth >= MINIMAP_WIDTH_THRESHOLD &&
+    !minimapCollapsed;
+
+  // Proximity detection on parent transcript wrapper when in compact edge mode
   useEffect(() => {
-    if (!isFinePointer) return;
+    if (!isFinePointer || showMinimap) return;
     const scrollEl = scrollContainerRef.current;
     const parentEl = scrollEl?.parentElement;
     if (!parentEl) return;
@@ -259,7 +349,6 @@ export const TranscriptTurnScroller = React.memo(function TranscriptTurnScroller
     const onMouseMove = (e: MouseEvent) => {
       if (isDraggingRef.current) return;
       if (labelsColRef.current?.contains(e.target as Node)) {
-        // Freeze window while user moves left onto a turn pill to click it
         return;
       }
 
@@ -277,16 +366,6 @@ export const TranscriptTurnScroller = React.memo(function TranscriptTurnScroller
 
       if (!isRevealedRef.current) {
         measurePositions();
-        const el = scrollContainerRef.current;
-        if (el) {
-          setActiveTurnIdx(
-            findActiveTranscriptTurnIndex(
-              ratiosRef.current,
-              el.scrollTop,
-              el.scrollHeight
-            )
-          );
-        }
         isRevealedRef.current = true;
         setIsRevealed(true);
       }
@@ -310,12 +389,13 @@ export const TranscriptTurnScroller = React.memo(function TranscriptTurnScroller
     };
   }, [
     isFinePointer,
+    showMinimap,
     measurePositions,
     scrollContainerRef,
     updateWindowFromClientY,
   ]);
 
-  const scrollFromClientY = useCallback(
+  const scrollFromTrackClientY = useCallback(
     (clientY: number) => {
       const el = scrollContainerRef.current;
       const track = trackRef.current;
@@ -327,15 +407,32 @@ export const TranscriptTurnScroller = React.memo(function TranscriptTurnScroller
       const pct = Math.min(1, Math.max(0, topWithinTrack / usableTrack));
       const maxScroll = Math.max(0, el.scrollHeight - el.clientHeight);
       el.scrollTop = pct * maxScroll;
-      syncThumbVisual();
+      syncThumbAndLens();
       updateWindowFromClientY(clientY);
     },
-    [scrollContainerRef, syncThumbVisual, updateWindowFromClientY]
+    [scrollContainerRef, syncThumbAndLens, updateWindowFromClientY]
+  );
+
+  const scrollFromMinimapClientY = useCallback(
+    (clientY: number) => {
+      const el = scrollContainerRef.current;
+      const canvas = minimapCanvasRef.current;
+      if (!el || !canvas) return;
+      const rect = canvas.getBoundingClientRect();
+      const pct = Math.min(
+        1,
+        Math.max(0, (clientY - rect.top) / Math.max(1, rect.height))
+      );
+      const maxScroll = Math.max(0, el.scrollHeight - el.clientHeight);
+      el.scrollTop = pct * maxScroll;
+      syncThumbAndLens();
+    },
+    [scrollContainerRef, syncThumbAndLens]
   );
 
   useEffect(() => {
     if (!isDragging) return;
-    const onMove = (e: MouseEvent) => scrollFromClientY(e.clientY);
+    const onMove = (e: MouseEvent) => scrollFromTrackClientY(e.clientY);
     const onUp = () => {
       isDraggingRef.current = false;
       setIsDragging(false);
@@ -346,23 +443,219 @@ export const TranscriptTurnScroller = React.memo(function TranscriptTurnScroller
       window.removeEventListener("mousemove", onMove);
       window.removeEventListener("mouseup", onUp);
     };
-  }, [isDragging, scrollFromClientY]);
+  }, [isDragging, scrollFromTrackClientY]);
+
+  useEffect(() => {
+    if (!isDraggingMinimap) return;
+    const onMove = (e: MouseEvent) => scrollFromMinimapClientY(e.clientY);
+    const onUp = () => {
+      isDraggingMinimapRef.current = false;
+      setIsDraggingMinimap(false);
+    };
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+    return () => {
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+    };
+  }, [isDraggingMinimap, scrollFromMinimapClientY]);
 
   if (!isFinePointer || !isScrollable) {
     return null;
   }
 
+  // =========================================================================
+  // MODE 1: Wide Layout -> Translucent Chatbot-Block Minimap Overlay (V2)
+  // =========================================================================
+  if (showMinimap) {
+    const canvasHeight = Math.max(
+      180,
+      minimapCanvasRef.current?.clientHeight || containerHeightRef.current - 44
+    );
+    const isDenseMinimap = minimapEntries.length * 18 > canvasHeight;
+
+    return (
+      <aside
+        aria-label="Transcript minimap"
+        className="pointer-events-auto absolute top-2.5 right-2.5 bottom-2.5 z-20 flex w-44 flex-col overflow-hidden rounded-xl border border-bea-border/80 bg-bea-card/75 shadow-lg backdrop-blur-md select-none"
+      >
+        <div className="flex items-center justify-between gap-1.5 border-b border-bea-border/70 bg-bea-canvas/45 px-2.5 py-1.5">
+          <span className="text-[10px] font-bold tracking-wider text-bea-text-secondary uppercase">
+            Minimap
+          </span>
+          <button
+            type="button"
+            onClick={toggleMinimapCollapsed}
+            title="Collapse minimap to compact edge scroller"
+            aria-label="Collapse minimap"
+            className="inline-flex h-5 w-5 cursor-pointer items-center justify-center rounded text-bea-text-secondary transition hover:bg-bea-border/50 hover:text-bea-text-strong"
+          >
+            <PanelRightClose className="size-3.5" aria-hidden="true" />
+          </button>
+        </div>
+
+        <div
+          ref={minimapCanvasRef}
+          onMouseDown={(e) => {
+            if ((e.target as HTMLElement).closest("[data-mm-block]")) return;
+            e.preventDefault();
+            isDraggingMinimapRef.current = true;
+            setIsDraggingMinimap(true);
+            scrollFromMinimapClientY(e.clientY);
+          }}
+          className="relative min-h-0 flex-1 cursor-pointer overflow-hidden"
+        >
+          {/* Translucent viewport lens (no single current-message highlight) */}
+          <div
+            ref={lensFillRef}
+            aria-hidden="true"
+            className="pointer-events-none absolute right-1 left-1 z-1 rounded-md bg-bea-text-strong/10"
+          />
+          <div
+            ref={lensFrameRef}
+            aria-hidden="true"
+            className={`pointer-events-none absolute right-1 left-1 z-3 rounded-md border transition-colors ${
+              isDraggingMinimap
+                ? "border-bea-text-strong/75"
+                : "border-bea-text-secondary/50"
+            }`}
+          />
+
+          {minimapEntries.map((entry, idx) => {
+            const box = msgBoxes[entry.key];
+            const fallbackTopPct =
+              minimapEntries.length > 0
+                ? (idx / minimapEntries.length) * 94 + 1
+                : 1;
+            const fallbackHeightPct =
+              minimapEntries.length > 0
+                ? Math.max(2, 92 / minimapEntries.length)
+                : 10;
+            const topPct = box ? box.topPct : fallbackTopPct;
+            const heightPct = box ? box.heightPct : fallbackHeightPct;
+            const approxPx =
+              (heightPct / 100) * canvasHeight - (isDenseMinimap ? 2 : 4);
+            const showText = !isDenseMinimap || approxPx >= 15;
+            const skeletonLines = showText
+              ? Math.max(0, Math.min(4, Math.floor((approxPx - 18) / 6)))
+              : 0;
+            const statusDotClass =
+              entry.role === "assistant"
+                ? getEvalStatusDotClass(entry.status)
+                : null;
+
+            return (
+              <button
+                key={entry.key}
+                data-mm-block="1"
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onScrollToTurn(entry.turnNumber, entry.key);
+                }}
+                title={`${
+                  entry.role === "user" ? "User" : "Assistant"
+                } · Turn ${entry.turnNumber}${
+                  entry.role === "assistant" && entry.status !== "NONE"
+                    ? ` (${entry.status})`
+                    : ""
+                }: ${entry.snippet}`}
+                style={{
+                  top: `calc(${topPct}% + ${isDenseMinimap ? 1 : 2}px)`,
+                  height: isDenseMinimap
+                    ? `max(4px, calc(${heightPct}% - 2px))`
+                    : `max(16px, calc(${heightPct}% - 4px))`,
+                }}
+                className={`absolute z-2 flex cursor-pointer flex-col justify-start gap-0.5 overflow-hidden border transition hover:border-bea-text-strong/60 hover:opacity-100 ${
+                  showText ? "rounded-md px-1.5 py-0.5" : "rounded-xs px-1 py-0"
+                } ${
+                  entry.role === "user"
+                    ? "right-2 w-[66%] rounded-tr-xs border-bea-border/80 bg-bea-canvas/90 text-right font-medium text-bea-text-strong"
+                    : "left-2 w-[78%] rounded-tl-xs border-bea-border/75 bg-bea-card/95 text-left text-bea-text-secondary"
+                }`}
+              >
+                {showText && (
+                  <span
+                    className={`block truncate text-[9.5px] leading-tight ${
+                      statusDotClass ? "pr-2.5" : ""
+                    }`}
+                  >
+                    {entry.snippet}
+                  </span>
+                )}
+                {skeletonLines > 0 &&
+                  Array.from({ length: skeletonLines }).map((_, lineIdx) => (
+                    <span
+                      key={lineIdx}
+                      aria-hidden="true"
+                      style={{
+                        width: lineIdx === skeletonLines - 1 ? "54%" : "86%",
+                      }}
+                      className={`block h-[2.5px] shrink-0 rounded-full bg-bea-text-secondary/25 ${
+                        entry.role === "user" ? "ml-auto" : ""
+                      }`}
+                    />
+                  ))}
+                {statusDotClass && (
+                  <span
+                    aria-label={`Eval status: ${entry.status}`}
+                    className={`absolute top-1.5 right-1.5 z-3 size-1.5 rounded-full ${statusDotClass}`}
+                  />
+                )}
+              </button>
+            );
+          })}
+        </div>
+      </aside>
+    );
+  }
+
+  // =========================================================================
+  // MODE 2: Narrow / Collapsed -> Compact Edge-Aligned Proximity Scroller
+  // =========================================================================
   const visibleWindowTurns =
     isRevealed && turns.length > 0
       ? turns.slice(windowSlice.start, windowSlice.end)
       : [];
 
+  const trackHeight =
+    trackRef.current?.clientHeight ||
+    Math.max(120, containerHeightRef.current - 16);
+
+  const visibleRatios = visibleWindowTurns.map((turn) => {
+    const idx = turns.indexOf(turn);
+    return tickRatios[idx] ?? 0;
+  });
+
+  const alignedYs = computeAlignedTranscriptPositions(
+    visibleRatios,
+    trackHeight,
+    COMPACT_ROW_STEP,
+    COMPACT_EDGE_PADDING
+  );
+
+  const canExpandMinimap =
+    containerWidth >= MINIMAP_WIDTH_THRESHOLD && minimapCollapsed;
+
   return (
     <>
+      {canExpandMinimap && (
+        <button
+          type="button"
+          onClick={toggleMinimapCollapsed}
+          title="Expand transcript minimap"
+          aria-label="Expand minimap"
+          className="pointer-events-auto absolute top-2.5 right-5 z-20 inline-flex h-6 cursor-pointer items-center gap-1 rounded-md border border-bea-border/80 bg-bea-card/85 px-2 text-[10px] font-semibold text-bea-text-secondary shadow-xs backdrop-blur-xs transition hover:border-bea-text-strong/50 hover:text-bea-text-strong"
+        >
+          <PanelLeftOpen className="size-3" aria-hidden="true" />
+          <span>Minimap</span>
+        </button>
+      )}
+
       {/* Subtle right-edge gradient scrim shown only when proximity labels reveal */}
       <div
         aria-hidden="true"
-        className={`pointer-events-none absolute inset-y-0 right-0 z-15 w-52 transition-opacity duration-150 ${
+        className={`pointer-events-none absolute inset-y-0 right-0 z-15 w-40 transition-opacity duration-150 ${
           isRevealed ? "opacity-95" : "opacity-0"
         }`}
         style={{
@@ -373,51 +666,54 @@ export const TranscriptTurnScroller = React.memo(function TranscriptTurnScroller
 
       <nav
         aria-label="Turn navigation scrollbar"
-        className="pointer-events-none absolute inset-y-1.5 right-1.5 z-20 flex items-stretch gap-1.5"
+        className="pointer-events-none absolute inset-y-2 right-2 z-20 flex items-stretch"
       >
-        {/* Proximity-revealed, cursor-windowed turn pills */}
+        {/* Edge-aligned compact turn pills */}
         <div
           ref={labelsColRef}
-          className={`relative h-full w-44 transition-opacity duration-150 ${
+          className={`relative h-full w-36 transition-opacity duration-150 ${
             isRevealed
               ? "pointer-events-auto opacity-100"
               : "pointer-events-none opacity-0"
           }`}
         >
           {visibleWindowTurns.map((turn, offsetIdx) => {
-            const globalIdx = windowSlice.start + offsetIdx;
             const rev = turn.eval_review || turn.uat_review;
             const st = (rev?.status || "PENDING").toUpperCase();
-            const isActive = globalIdx === activeTurnIdx;
-            const topPx = windowSlice.anchorTopPx + offsetIdx * WINDOW_ROW_STEP;
+            const dotClass = getEvalStatusDotClass(st);
+            const topPx = alignedYs[offsetIdx] ?? COMPACT_EDGE_PADDING;
             return (
-              <button
+              <div
                 key={turn.turn}
-                type="button"
-                onClick={() => {
-                  isRevealedRef.current = false;
-                  setIsRevealed(false);
-                  onScrollToTurn(turn.turn);
-                }}
                 style={{ top: `${topPx}px` }}
-                title={`Turn ${turn.turn}: ${turn.question}`}
-                className={`absolute right-0 flex h-5 max-w-full cursor-pointer items-center justify-end gap-1.5 rounded-md border px-2 text-right text-[11px] leading-none shadow-2xs transition-colors ${
-                  isActive
-                    ? "border-solar-red/60 bg-bea-card font-semibold text-bea-text-strong shadow-xs"
-                    : "border-bea-border/80 bg-bea-card/95 text-bea-text-secondary hover:border-solar-red/50 hover:text-bea-text-strong"
-                }`}
+                className="absolute right-0 flex h-[18px] max-w-full -translate-y-1/2 items-center justify-end"
               >
-                <span className="shrink-0 font-mono text-[10px] opacity-70">
-                  #{turn.turn}
-                </span>
-                <span className="truncate">{turn.question}</span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    isRevealedRef.current = false;
+                    setIsRevealed(false);
+                    onScrollToTurn(turn.turn);
+                  }}
+                  title={`Turn ${turn.turn} (${st}): ${turn.question}`}
+                  className="flex h-[18px] max-w-[134px] cursor-pointer items-center justify-end gap-1 rounded border border-bea-border/80 bg-bea-card/95 px-1.5 text-right text-[10.5px] leading-none text-bea-text-primary shadow-2xs transition-colors hover:border-bea-text-strong/55 hover:text-bea-text-strong"
+                >
+                  <span className="shrink-0 font-mono text-[9.5px] text-bea-text-secondary">
+                    #{turn.turn}
+                  </span>
+                  <span className="truncate">{turn.question}</span>
+                  {dotClass && (
+                    <span
+                      aria-hidden="true"
+                      className={`size-1.5 shrink-0 rounded-full ${dotClass}`}
+                    />
+                  )}
+                </button>
                 <span
                   aria-hidden="true"
-                  className={`size-1.5 shrink-0 rounded-full ${getStatusDotClass(
-                    st
-                  )}`}
+                  className="h-px w-1.5 shrink-0 bg-bea-border/80"
                 />
-              </button>
+              </div>
             );
           })}
         </div>
@@ -433,10 +729,10 @@ export const TranscriptTurnScroller = React.memo(function TranscriptTurnScroller
               dragGrabOffsetRef.current =
                 e.clientY - thumb.getBoundingClientRect().top;
             } else if (track) {
-              const trackHeight = track.getBoundingClientRect().height;
+              const rectH = track.getBoundingClientRect().height;
               dragGrabOffsetRef.current =
-                (trackHeight * (thumbHeightPctRef.current / 100)) / 2;
-              scrollFromClientY(e.clientY);
+                (rectH * (thumbHeightPctRef.current / 100)) / 2;
+              scrollFromTrackClientY(e.clientY);
             }
             isDraggingRef.current = true;
             isRevealedRef.current = true;
@@ -444,10 +740,8 @@ export const TranscriptTurnScroller = React.memo(function TranscriptTurnScroller
             setIsRevealed(true);
           }}
           title="Drag or click to scroll transcript; approach right edge to jump to turns"
-          className={`pointer-events-auto relative w-1.5 shrink-0 cursor-pointer rounded-full border border-bea-border/50 bg-bea-border/35 transition-opacity duration-150 before:absolute before:-inset-x-2 before:inset-y-0 before:content-[''] ${
-            isRevealed || isDragging
-              ? "opacity-100"
-              : "opacity-45 group-hover/transcript:opacity-100"
+          className={`pointer-events-auto relative w-1.5 shrink-0 cursor-pointer rounded-full border border-bea-border/50 bg-bea-border/30 transition-opacity duration-150 before:absolute before:-inset-x-2 before:inset-y-0 before:content-[''] ${
+            isRevealed || isDragging ? "opacity-100" : "opacity-55 hover:opacity-100"
           }`}
         >
           {turns.map((turn, idx) => {
@@ -460,7 +754,7 @@ export const TranscriptTurnScroller = React.memo(function TranscriptTurnScroller
                 key={turn.turn}
                 aria-hidden="true"
                 style={{ top: `${ratio * 100}%` }}
-                className={`pointer-events-none absolute right-0 left-0 h-0.5 -translate-y-1/2 rounded-full opacity-80 ${getStatusDotClass(
+                className={`pointer-events-none absolute right-0 left-0 -translate-y-1/2 rounded-full ${getEvalTickClass(
                   st
                 )}`}
               />
@@ -470,8 +764,8 @@ export const TranscriptTurnScroller = React.memo(function TranscriptTurnScroller
             ref={thumbRef}
             className={`pointer-events-none absolute -right-px -left-px rounded-full transition-colors ${
               isRevealed || isDragging
-                ? "bg-solar-red/85"
-                : "bg-bea-text-secondary/60"
+                ? "bg-bea-text-strong/65"
+                : "bg-bea-text-secondary/50"
             }`}
           />
         </div>
@@ -479,3 +773,4 @@ export const TranscriptTurnScroller = React.memo(function TranscriptTurnScroller
     </>
   );
 });
+

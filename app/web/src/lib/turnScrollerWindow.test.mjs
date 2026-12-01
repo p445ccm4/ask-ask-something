@@ -1,10 +1,72 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  buildTranscriptMinimapEntries,
+  computeAlignedTranscriptPositions,
   computeTranscriptThumbMetrics,
   computeTranscriptTurnWindow,
   findActiveTranscriptTurnIndex,
 } from "./turnScrollerWindow.ts";
+
+test("buildTranscriptMinimapEntries emits user/assistant snippets and eval statuses", () => {
+  const entries = buildTranscriptMinimapEntries(
+    [
+      {
+        turn: 1,
+        question: "How many days of annual leave do permanent employees get per year?",
+        raw_response: {
+          text: "Permanent employees receive 18 days of paid annual leave every year.",
+        },
+        eval_review: { status: "PASS" },
+      },
+      {
+        turn: 2,
+        question: "What if I resign mid-year?",
+        raw_response: { error: "Gateway timeout" },
+        uat_review: { status: "FAIL" },
+      },
+      {
+        turn: 3,
+        question: "Any carryover limit?",
+      },
+    ],
+    34
+  );
+
+  assert.equal(entries.length, 6);
+  assert.equal(entries[0].key, "1-u");
+  assert.equal(entries[0].role, "user");
+  assert.equal(entries[0].status, "NONE");
+  assert.ok(entries[0].snippet.length <= 34);
+  assert.ok(entries[0].snippet.endsWith("…"));
+
+  assert.equal(entries[1].key, "1-a");
+  assert.equal(entries[1].role, "assistant");
+  assert.equal(entries[1].status, "PASS");
+
+  assert.equal(entries[3].key, "2-a");
+  assert.equal(entries[3].status, "FAIL");
+  assert.equal(entries[3].snippet, "Error: Gateway timeout");
+
+  assert.equal(entries[5].key, "3-a");
+  assert.equal(entries[5].status, "PENDING");
+  assert.equal(entries[5].snippet, "Not evaluated yet");
+});
+
+test("computeAlignedTranscriptPositions preserves sparse heights and separates clusters", () => {
+  const sparse = computeAlignedTranscriptPositions([0.1, 0.5, 0.85], 400, 20, 12);
+  assert.deepEqual(sparse, [40, 200, 340]);
+
+  const clustered = computeAlignedTranscriptPositions(
+    [0.5, 0.505, 0.51],
+    400,
+    20,
+    12
+  );
+  assert.equal(clustered[0], 200);
+  assert.equal(clustered[1], 220);
+  assert.equal(clustered[2], 240);
+});
 
 test("computeTranscriptTurnWindow slices dense transcripts without bottom clamping", () => {
   const ratios = Array.from({ length: 24 }, (_, i) => i / 24);
