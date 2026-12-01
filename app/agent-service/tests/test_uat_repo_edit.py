@@ -136,7 +136,7 @@ def _create_paired_repos(
     return dev_repo, uat_repo, proj, dev_bare, uat_bare
 
 
-def test_hooks_wire_multi_env_paths_instructions_and_git_updates(tmp_path: Path) -> None:
+async def test_hooks_wire_multi_env_paths_instructions_and_git_updates(tmp_path: Path) -> None:
     dev_repo, uat_repo, _, _, _ = _create_paired_repos(tmp_path)
     (dev_repo / "src" / "dev_dirty.py").write_text("DEV = 1\n", encoding="utf-8")
     (uat_repo / "src" / "uat_dirty.py").write_text("UAT = 1\n", encoding="utf-8")
@@ -175,7 +175,7 @@ def test_hooks_wire_multi_env_paths_instructions_and_git_updates(tmp_path: Path)
     assert ws_ctx_uat.extra_paths == [str(dev_repo.resolve())]
 
     assert workbench_hooks.on_turn_mutated is not None
-    mutated_ev = workbench_hooks.on_turn_mutated(ws_ctx_uat)
+    mutated_ev = await workbench_hooks.on_turn_mutated(ws_ctx_uat)
     assert mutated_ev["type"] == "git_diff_updated"
     assert any(f["path"] == "src/uat_dirty.py" for f in mutated_ev["git"]["changed_files"])
     assert any(f["path"] == "src/dev_dirty.py" for f in mutated_ev["env_git"]["dev"]["changed_files"])

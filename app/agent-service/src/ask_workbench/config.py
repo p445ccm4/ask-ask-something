@@ -22,6 +22,13 @@ class Settings(WorkbenchSettings):
 
     agent_service_port: int = 8000
     data_dir: Path = AGENT_SERVICE_DIR / ".data"
+    max_xlsx_bytes: int | None = None
+
+    @property
+    def resolved_max_xlsx_bytes(self) -> int:
+        if self.max_xlsx_bytes is not None:
+            return max(1, int(self.max_xlsx_bytes))
+        return max(1, int(self.max_attachment_bytes))
 
     @property
     def workbench_db_file(self) -> Path:
@@ -37,7 +44,13 @@ class Settings(WorkbenchSettings):
 
 
 def get_settings() -> Settings:
+    kwargs: dict[str, object] = {}
     data_override = os.environ.get("ASK_WORKBENCH_DATA_DIR")
     if data_override:
-        return Settings(data_dir=Path(data_override))
-    return Settings()
+        kwargs["data_dir"] = Path(data_override)
+    if "GEMINI_DIR" in os.environ:
+        gemini_override = os.environ.get("GEMINI_DIR", "").strip()
+        kwargs["gemini_dir"] = Path(gemini_override).expanduser() if gemini_override else None
+    else:
+        kwargs["gemini_dir"] = Path.home() / ".gemini"
+    return Settings(**kwargs)  # type: ignore[arg-type]
