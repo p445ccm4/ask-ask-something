@@ -4,11 +4,15 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { PanelLeftOpen, PanelRightClose } from "lucide-react";
 import type { EvalTurnResult } from "@/lib/types";
 import {
+  attachTranscriptScrollObservers,
   buildTranscriptMinimapEntries,
   computeAlignedTranscriptPositions,
   computeTranscriptThumbMetrics,
   computeTranscriptTurnWindow,
+  createThrottledMeasureScheduler,
+  resolveMinimapCanvasHeight,
   type EvalMinimapStatus,
+  type ThrottledMeasureScheduler,
   type TranscriptTurnWindow,
 } from "@/lib/turnScrollerWindow";
 
@@ -75,8 +79,13 @@ export const TranscriptTurnScroller = React.memo(function TranscriptTurnScroller
   const containerHeightRef = useRef<number>(0);
   const thumbHeightPctRef = useRef<number>(100);
   const dragGrabOffsetRef = useRef<number>(0);
-  const scrollRafRef = useRef<number | null>(null);
-  const measureRafRef = useRef<number | null>(null);
+  const schedulerRef = useRef<ThrottledMeasureScheduler | null>(null);
+  const observersRef = useRef<{
+    syncObservedTargets: () => void;
+    dispose: () => void;
+  } | null>(null);
+  const prevTurnsLengthRef = useRef<number>(turns.length);
+  const prevExpandedTurnsRef = useRef(expandedTurns);
   const isRevealedRef = useRef(false);
   const isDraggingRef = useRef(false);
   const isDraggingMinimapRef = useRef(false);
@@ -84,6 +93,9 @@ export const TranscriptTurnScroller = React.memo(function TranscriptTurnScroller
   const [isFinePointer, setIsFinePointer] = useState(true);
   const [isScrollable, setIsScrollable] = useState(false);
   const [containerWidth, setContainerWidth] = useState(0);
+  const [containerHeight, setContainerHeight] = useState(0);
+  const [minimapCanvasHeight, setMinimapCanvasHeight] = useState(0);
+  const [trackHeightState, setTrackHeightState] = useState(0);
   const [minimapCollapsed, setMinimapCollapsed] = useState(false);
   const [isRevealed, setIsRevealed] = useState(false);
   const [isDragging, setIsDragging] = useState(false);
@@ -180,8 +192,10 @@ export const TranscriptTurnScroller = React.memo(function TranscriptTurnScroller
       setContainerWidth((prev) => (prev === nextWidth ? prev : nextWidth));
     }
 
-    const totalH = Math.max(el.scrollHeight, el.clientHeight, 1);
-    containerHeightRef.current = el.clientHeight;
+    const clientH = el.clientHeight;
+    const totalH = Math.max(el.scrollHeight, clientH, 1);
+    containerHeightRef.current = clientH;
+    setContainerHeight((prev) => (prev === clientH ? prev : clientH));
 
     const containerTop = el.getBoundingClientRect().top;
     const currentScrollTop = el.scrollTop;
@@ -202,7 +216,27 @@ export const TranscriptTurnScroller = React.memo(function TranscriptTurnScroller
         topRatio: Math.min(0.97, Math.max(0.02, top / totalH)),
       };
     });
-    setMsgBoxes(nextBoxes);
+    setMsgBoxes((prev) => {
+      const prevKeys = Object.keys(prev);
+      const nextKeys = Object.keys(nextBoxes);
+      if (
+        prevKeys.length === nextKeys.length &&
+        nextKeys.every((k) => {
+          const a = prev[k];
+          const b = nextBoxes[k];
+          return (
+            a &&
+            b &&
+            Math.abs(a.topPct - b.topPct) < 0.05 &&
+            Math.abs(a.heightPct - b.heightPct) < 0.05 &&
+            Math.abs(a.topRatio - b.topRatio) < 0.004
+          );
+        })
+      ) {
+        return prev;
+      }
+      return nextBoxes;
+    });
 
     const turnNodes = el.querySelectorAll<HTMLElement>("[data-transcript-turn]");
     const byTurn = new Map<number, number>();
@@ -270,56 +304,46 @@ export const TranscriptTurnScroller = React.memo(function TranscriptTurnScroller
     [scrollContainerRef]
   );
 
-  // Attach ResizeObserver + passive scroll listener once per case
+  // Attach ResizeObserver (viewport + parent + inner content children), MutationObserver, and passive scroll listener once per case
   useEffect(() => {
     const el = scrollContainerRef.current;
     if (!el) return;
 
-    const scheduleMeasure = () => {
-      if (measureRafRef.current !== null) return;
-      measureRafRef.current = requestAnimationFrame(() => {
-        measureRafRef.current = null;
-        measurePositions();
-      });
-    };
+    const scheduler = createThrottledMeasureScheduler({
+      onMeasure: measurePositions,
+    });
+    schedulerRef.current = scheduler;
 
-    scheduleMeasure();
+    const observers = attachTranscriptScrollObservers({
+      el,
+      onScheduleMeasure: () => scheduler.schedule(false),
+      onScroll: syncThumbAndLens,
+    });
+    observersRef.current = observers;
 
-    const observer =
-      typeof ResizeObserver !== "undefined"
-        ? new ResizeObserver(scheduleMeasure)
-        : null;
-    observer?.observe(el);
-    if (el.parentElement) observer?.observe(el.parentElement);
-
-    const onScroll = () => {
-      if (scrollRafRef.current !== null) return;
-      scrollRafRef.current = requestAnimationFrame(() => {
-        scrollRafRef.current = null;
-        syncThumbAndLens();
-      });
-    };
-    el.addEventListener("scroll", onScroll, { passive: true });
+    scheduler.schedule(true);
 
     return () => {
-      observer?.disconnect();
-      el.removeEventListener("scroll", onScroll);
-      if (measureRafRef.current !== null) {
-        cancelAnimationFrame(measureRafRef.current);
-        measureRafRef.current = null;
+      observers.dispose();
+      scheduler.dispose();
+      if (observersRef.current === observers) {
+        observersRef.current = null;
       }
-      if (scrollRafRef.current !== null) {
-        cancelAnimationFrame(scrollRafRef.current);
-        scrollRafRef.current = null;
+      if (schedulerRef.current === scheduler) {
+        schedulerRef.current = null;
       }
     };
   }, [caseKey, measurePositions, scrollContainerRef, syncThumbAndLens]);
 
-  // Re-measure when turn count or expanded expectation drawers change
+  // Re-measure when turns, filtered results, or expanded expectation drawers change
   useEffect(() => {
-    const rafId = requestAnimationFrame(measurePositions);
-    return () => cancelAnimationFrame(rafId);
-  }, [turns.length, expandedTurns, measurePositions]);
+    observersRef.current?.syncObservedTargets();
+    const lengthChanged = prevTurnsLengthRef.current !== turns.length;
+    const expandedChanged = prevExpandedTurnsRef.current !== expandedTurns;
+    prevTurnsLengthRef.current = turns.length;
+    prevExpandedTurnsRef.current = expandedTurns;
+    schedulerRef.current?.schedule(lengthChanged || expandedChanged);
+  }, [turns, expandedTurns]);
 
   // Sync thumb & lens when scrollable flips true or mode switches
   useEffect(() => {
@@ -338,6 +362,54 @@ export const TranscriptTurnScroller = React.memo(function TranscriptTurnScroller
     isScrollable &&
     containerWidth >= MINIMAP_WIDTH_THRESHOLD &&
     !minimapCollapsed;
+
+  const showCompactTrack = isFinePointer && isScrollable && !showMinimap;
+
+  // Measure mounted minimap canvas height so isDenseMinimap & skeleton lines recalculate accurately
+  useEffect(() => {
+    if (!showMinimap) {
+      setMinimapCanvasHeight((prev) => (prev === 0 ? prev : 0));
+      return;
+    }
+    const canvas = minimapCanvasRef.current;
+    if (!canvas) return;
+
+    const syncCanvasHeight = () => {
+      const nextHeight = canvas.clientHeight;
+      setMinimapCanvasHeight((prev) =>
+        prev === nextHeight ? prev : nextHeight
+      );
+    };
+
+    syncCanvasHeight();
+
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(syncCanvasHeight);
+    observer.observe(canvas);
+    return () => observer.disconnect();
+  }, [showMinimap, caseKey]);
+
+  // Measure mounted compact track height for Mode 2 aligned pill layout
+  useEffect(() => {
+    if (!showCompactTrack) {
+      setTrackHeightState((prev) => (prev === 0 ? prev : 0));
+      return;
+    }
+    const track = trackRef.current;
+    if (!track) return;
+
+    const syncTrackHeight = () => {
+      const nextHeight = track.clientHeight;
+      setTrackHeightState((prev) => (prev === nextHeight ? prev : nextHeight));
+    };
+
+    syncTrackHeight();
+
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(syncTrackHeight);
+    observer.observe(track);
+    return () => observer.disconnect();
+  }, [showCompactTrack, caseKey]);
 
   // Proximity detection on parent transcript wrapper when in compact edge mode
   useEffect(() => {
@@ -366,6 +438,7 @@ export const TranscriptTurnScroller = React.memo(function TranscriptTurnScroller
 
       if (!isRevealedRef.current) {
         measurePositions();
+        schedulerRef.current?.markMeasured();
         isRevealedRef.current = true;
         setIsRevealed(true);
       }
@@ -468,9 +541,9 @@ export const TranscriptTurnScroller = React.memo(function TranscriptTurnScroller
   // MODE 1: Wide Layout -> Translucent Chatbot-Block Minimap Overlay (V2)
   // =========================================================================
   if (showMinimap) {
-    const canvasHeight = Math.max(
-      180,
-      minimapCanvasRef.current?.clientHeight || containerHeightRef.current - 44
+    const canvasHeight = resolveMinimapCanvasHeight(
+      minimapCanvasHeight,
+      containerHeight
     );
     const isDenseMinimap = minimapEntries.length * 18 > canvasHeight;
 
@@ -619,13 +692,13 @@ export const TranscriptTurnScroller = React.memo(function TranscriptTurnScroller
       : [];
 
   const trackHeight =
-    trackRef.current?.clientHeight ||
-    Math.max(120, containerHeightRef.current - 16);
+    trackHeightState > 0
+      ? trackHeightState
+      : Math.max(120, containerHeight - 16);
 
-  const visibleRatios = visibleWindowTurns.map((turn) => {
-    const idx = turns.indexOf(turn);
-    return tickRatios[idx] ?? 0;
-  });
+  const visibleRatios = visibleWindowTurns.map(
+    (_, offsetIdx) => tickRatios[windowSlice.start + offsetIdx] ?? 0
+  );
 
   const alignedYs = computeAlignedTranscriptPositions(
     visibleRatios,

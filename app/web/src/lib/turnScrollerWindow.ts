@@ -245,3 +245,260 @@ export function computeAlignedTranscriptPositions(
   return ys.map((y) => Math.min(botBound, Math.max(topBound, y)));
 }
 
+/**
+ * Resolves the minimap canvas height in pixels, falling back to container
+ * height minus header/inset chrome before the mounted canvas has been measured.
+ */
+export function resolveMinimapCanvasHeight(
+  measuredCanvasHeight: number,
+  containerHeight: number
+): number {
+  const raw =
+    measuredCanvasHeight > 0 ? measuredCanvasHeight : containerHeight - 44;
+  return Math.max(180, raw);
+}
+
+export interface ThrottledMeasureSchedulerOptions {
+  onMeasure: () => void;
+  throttleMs?: number;
+  now?: () => number;
+  scheduleRaf?: (cb: () => void) => number;
+  cancelRaf?: (id: number) => void;
+  setTimer?: (cb: () => void, ms: number) => ReturnType<typeof setTimeout>;
+  clearTimer?: (id: ReturnType<typeof setTimeout>) => void;
+}
+
+export interface ThrottledMeasureScheduler {
+  schedule: (immediate?: boolean) => void;
+  markMeasured: () => void;
+  dispose: () => void;
+}
+
+/**
+ * Coalesces DOM measurement calls into animation frames and throttles rapid
+ * streaming bursts while guaranteeing a trailing measurement after the last event.
+ */
+export function createThrottledMeasureScheduler(
+  options: ThrottledMeasureSchedulerOptions
+): ThrottledMeasureScheduler {
+  const throttleMs = options.throttleMs ?? 80;
+  const now =
+    options.now ??
+    (() => (typeof performance !== "undefined" ? performance.now() : Date.now()));
+  const scheduleRaf =
+    options.scheduleRaf ?? ((cb: () => void) => requestAnimationFrame(cb));
+  const cancelRaf =
+    options.cancelRaf ?? ((id: number) => cancelAnimationFrame(id));
+  const setTimer =
+    options.setTimer ??
+    ((cb: () => void, ms: number) => setTimeout(cb, ms));
+  const clearTimer =
+    options.clearTimer ?? ((id: ReturnType<typeof setTimeout>) => clearTimeout(id));
+
+  let rafId: number | null = null;
+  let timerId: ReturnType<typeof setTimeout> | null = null;
+  let lastRunAt = -Infinity;
+  let disposed = false;
+
+  const run = () => {
+    rafId = null;
+    if (disposed) return;
+    lastRunAt = now();
+    options.onMeasure();
+  };
+
+  return {
+    schedule(immediate = false) {
+      if (disposed) return;
+      if (immediate) {
+        if (timerId !== null) {
+          clearTimer(timerId);
+          timerId = null;
+        }
+        if (rafId === null) {
+          rafId = scheduleRaf(run);
+        }
+        return;
+      }
+
+      if (rafId !== null) return;
+      const elapsed = now() - lastRunAt;
+      if (elapsed >= throttleMs) {
+        rafId = scheduleRaf(run);
+        return;
+      }
+
+      if (timerId === null) {
+        const delay = Math.max(0, throttleMs - elapsed);
+        timerId = setTimer(() => {
+          timerId = null;
+          if (!disposed && rafId === null) {
+            rafId = scheduleRaf(run);
+          }
+        }, delay);
+      }
+    },
+    markMeasured() {
+      if (disposed) return;
+      if (timerId !== null) {
+        clearTimer(timerId);
+        timerId = null;
+      }
+      if (rafId !== null) {
+        cancelRaf(rafId);
+        rafId = null;
+      }
+      lastRunAt = now();
+    },
+    dispose() {
+      disposed = true;
+      if (timerId !== null) {
+        clearTimer(timerId);
+        timerId = null;
+      }
+      if (rafId !== null) {
+        cancelRaf(rafId);
+        rafId = null;
+      }
+    },
+  };
+}
+
+export interface ResizeObserverLike {
+  observe: (target: Element) => void;
+  unobserve?: (target: Element) => void;
+  disconnect: () => void;
+}
+
+export interface MutationObserverLike {
+  observe: (target: Node, options?: { childList?: boolean }) => void;
+  disconnect: () => void;
+}
+
+export interface ObservableTranscriptContainer {
+  parentElement: Element | null;
+  children?: ArrayLike<Element> | Iterable<Element> | null;
+  firstElementChild?: Element | null;
+  addEventListener: (
+    type: "scroll",
+    listener: () => void,
+    options?: { passive?: boolean }
+  ) => void;
+  removeEventListener: (type: "scroll", listener: () => void) => void;
+}
+
+export interface AttachTranscriptObserversOptions {
+  el: ObservableTranscriptContainer;
+  onScheduleMeasure: () => void;
+  onScroll: () => void;
+  createResizeObserver?: (callback: () => void) => ResizeObserverLike | null;
+  createMutationObserver?: (callback: () => void) => MutationObserverLike | null;
+  scheduleRaf?: (cb: () => void) => number;
+  cancelRaf?: (id: number) => void;
+}
+
+function getInnerTranscriptTargets(el: ObservableTranscriptContainer): Element[] {
+  if (el.children) {
+    return Array.from(el.children);
+  }
+  return el.firstElementChild ? [el.firstElementChild] : [];
+}
+
+/**
+ * Observes the scroll viewport, its parent wrapper, and all inner transcript
+ * content children (`el.children` / `el.firstElementChild`) via ResizeObserver
+ * plus childList MutationObserver so async KaTeX/Mermaid renders, streaming
+ * growth, and filter updates re-measure boxes and scrollability reliably.
+ */
+export function attachTranscriptScrollObservers(
+  options: AttachTranscriptObserversOptions
+): { syncObservedTargets: () => void; dispose: () => void } {
+  const { el, onScheduleMeasure, onScroll } = options;
+  const scheduleRaf =
+    options.scheduleRaf ?? ((cb: () => void) => requestAnimationFrame(cb));
+  const cancelRaf =
+    options.cancelRaf ?? ((id: number) => cancelAnimationFrame(id));
+  const createResizeObserver =
+    options.createResizeObserver ??
+    ((cb: () => void) =>
+      typeof ResizeObserver !== "undefined" ? new ResizeObserver(cb) : null);
+  const createMutationObserver =
+    options.createMutationObserver ??
+    ((cb: () => void) =>
+      typeof MutationObserver !== "undefined" ? new MutationObserver(cb) : null);
+
+  let observedParent: Element | null = el.parentElement;
+  const observedChildren = new Set<Element>(getInnerTranscriptTargets(el));
+  let scrollRafId: number | null = null;
+
+  function syncObservedTargets() {
+    if (!observer) return;
+    const nextParent = el.parentElement;
+    if (nextParent !== observedParent) {
+      if (observedParent && observer.unobserve) {
+        observer.unobserve(observedParent);
+      }
+      observedParent = nextParent;
+      if (observedParent) observer.observe(observedParent);
+    }
+
+    const nextChildren = new Set(getInnerTranscriptTargets(el));
+    for (const prevChild of Array.from(observedChildren)) {
+      if (!nextChildren.has(prevChild)) {
+        if (observer.unobserve) {
+          observer.unobserve(prevChild);
+        }
+        observedChildren.delete(prevChild);
+      }
+    }
+    for (const nextChild of nextChildren) {
+      if (!observedChildren.has(nextChild)) {
+        observer.observe(nextChild);
+        observedChildren.add(nextChild);
+      }
+    }
+  }
+
+  const observer = createResizeObserver(() => {
+    syncObservedTargets();
+    onScheduleMeasure();
+  });
+
+  if (observer) {
+    observer.observe(el as unknown as Element);
+    if (observedParent) observer.observe(observedParent);
+    for (const child of observedChildren) {
+      observer.observe(child);
+    }
+  }
+
+  const mutationObserver = createMutationObserver(() => {
+    syncObservedTargets();
+    onScheduleMeasure();
+  });
+  if (mutationObserver) {
+    mutationObserver.observe(el as unknown as Node, { childList: true });
+  }
+
+  const handleScroll = () => {
+    if (scrollRafId !== null) return;
+    scrollRafId = scheduleRaf(() => {
+      scrollRafId = null;
+      onScroll();
+    });
+  };
+  el.addEventListener("scroll", handleScroll, { passive: true });
+
+  return {
+    syncObservedTargets,
+    dispose: () => {
+      observer?.disconnect();
+      mutationObserver?.disconnect();
+      el.removeEventListener("scroll", handleScroll);
+      if (scrollRafId !== null) {
+        cancelRaf(scrollRafId);
+        scrollRafId = null;
+      }
+    },
+  };
+}
