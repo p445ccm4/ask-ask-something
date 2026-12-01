@@ -1,11 +1,14 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  attachTranscriptScrollObservers,
   buildTranscriptMinimapEntries,
   computeAlignedTranscriptPositions,
   computeTranscriptThumbMetrics,
   computeTranscriptTurnWindow,
+  createThrottledMeasureScheduler,
   findActiveTranscriptTurnIndex,
+  resolveMinimapCanvasHeight,
 } from "./turnScrollerWindow.ts";
 
 test("buildTranscriptMinimapEntries emits user/assistant snippets and eval statuses", () => {
@@ -117,4 +120,213 @@ test("findActiveTranscriptTurnIndex returns latest turn above probe offset", () 
   assert.equal(findActiveTranscriptTurnIndex(ratios, 0, 1000, 48), 0);
   assert.equal(findActiveTranscriptTurnIndex(ratios, 280, 1000, 48), 1);
   assert.equal(findActiveTranscriptTurnIndex(ratios, 620, 1000, 48), 2);
+});
+
+test("resolveMinimapCanvasHeight uses container fallback before mount and measured height after mount", () => {
+  assert.equal(resolveMinimapCanvasHeight(0, 600), 556);
+  assert.equal(resolveMinimapCanvasHeight(0, 120), 180);
+  assert.equal(resolveMinimapCanvasHeight(412, 600), 412);
+  assert.equal(resolveMinimapCanvasHeight(140, 600), 180);
+});
+
+test("attachTranscriptScrollObservers observes all inner turn children and handles mutations and disposal", () => {
+  const observed = new Set();
+  const unobserved = [];
+  let resizeCb = null;
+  let mutationCb = null;
+  let mutationObservedTarget = null;
+  let mutationObservedOptions = null;
+  let resizeDisconnected = false;
+  let mutationDisconnected = false;
+  const scrollListeners = new Set();
+  const rafQueue = new Map();
+  let nextRafId = 1;
+
+  const parentEl = { tagName: "DIV", id: "parent" };
+  const turn1 = { tagName: "DIV", id: "turn-1" };
+  const turn2 = { tagName: "DIV", id: "turn-2" };
+  const turn3 = { tagName: "DIV", id: "turn-3" };
+  const el = {
+    parentElement: parentEl,
+    children: [turn1, turn2],
+    addEventListener(type, fn) {
+      if (type === "scroll") scrollListeners.add(fn);
+    },
+    removeEventListener(type, fn) {
+      if (type === "scroll") scrollListeners.delete(fn);
+    },
+  };
+
+  let scheduleCount = 0;
+  let scrollCount = 0;
+
+  const handle = attachTranscriptScrollObservers({
+    el,
+    onScheduleMeasure: () => {
+      scheduleCount += 1;
+    },
+    onScroll: () => {
+      scrollCount += 1;
+    },
+    createResizeObserver: (cb) => {
+      resizeCb = cb;
+      return {
+        observe(target) {
+          observed.add(target);
+        },
+        unobserve(target) {
+          observed.delete(target);
+          unobserved.push(target);
+        },
+        disconnect() {
+          resizeDisconnected = true;
+          observed.clear();
+        },
+      };
+    },
+    createMutationObserver: (cb) => {
+      mutationCb = cb;
+      return {
+        observe(target, opts) {
+          mutationObservedTarget = target;
+          mutationObservedOptions = opts;
+        },
+        disconnect() {
+          mutationDisconnected = true;
+        },
+      };
+    },
+    scheduleRaf: (cb) => {
+      const id = nextRafId++;
+      rafQueue.set(id, cb);
+      return id;
+    },
+    cancelRaf: (id) => {
+      rafQueue.delete(id);
+    },
+  });
+
+  // Observes scroll viewport, parent wrapper, AND every inner turn child
+  assert.equal(observed.has(el), true);
+  assert.equal(observed.has(parentEl), true);
+  assert.equal(observed.has(turn1), true);
+  assert.equal(observed.has(turn2), true);
+  assert.equal(mutationObservedTarget, el);
+  assert.deepEqual(mutationObservedOptions, { childList: true });
+
+  // Inner child resize (e.g. delayed KaTeX / Mermaid render) triggers re-measure
+  resizeCb();
+  assert.equal(scheduleCount, 1);
+
+  // Filter / turn-list mutation swaps observed children and triggers re-measure
+  el.children = [turn2, turn3];
+  mutationCb();
+  assert.deepEqual(unobserved, [turn1]);
+  assert.equal(observed.has(turn1), false);
+  assert.equal(observed.has(turn2), true);
+  assert.equal(observed.has(turn3), true);
+  assert.equal(scheduleCount, 2);
+
+  // Scroll events coalesce into a single RAF
+  for (const fn of scrollListeners) {
+    fn();
+    fn();
+  }
+  assert.equal(rafQueue.size, 1);
+  for (const [id, cb] of rafQueue) {
+    rafQueue.delete(id);
+    cb();
+  }
+  assert.equal(scrollCount, 1);
+
+  // Dispose cleans up both observers, scroll listener, and pending RAF
+  for (const fn of scrollListeners) fn();
+  assert.equal(rafQueue.size, 1);
+  handle.dispose();
+  assert.equal(resizeDisconnected, true);
+  assert.equal(mutationDisconnected, true);
+  assert.equal(scrollListeners.size, 0);
+  assert.equal(rafQueue.size, 0);
+});
+
+test("createThrottledMeasureScheduler throttles bursts and guarantees trailing measurement", () => {
+  let currentTime = 100;
+  let measureCount = 0;
+  let nextRafId = 1;
+  let nextTimerId = 1;
+  const rafs = new Map();
+  const timers = new Map();
+
+  const scheduler = createThrottledMeasureScheduler({
+    throttleMs: 80,
+    now: () => currentTime,
+    onMeasure: () => {
+      measureCount += 1;
+    },
+    scheduleRaf: (cb) => {
+      const id = nextRafId++;
+      rafs.set(id, cb);
+      return id;
+    },
+    cancelRaf: (id) => {
+      rafs.delete(id);
+    },
+    setTimer: (cb, ms) => {
+      const id = nextTimerId++;
+      timers.set(id, { cb, ms });
+      return id;
+    },
+    clearTimer: (id) => {
+      timers.delete(id);
+    },
+  });
+
+  const flushRafs = () => {
+    for (const [id, cb] of [...rafs.entries()]) {
+      rafs.delete(id);
+      cb();
+    }
+  };
+
+  scheduler.schedule(false);
+  assert.equal(rafs.size, 1);
+  flushRafs();
+  assert.equal(measureCount, 1);
+
+  currentTime = 120;
+  scheduler.schedule(false);
+  scheduler.schedule(false);
+  assert.equal(rafs.size, 0);
+  assert.equal(timers.size, 1);
+  const [{ ms }] = [...timers.values()];
+  assert.equal(ms, 60);
+
+  currentTime = 130;
+  scheduler.schedule(true);
+  assert.equal(timers.size, 0);
+  assert.equal(rafs.size, 1);
+  flushRafs();
+  assert.equal(measureCount, 2);
+
+  currentTime = 150;
+  scheduler.schedule(false);
+  assert.equal(timers.size, 1);
+  const [[tid, entry]] = [...timers.entries()];
+  timers.delete(tid);
+  currentTime = 210;
+  entry.cb();
+  assert.equal(rafs.size, 1);
+  flushRafs();
+  assert.equal(measureCount, 3);
+
+  currentTime = 220;
+  scheduler.schedule(false);
+  assert.equal(timers.size, 1);
+  scheduler.markMeasured();
+  assert.equal(timers.size, 0);
+
+  scheduler.dispose();
+  currentTime = 500;
+  scheduler.schedule(true);
+  assert.equal(rafs.size, 0);
 });
