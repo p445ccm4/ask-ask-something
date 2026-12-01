@@ -724,3 +724,36 @@
     animation: none;
   }
 }
+
+@media (hover: hover) and (pointer: fine) {
+  .bea-scrollbar-desktop {
+    scrollbar-width: none;
+    -ms-overflow-style: none;
+  }
+
+  .bea-scrollbar-desktop::-webkit-scrollbar {
+    display: none;
+  }
+}
+
+@keyframes bea-turn-jump-pulse {
+  0% {
+    box-shadow: 0 0 0 2px var(--bea-red-orange), 0 4px 14px rgba(234, 65, 32, 0.18);
+  }
+  100% {
+    box-shadow: 0 0 0 0 rgba(234, 65, 32, 0), 0 1px 2px rgba(0, 0, 0, 0.04);
+  }
+}
+
+.bea-turn-jump-flash {
+  animation: bea-turn-jump-pulse 950ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .bea-turn-jump-flash {
+    animation: none;
+    outline: 2px solid var(--bea-red-orange);
+    outline-offset: 2px;
+  }
+}
+

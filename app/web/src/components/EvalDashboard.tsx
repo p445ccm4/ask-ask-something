@@ -36,6 +36,7 @@ import {
   X,
 } from "lucide-react";
 import { MarkdownContent } from "@ag-workbench/index";
+import { TranscriptTurnScroller } from "@/components/TranscriptTurnScroller";
 import { apiUrl } from "@/lib/basePath";
 import type {
   EnvName,
@@ -179,29 +180,11 @@ export function EvalDashboard({
   const detailRunMenuRef = useRef<HTMLDivElement | null>(null);
   const detailAgyMenuRef = useRef<HTMLDivElement | null>(null);
 
-  // Transcript custom scroller refs & active turn
+  // Transcript scroll & turn jump highlight refs
   const chatScrollRef = useRef<HTMLDivElement | null>(null);
-  const scrollerTrackRef = useRef<HTMLDivElement | null>(null);
-  const scrollerThumbRef = useRef<HTMLDivElement | null>(null);
-  const thumbPctRef = useRef<number>(100);
-  const dragGrabOffsetRef = useRef<number>(0);
-  const scrollRafRef = useRef<number | null>(null);
   const turnRefs = useRef<Record<number, HTMLDivElement | null>>({});
-  const [activeTranscriptTurn, setActiveTranscriptTurn] = useState<number>(1);
-  const [isDraggingScroller, setIsDraggingScroller] = useState(false);
-  const [scrollMetrics, setScrollMetrics] = useState<{
-    ratio: number;
-    thumbPct: number;
-    scrollable: boolean;
-    containerHeight: number;
-    turnRatios: Record<number, number>;
-  }>({
-    ratio: 0,
-    thumbPct: 100,
-    scrollable: false,
-    containerHeight: 0,
-    turnRatios: {},
-  });
+  const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [highlightedTurn, setHighlightedTurn] = useState<number | null>(null);
 
   // Sidebar & filter state
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
@@ -333,165 +316,47 @@ export function EvalDashboard({
   // Reset per-turn expectations & scroll position when selected case changes
   useEffect(() => {
     setExpandedTurns({});
-    setActiveTranscriptTurn(1);
+    setHighlightedTurn(null);
     turnRefs.current = {};
     if (chatScrollRef.current) {
       chatScrollRef.current.scrollTop = 0;
     }
   }, [selectedCaseId]);
 
-  const updateScrollMetrics = useCallback(() => {
-    const container = chatScrollRef.current;
-    if (!container) return;
-    const { scrollTop, scrollHeight, clientHeight } = container;
-    const maxScroll = Math.max(0, scrollHeight - clientHeight);
-    const scrollable = maxScroll > 4;
-    const ratio = scrollable
-      ? Math.min(1, Math.max(0, scrollTop / maxScroll))
-      : 0;
-    const thumbPct =
-      scrollHeight > 0
-        ? Math.min(100, Math.max(14, (clientHeight / scrollHeight) * 100))
-        : 100;
-    thumbPctRef.current = thumbPct;
-
-    const containerRect = container.getBoundingClientRect();
-    const contentHeight = Math.max(scrollHeight, clientHeight, 1);
-    const turnRatios: Record<number, number> = {};
-    for (const [turnKey, el] of Object.entries(turnRefs.current)) {
-      if (!el) continue;
-      const topInContent =
-        el.getBoundingClientRect().top - containerRect.top + scrollTop;
-      turnRatios[Number(turnKey)] = Math.min(
-        1,
-        Math.max(0, topInContent / contentHeight)
-      );
-    }
-
-    setScrollMetrics({
-      ratio,
-      thumbPct,
-      scrollable,
-      containerHeight: clientHeight,
-      turnRatios,
-    });
-  }, []);
-
-  useEffect(() => {
-    updateScrollMetrics();
-    const raf = window.requestAnimationFrame(updateScrollMetrics);
-    window.addEventListener("resize", updateScrollMetrics);
-    const container = chatScrollRef.current;
-    const ro =
-      container && typeof ResizeObserver !== "undefined"
-        ? new ResizeObserver(() => updateScrollMetrics())
-        : null;
-    if (container && ro) ro.observe(container);
-    return () => {
-      window.cancelAnimationFrame(raf);
-      window.removeEventListener("resize", updateScrollMetrics);
-      ro?.disconnect();
-    };
-  }, [caseDetail, expandedTurns, updateScrollMetrics]);
-
   useEffect(() => {
     return () => {
-      if (scrollRafRef.current !== null) {
-        window.cancelAnimationFrame(scrollRafRef.current);
+      if (highlightTimerRef.current) {
+        clearTimeout(highlightTimerRef.current);
       }
     };
   }, []);
 
   const scrollToTurn = useCallback((turnNum: number) => {
-    setActiveTranscriptTurn(turnNum);
     const container = chatScrollRef.current;
     const target = turnRefs.current[turnNum];
     if (!container || !target) return;
     const containerRect = container.getBoundingClientRect();
     const targetRect = target.getBoundingClientRect();
     const offset = targetRect.top - containerRect.top + container.scrollTop - 16;
-    container.scrollTo({ top: Math.max(0, offset), behavior: "smooth" });
-  }, []);
-
-  const handleTranscriptScroll = useCallback(() => {
-    const container = chatScrollRef.current;
-    if (!container) return;
-    const { scrollTop, scrollHeight, clientHeight } = container;
-    const maxScroll = Math.max(0, scrollHeight - clientHeight);
-    const ratio =
-      maxScroll > 4 ? Math.min(1, Math.max(0, scrollTop / maxScroll)) : 0;
-
-    if (scrollerThumbRef.current) {
-      scrollerThumbRef.current.style.top = `${
-        ratio * (100 - thumbPctRef.current)
-      }%`;
-    }
-
-    if (scrollRafRef.current !== null) return;
-    scrollRafRef.current = window.requestAnimationFrame(() => {
-      scrollRafRef.current = null;
-      const elContainer = chatScrollRef.current;
-      if (!elContainer) return;
-      const max = Math.max(
-        0,
-        elContainer.scrollHeight - elContainer.clientHeight
-      );
-      const nextRatio =
-        max > 4 ? Math.min(1, Math.max(0, elContainer.scrollTop / max)) : 0;
-
-      setScrollMetrics((prev) =>
-        Math.abs(prev.ratio - nextRatio) < 0.0005
-          ? prev
-          : { ...prev, ratio: nextRatio }
-      );
-
-      if (!caseDetail?.turns?.length) return;
-      const containerTop = elContainer.getBoundingClientRect().top;
-      let closestTurn = caseDetail.turns[0].turn;
-      let minDist = Infinity;
-      for (const t of caseDetail.turns) {
-        const el = turnRefs.current[t.turn];
-        if (!el) continue;
-        const dist = Math.abs(el.getBoundingClientRect().top - containerTop - 20);
-        if (dist < minDist) {
-          minDist = dist;
-          closestTurn = t.turn;
-        }
-      }
-      setActiveTranscriptTurn(closestTurn);
+    const reducedMotion =
+      typeof window !== "undefined" &&
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    container.scrollTo({
+      top: Math.max(0, offset),
+      behavior: reducedMotion ? "auto" : "smooth",
     });
-  }, [caseDetail]);
 
-  const scrollFromClientY = useCallback((clientY: number) => {
-    const container = chatScrollRef.current;
-    const track = scrollerTrackRef.current;
-    if (!container || !track) return;
-    const rect = track.getBoundingClientRect();
-    if (rect.height <= 0) return;
-    const thumbHeight = rect.height * (thumbPctRef.current / 100);
-    const usableTravel = Math.max(1, rect.height - thumbHeight);
-    const desiredTop = clientY - rect.top - dragGrabOffsetRef.current;
-    const pct = Math.min(1, Math.max(0, desiredTop / usableTravel));
-    const maxScroll = Math.max(0, container.scrollHeight - container.clientHeight);
-    container.scrollTop = pct * maxScroll;
-    if (scrollerThumbRef.current) {
-      scrollerThumbRef.current.style.top = `${
-        pct * (100 - thumbPctRef.current)
-      }%`;
+    if (highlightTimerRef.current) {
+      clearTimeout(highlightTimerRef.current);
     }
+    setHighlightedTurn(null);
+    requestAnimationFrame(() => {
+      setHighlightedTurn(turnNum);
+      highlightTimerRef.current = setTimeout(() => {
+        setHighlightedTurn((cur) => (cur === turnNum ? null : cur));
+      }, 950);
+    });
   }, []);
-
-  useEffect(() => {
-    if (!isDraggingScroller) return;
-    const onMove = (e: MouseEvent) => scrollFromClientY(e.clientY);
-    const onUp = () => setIsDraggingScroller(false);
-    window.addEventListener("mousemove", onMove, { passive: true });
-    window.addEventListener("mouseup", onUp);
-    return () => {
-      window.removeEventListener("mousemove", onMove);
-      window.removeEventListener("mouseup", onUp);
-    };
-  }, [isDraggingScroller, scrollFromClientY]);
 
   // Debounce case search
   useEffect(() => {
@@ -842,29 +707,6 @@ export function EvalDashboard({
     () => activeIteration?.turns ?? caseDetail?.turns ?? [],
     [activeIteration, caseDetail]
   );
-
-  const positionedScrollerTurns = useMemo(() => {
-    const rowHeight = 20;
-    const height = scrollMetrics.containerHeight;
-    if (height <= 0) {
-      return visibleTurns.map((turn, idx) => ({
-        turn,
-        ratio: visibleTurns.length > 1 ? idx / visibleTurns.length : 0.04,
-        topPx: idx * (rowHeight + 4) + 8,
-      }));
-    }
-    const maxTop = Math.max(4, height - rowHeight - 4);
-    let minNextTop = 4;
-    return visibleTurns.map((turn, idx) => {
-      const ratio =
-        scrollMetrics.turnRatios[turn.turn] ??
-        (visibleTurns.length > 0 ? idx / visibleTurns.length : 0);
-      const rawTop = ratio * height;
-      const topPx = Math.min(maxTop, Math.max(minNextTop, rawTop));
-      minNextTop = topPx + rowHeight + 2;
-      return { turn, ratio, topPx };
-    });
-  }, [visibleTurns, scrollMetrics.containerHeight, scrollMetrics.turnRatios]);
 
   const anyExpectationExpanded = useMemo(
     () => visibleTurns.some((t) => Boolean(expandedTurns[t.turn])),
@@ -2167,11 +2009,10 @@ export function EvalDashboard({
                 </div>
 
                 <div className="group/transcript relative min-h-0 overflow-hidden">
-                  {/* Scrollable Chat Transcript (native scrollbar hidden in favor of hover-only custom scroller) */}
+                  {/* Scrollable Chat Transcript (native scrollbar hidden on fine-pointer desktop in favor of proximity turn scroller) */}
                   <div
                     ref={chatScrollRef}
-                    onScroll={handleTranscriptScroll}
-                    className="scrollbar-none max-h-[calc(100vh-20rem)] min-w-0 space-y-4 overflow-y-auto bg-bea-canvas/40 p-5"
+                    className="bea-scrollbar-desktop max-h-[calc(100vh-20rem)] min-w-0 space-y-4 overflow-y-auto bg-bea-canvas/40 p-5"
                   >
                     {visibleTurns.map((turn) => {
                       const turnReview = turn.eval_review || turn.uat_review;
@@ -2182,6 +2023,7 @@ export function EvalDashboard({
                       return (
                         <div
                           key={turn.turn}
+                          data-transcript-turn={turn.turn}
                           ref={(el) => {
                             turnRefs.current[turn.turn] = el;
                           }}
@@ -2189,7 +2031,13 @@ export function EvalDashboard({
                         >
                           {/* User Question Bubble (Right-aligned) */}
                           <div className="flex justify-end">
-                            <div className="w-full max-w-[85%] rounded-2xl rounded-tr-xs border border-bea-border bg-bea-card px-4 py-3 shadow-xs">
+                            <div
+                              className={`w-full max-w-[85%] rounded-2xl rounded-tr-xs border border-bea-border bg-bea-card px-4 py-3 shadow-xs transition-shadow ${
+                                highlightedTurn === turn.turn
+                                  ? "bea-turn-jump-flash"
+                                  : ""
+                              }`}
+                            >
                               <div className="mb-1.5 flex items-center justify-between gap-3">
                                 <div className="flex items-center gap-1.5 text-xs font-semibold text-bea-text-secondary">
                                   <User className="size-3.5 shrink-0 text-solar-red" />
@@ -2396,107 +2244,14 @@ export function EvalDashboard({
                     })}
                   </div>
 
-                  {/* Hover-only Transparent Custom Scroller + Position-Aligned Turn Markers */}
-                  <nav
-                    aria-label="Turn navigation scrollbar"
-                    className={`pointer-events-none absolute top-0 right-1.5 bottom-0 z-20 flex items-stretch gap-1.5 transition-opacity duration-150 ${
-                      isDraggingScroller
-                        ? "opacity-100"
-                        : "opacity-0 group-hover/transcript:opacity-100"
-                    }`}
-                  >
-                    <div className="relative h-full w-32">
-                      {positionedScrollerTurns.map(({ turn, topPx }) => {
-                        const rev = turn.eval_review || turn.uat_review;
-                        const st = (rev?.status || "PENDING").toUpperCase();
-                        const isActive = activeTranscriptTurn === turn.turn;
-                        return (
-                          <button
-                            key={turn.turn}
-                            type="button"
-                            onClick={() => scrollToTurn(turn.turn)}
-                            style={{ top: `${topPx}px` }}
-                            title={turn.question}
-                            className={`absolute right-0 flex h-5 max-w-full cursor-pointer items-center justify-end gap-1.5 rounded px-1.5 text-right transition ${
-                              isDraggingScroller
-                                ? "pointer-events-auto"
-                                : "pointer-events-none group-hover/transcript:pointer-events-auto"
-                            } ${
-                              isActive
-                                ? "font-semibold text-bea-text-strong"
-                                : "text-bea-text-secondary hover:bg-bea-canvas/85 hover:text-bea-text-strong"
-                            }`}
-                          >
-                            <span className="truncate text-[11px] leading-none">
-                              {turn.question}
-                            </span>
-                            <span
-                              className={`size-1.5 shrink-0 rounded-full ${getStatusDotClass(
-                                st
-                              )}`}
-                            />
-                          </button>
-                        );
-                      })}
-                    </div>
-
-                    {/* Draggable Custom Vertical Track */}
-                    {scrollMetrics.scrollable && (
-                      <div
-                        ref={scrollerTrackRef}
-                        onMouseDown={(e) => {
-                          e.preventDefault();
-                          const thumb = scrollerThumbRef.current;
-                          const track = scrollerTrackRef.current;
-                          if (thumb && thumb.contains(e.target as Node)) {
-                            dragGrabOffsetRef.current =
-                              e.clientY - thumb.getBoundingClientRect().top;
-                          } else if (track) {
-                            const trackHeight =
-                              track.getBoundingClientRect().height;
-                            dragGrabOffsetRef.current =
-                              (trackHeight * (thumbPctRef.current / 100)) / 2;
-                            scrollFromClientY(e.clientY);
-                          }
-                          setIsDraggingScroller(true);
-                        }}
-                        className={`relative my-1.5 w-1.5 shrink-0 cursor-pointer rounded-full bg-bea-border/45 before:absolute before:-inset-x-1.5 before:inset-y-0 before:content-[''] ${
-                          isDraggingScroller
-                            ? "pointer-events-auto"
-                            : "pointer-events-none group-hover/transcript:pointer-events-auto"
-                        }`}
-                        title="Drag or click to scroll transcript"
-                      >
-                        {positionedScrollerTurns.map(({ turn, ratio }) => {
-                          const rev = turn.eval_review || turn.uat_review;
-                          const st = (rev?.status || "PENDING").toUpperCase();
-                          return (
-                            <span
-                              key={turn.turn}
-                              style={{ top: `${ratio * 100}%` }}
-                              className={`pointer-events-none absolute right-0 left-0 h-0.5 rounded-full opacity-75 ${getStatusDotClass(
-                                st
-                              )}`}
-                            />
-                          );
-                        })}
-                        <div
-                          ref={scrollerThumbRef}
-                          className={`absolute right-0 left-0 rounded-full transition-colors ${
-                            isDraggingScroller
-                              ? "bg-solar-red"
-                              : "bg-bea-text-secondary/60 hover:bg-solar-red"
-                          }`}
-                          style={{
-                            height: `${scrollMetrics.thumbPct}%`,
-                            top: `${
-                              scrollMetrics.ratio * (100 - scrollMetrics.thumbPct)
-                            }%`,
-                          }}
-                        />
-                      </div>
-                    )}
-                  </nav>
+                  {/* Proximity-reveal cursor-windowed turn scroller */}
+                  <TranscriptTurnScroller
+                    scrollContainerRef={chatScrollRef}
+                    turns={visibleTurns}
+                    caseKey={`${caseDetail.id}:${activeIteration?.run_index ?? "latest"}`}
+                    expandedTurns={expandedTurns}
+                    onScrollToTurn={scrollToTurn}
+                  />
                 </div>
               </div>
             </div>
