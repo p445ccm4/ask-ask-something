@@ -16,7 +16,7 @@ export type {
   WorkbenchNotificationControl,
   WorkspaceFileItem,
 } from "@ag-workbench/types";
-export type { BrowserIconStatus } from "@ag-workbench/index";
+export type { BrowserIconStatus } from "@ag-workbench/utils/browserStatusIcon";
 
 export type EnvName = "sbx" | "dev" | "uat" | "prod";
 export const ENV_ORDER: EnvName[] = ["sbx", "dev", "uat", "prod"];
