@@ -185,6 +185,7 @@ export function EvalDashboard({
   const turnRefs = useRef<Record<number, HTMLDivElement | null>>({});
   const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [highlightedTurn, setHighlightedTurn] = useState<number | null>(null);
+  const [highlightedMsgKey, setHighlightedMsgKey] = useState<string | null>(null);
 
   // Sidebar & filter state
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
@@ -317,6 +318,7 @@ export function EvalDashboard({
   useEffect(() => {
     setExpandedTurns({});
     setHighlightedTurn(null);
+    setHighlightedMsgKey(null);
     turnRefs.current = {};
     if (chatScrollRef.current) {
       chatScrollRef.current.scrollTop = 0;
@@ -331,9 +333,12 @@ export function EvalDashboard({
     };
   }, []);
 
-  const scrollToTurn = useCallback((turnNum: number) => {
+  const scrollToTurn = useCallback((turnNum: number, msgKey?: string) => {
     const container = chatScrollRef.current;
-    const target = turnRefs.current[turnNum];
+    const msgTarget = msgKey
+      ? container?.querySelector<HTMLElement>(`[data-transcript-msg="${msgKey}"]`)
+      : null;
+    const target = msgTarget ?? turnRefs.current[turnNum];
     if (!container || !target) return;
     const containerRect = container.getBoundingClientRect();
     const targetRect = target.getBoundingClientRect();
@@ -350,11 +355,19 @@ export function EvalDashboard({
       clearTimeout(highlightTimerRef.current);
     }
     setHighlightedTurn(null);
+    setHighlightedMsgKey(null);
     requestAnimationFrame(() => {
-      setHighlightedTurn(turnNum);
-      highlightTimerRef.current = setTimeout(() => {
-        setHighlightedTurn((cur) => (cur === turnNum ? null : cur));
-      }, 950);
+      if (msgKey) {
+        setHighlightedMsgKey(msgKey);
+        highlightTimerRef.current = setTimeout(() => {
+          setHighlightedMsgKey((cur) => (cur === msgKey ? null : cur));
+        }, 950);
+      } else {
+        setHighlightedTurn(turnNum);
+        highlightTimerRef.current = setTimeout(() => {
+          setHighlightedTurn((cur) => (cur === turnNum ? null : cur));
+        }, 950);
+      }
     });
   }, []);
 
@@ -2032,8 +2045,10 @@ export function EvalDashboard({
                           {/* User Question Bubble (Right-aligned) */}
                           <div className="flex justify-end">
                             <div
+                              data-transcript-msg={`${turn.turn}-u`}
                               className={`w-full max-w-[85%] rounded-2xl rounded-tr-xs border border-bea-border bg-bea-card px-4 py-3 shadow-xs transition-shadow ${
-                                highlightedTurn === turn.turn
+                                highlightedTurn === turn.turn ||
+                                highlightedMsgKey === `${turn.turn}-u`
                                   ? "bea-turn-jump-flash"
                                   : ""
                               }`}
@@ -2072,6 +2087,7 @@ export function EvalDashboard({
                           {/* Assistant Answer Bubble (Left-aligned, status hinted via color, clickable to open expectations) */}
                           <div className="flex flex-col items-start gap-2">
                             <div
+                              data-transcript-msg={`${turn.turn}-a`}
                               role="button"
                               tabIndex={0}
                               aria-expanded={isTurnExpanded}
@@ -2094,7 +2110,11 @@ export function EvalDashboard({
                               } expectations`}
                               className={`w-full max-w-[92%] cursor-pointer space-y-2.5 rounded-2xl rounded-tl-xs border px-4 py-3 shadow-xs transition hover:shadow-sm ${getBubbleToneClass(
                                 turnStatus
-                              )}`}
+                              )} ${
+                                highlightedMsgKey === `${turn.turn}-a`
+                                  ? "bea-turn-jump-flash"
+                                  : ""
+                              }`}
                             >
                               <div className="flex items-center justify-between gap-2 text-xs font-semibold text-bea-text-secondary">
                                 <div className="flex items-center gap-2">
