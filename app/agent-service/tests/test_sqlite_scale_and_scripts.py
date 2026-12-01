@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import threading
@@ -13,6 +14,19 @@ from pathlib import Path
 from ask_workbench.ask_workbench_db import AskWorkbenchDB
 from ask_workbench.eval_service import EvalRunRequest, EvalService
 from ask_workbench.workspaces import ProjectRegistry
+
+_AGENT_SRC = Path(__file__).resolve().parents[1] / "src"
+_AG_WORKBENCH_SRC = Path(__file__).resolve().parents[2] / "vendor" / "antigravity-workbench" / "backend" / "src"
+
+
+def _cli_subprocess_env() -> dict[str, str]:
+    env = os.environ.copy()
+    py_paths = [str(_AGENT_SRC), str(_AG_WORKBENCH_SRC)]
+    existing = env.get("PYTHONPATH", "")
+    if existing:
+        py_paths.append(existing)
+    env["PYTHONPATH"] = os.pathsep.join(py_paths)
+    return env
 
 
 def _make_workbook(path: Path) -> None:
@@ -112,6 +126,8 @@ def test_eval_cli_modules_db_mode_import_multi_run_replay_and_export(tmp_path: P
     xlsx_in = tmp_path / "cases.xlsx"
     _make_workbook(xlsx_in)
 
+    cli_env = _cli_subprocess_env()
+
     # 1. Import .xlsx directly into SQLite DB via migrated ask_workbench.xlsx_codec
     subprocess.run(
         [
@@ -130,6 +146,7 @@ def test_eval_cli_modules_db_mode_import_multi_run_replay_and_export(tmp_path: P
             "CLI Imported Suite",
             "--group-blank-id",
         ],
+        env=cli_env,
         check=True,
     )
 
@@ -206,6 +223,7 @@ def test_eval_cli_modules_db_mode_import_multi_run_replay_and_export(tmp_path: P
                 "--no-eval",
             ],
             cwd=str(repo),
+            env=cli_env,
             check=True,
         )
 
@@ -235,6 +253,7 @@ def test_eval_cli_modules_db_mode_import_multi_run_replay_and_export(tmp_path: P
                 "--no-eval",
             ],
             cwd=str(repo),
+            env=cli_env,
             check=True,
         )
         assert len(seen_questions) == 1  # Only Turn 2 hit the HTTP server; Turn 1 replayed from DB
@@ -261,6 +280,7 @@ def test_eval_cli_modules_db_mode_import_multi_run_replay_and_export(tmp_path: P
                 "-o",
                 str(out_xlsx),
             ],
+            env=cli_env,
             check=True,
         )
         subprocess.run(
@@ -278,6 +298,7 @@ def test_eval_cli_modules_db_mode_import_multi_run_replay_and_export(tmp_path: P
                 "-o",
                 str(out_csv),
             ],
+            env=cli_env,
             check=True,
         )
         assert out_xlsx.is_file()
@@ -367,4 +388,105 @@ def test_query_cases_multi_status_filter(tmp_path: Path) -> None:
         "C_PENDING",
         "C_PENDING_REV",
     ]
+
+
+def test_upsert_suite_rejects_cross_project_and_cross_env_overwrite(tmp_path: Path) -> None:
+    import pytest
+
+    db = AskWorkbenchDB(tmp_path / "isolation.db")
+    repo_a_dev = tmp_path / "a-dev"
+    repo_a_uat = tmp_path / "a-uat"
+    repo_b_dev = tmp_path / "b-dev"
+    for d in (repo_a_dev, repo_a_uat, repo_b_dev):
+        d.mkdir()
+
+    proj_a = db.create_project("ProjectA", {"dev": str(repo_a_dev), "uat": str(repo_a_uat)}, project_id="proj-a")
+    proj_b = db.create_project("ProjectB", {"dev": str(repo_b_dev)}, project_id="proj-b")
+
+    suite_a = db.upsert_suite(proj_a["id"], "dev", "Alpha Suite", description="orig")
+
+    with pytest.raises(ValueError, match="belongs to project"):
+        db.upsert_suite(proj_b["id"], "dev", "Hijacked", suite_id=suite_a["id"], description="pwned")
+
+    with pytest.raises(ValueError, match="belongs to project"):
+        db.upsert_suite(proj_a["id"], "uat", "CrossEnv", suite_id=suite_a["id"], description="moved")
+
+    preserved = db.get_suite(suite_a["id"])
+    assert preserved["project_id"] == proj_a["id"]
+    assert preserved["env"] == "dev"
+    assert preserved["name"] == "Alpha Suite"
+    assert preserved["description"] == "orig"
+
+    updated = db.upsert_suite(proj_a["id"], "dev", "Alpha Updated", suite_id=suite_a["id"])
+    assert updated["name"] == "Alpha Updated"
+
+
+def test_export_records_to_csv_neutralizes_formula_injection(tmp_path: Path) -> None:
+    import csv
+    from ask_workbench.xlsx_codec import export_records_to_csv
+
+    out_csv = tmp_path / "safe.csv"
+    records = [
+        {
+            "id": "=ID_INJECT",
+            "run_index": 2,
+            "turns": [
+                {
+                    "turn": 1,
+                    "question": "+1+1",
+                    "raw_response": {
+                        "text": "-2+3",
+                        "sources": ["@SUM(A1:A2)"],
+                    },
+                    "eval_review": {
+                        "status": "PASS",
+                        "score": 0.75,
+                        "behavior_check": "\t=cmd|' /C calc'!A0",
+                        "answer_check": "\r+cmd|calc",
+                        "comment": '  =HYPERLINK("http://evil.example","click")',
+                    },
+                },
+                {
+                    "turn": 2,
+                    "question": "Normal question?",
+                    "raw_response": {"text": "Normal answer", "sources": ["doc.pdf"]},
+                    "eval_review": {
+                        "status": "PASS",
+                        "score": 1.0,
+                        "behavior_check": "OK",
+                        "answer_check": "OK",
+                        "comment": "Looks good",
+                    },
+                },
+            ],
+        }
+    ]
+
+    count = export_records_to_csv(records, out_csv)
+    assert count == 2
+
+    with open(out_csv, "r", encoding="utf-8-sig", newline="") as f:
+        rows = list(csv.reader(f))
+
+    assert len(rows) == 3
+    r1 = rows[1]
+    assert r1[0] == "'=ID_INJECT"
+    assert r1[1] == "2"
+    assert r1[2] == "1"
+    assert r1[3] == "'+1+1"
+    assert r1[4] == "'-2+3"
+    assert r1[5] == "'@SUM(A1:A2)"
+    assert r1[6] == "PASS"
+    assert r1[7] == "0.75"
+    assert r1[8] == "'\t=cmd|' /C calc'!A0"
+    assert r1[9] == "'\r+cmd|calc"
+    assert r1[10] == '\'  =HYPERLINK("http://evil.example","click")'
+
+    r2 = rows[2]
+    assert r2[3] == "Normal question?"
+    assert r2[4] == "Normal answer"
+    assert r2[5] == "doc.pdf"
+    assert r2[7] == "1.0"
+    assert r2[10] == "Looks good"
+
 

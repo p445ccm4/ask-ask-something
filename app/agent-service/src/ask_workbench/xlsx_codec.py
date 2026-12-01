@@ -475,6 +475,24 @@ def update_xlsx_from_records(
     return chosen_sheet, updated_rows
 
 
+_CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+
+
+def _sanitize_csv_cell(value: Any) -> Any:
+    """Neutralize spreadsheet formula injection payloads in CSV text cells."""
+    if value is None:
+        return ""
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return value
+    text = str(value)
+    if not text:
+        return text
+    stripped = text.lstrip(" \t\r\n")
+    if text[0] in _CSV_FORMULA_PREFIXES or (stripped and stripped[0] in _CSV_FORMULA_PREFIXES):
+        return f"'{text}"
+    return text
+
+
 def export_records_to_csv(results_data: list[dict[str, Any]], output_path: Path) -> int:
     """Export canonical eval results list (single-run or multi-run iterations) to UTF-8-BOM CSV."""
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -522,7 +540,7 @@ def export_records_to_csv(results_data: list[dict[str, Any]], output_path: Path)
                         rev.get("comment", ""),
                     ]
                 )
-                writer.writerow(row)
+                writer.writerow([_sanitize_csv_cell(cell) for cell in row])
                 row_count += 1
     return row_count
 
