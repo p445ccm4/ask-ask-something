@@ -4,12 +4,16 @@ import React, { useMemo } from "react";
 import { Maximize2, Minimize2, Minus } from "lucide-react";
 import {
   AgentWorkbench,
-  deriveBrowserIconStatus,
   type AgentWorkbenchProps,
+} from "@ag-workbench/components/AgentWorkbench";
+import type {
+  ConversationSummary,
+  SessionRuntimeState,
+} from "@ag-workbench/types";
+import {
+  deriveBrowserIconStatus,
   type BrowserIconStatus,
-  type ConversationSummary,
-  type SessionRuntimeState,
-} from "@ag-workbench/index";
+} from "@ag-workbench/utils/browserStatusIcon";
 import type { ProjectSummary } from "@/lib/types";
 
 export type WidgetSize = "compact" | "expanded";

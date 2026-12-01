@@ -5,7 +5,7 @@ import { FolderCog, FolderPlus, Trash2, X } from "lucide-react";
 import {
   FolderBrowser,
   type BrowseFolderItem,
-} from "@ag-workbench/index";
+} from "@ag-workbench/components/FolderBrowser";
 import { apiUrl } from "@/lib/basePath";
 import { ENV_LABELS, ENV_ORDER, type EnvName, type ProjectSummary } from "@/lib/types";
 

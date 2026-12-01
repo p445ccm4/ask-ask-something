@@ -1,6 +1,13 @@
 "use client";
 
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, {
+  Suspense,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import {
   Activity,
   AlertTriangle,
@@ -35,7 +42,6 @@ import {
   Wrench,
   X,
 } from "lucide-react";
-import { MarkdownContent } from "@ag-workbench/index";
 import {
   CurrentSessionStreamButton,
   EvalLogViewer,
@@ -51,6 +57,12 @@ import type {
   EvalRunCompareResult,
   EvalRunRecord,
 } from "@/lib/types";
+
+const MarkdownContent = React.lazy(() =>
+  import("@ag-workbench/components/MarkdownContent").then((m) => ({
+    default: m.MarkdownContent,
+  }))
+);
 
 interface EvalDashboardProps {
   projectId: string;
@@ -2160,9 +2172,17 @@ export function EvalDashboard({
 
                               <div className="prose-bea text-sm">
                                 {turn.raw_response?.text ? (
-                                  <MarkdownContent
-                                    content={turn.raw_response.text}
-                                  />
+                                  <Suspense
+                                    fallback={
+                                      <div className="whitespace-pre-wrap leading-relaxed text-bea-text-primary">
+                                        {turn.raw_response.text}
+                                      </div>
+                                    }
+                                  >
+                                    <MarkdownContent
+                                      content={turn.raw_response.text}
+                                    />
+                                  </Suspense>
                                 ) : (
                                   <span className="text-xs italic text-bea-text-secondary">
                                     Not evaluated yet

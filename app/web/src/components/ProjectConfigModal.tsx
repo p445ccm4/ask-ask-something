@@ -13,7 +13,7 @@ import {
 import {
   FolderBrowser,
   type BrowseFolderItem,
-} from "@ag-workbench/index";
+} from "@ag-workbench/components/FolderBrowser";
 import { apiUrl } from "@/lib/basePath";
 import {
   ENV_LABELS,

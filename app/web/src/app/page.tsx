@@ -2,14 +2,13 @@
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import dynamic from "next/dynamic";
+import { AuthLoginModal } from "@ag-workbench/components/AuthLoginModal";
+import { useAgentWorkbench } from "@ag-workbench/hooks/useAgentWorkbench";
+import type { ToolSummarizer, WorkbenchTheme } from "@ag-workbench/types";
 import {
-  AuthLoginModal,
   deriveBrowserIconStatus,
-  useAgentWorkbench,
   type BrowserIconStatus,
-  type ToolSummarizer,
-  type WorkbenchTheme,
-} from "@ag-workbench/index";
+} from "@ag-workbench/utils/browserStatusIcon";
 import type { WidgetSize } from "@/components/AgentWidget";
 import { EvalDashboard } from "@/components/EvalDashboard";
 import { HeaderBar } from "@/components/HeaderBar";
