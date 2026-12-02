@@ -77,9 +77,11 @@ Google Cloud Workbench proxies ports via `jupyter-server-proxy` under `/proxy/ab
    - **First-time clone from GCS** (includes the `app/vendor/antigravity-workbench` submodule):
      ```bash
      cd /home/jupyter
-     git clone -o gcs -c protocol.gcs.allow=always --recurse-submodules \
-       gcs://bkt-vertexai-instance-code-gcp-prj-genai-sbx/michael-chan-genai/git/ask-ask-something
+     git clone -o gcs gcs://bkt-vertexai-instance-code-gcp-prj-genai-sbx/michael-chan-genai/git/ask-ask-something
+     cd ask-ask-something
+     git -c protocol.gcs.allow=always submodule update --init --recursive
      ```
+     *(If you already ran `git config --global protocol.gcs.allow always`, you can combine this into `git clone -o gcs --recurse-submodules gcs://bkt-vertexai-instance-code-gcp-prj-genai-sbx/michael-chan-genai/git/ask-ask-something`.)*
    - **Or add `gcs` to an existing checkout** and set it as the default remote:
      ```bash
      cd /home/jupyter/ask-ask-something
@@ -155,8 +157,9 @@ git config --global protocol.gcs.allow always
 
 - **Fresh clone from GCS**:
   ```bash
-  git clone -o gcs -c protocol.gcs.allow=always --recurse-submodules \
-    gcs://bkt-vertexai-instance-code-gcp-prj-genai-sbx/michael-chan-genai/git/ask-ask-something
+  git clone -o gcs gcs://bkt-vertexai-instance-code-gcp-prj-genai-sbx/michael-chan-genai/git/ask-ask-something
+  cd ask-ask-something
+  git -c protocol.gcs.allow=always submodule update --init --recursive
   ```
 - **Existing checkout**:
   ```bash
