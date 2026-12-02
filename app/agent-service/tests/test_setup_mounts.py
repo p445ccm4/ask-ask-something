@@ -197,6 +197,7 @@ def _build_env(home: Path, fake_bin: Path, site_dir: Path, extra: dict[str, str]
         "PATH": f"{fake_bin}:{python_dir}:/usr/bin:/bin",
         "PYTHONPATH": str(site_dir),
         "ASK_USE_TMP_MOUNTS": "false",
+        "AG_MICROMAMBA_BIN": "",
     }
     if extra:
         env.update(extra)
