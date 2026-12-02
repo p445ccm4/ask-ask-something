@@ -56,6 +56,8 @@ Mean Score: 95.5% (±1.8%) | Pass@5: 100.0% (11/11) | Pass^5: 90.9% (10/11) | Fl
 #### 方式一：啟動完整 AskAsk* Workbench（推薦）
 參考 [`app/README.md`](app/README.md)，喺 repo 根目錄執行 `./app/dev.sh`（或 `./app/prod.sh`）啟動 FastAPI Backend 同 Next.js Web UI，即可喺瀏覽器使用完整 Eval 儀表板、N-Run 穩定度測試、歷史快照比較同 AI Maintainer。
 
+*(Google Cloud Workbench / VPC-SC 離線環境可透過 `gcs` Git remote + `git-gcs` clone 同同步，詳見 [`app/README.md`](app/README.md#running-on-google-cloud-workbench-standard--vpc-sc--offline)。)*
+
 #### 方式二：作為 Agent Skill 安裝（`npx skills` / `git clone` / 離線 ZIP）
 支援 Antigravity、Gemini CLI、Claude Code、Cursor 同 Codex（將統一規範嘅 Eval 工作流概念注入任何 AI Coding Agent）：
 ```bash
@@ -63,7 +65,11 @@ npx skills add git@github.com:p445ccm4/ask-ask-something.git
 ```
 或者直接 `git clone` 當 Antigravity Plugin：
 ```bash
+# GitHub：
 git clone git@github.com:p445ccm4/ask-ask-something.git ~/.gemini/config/plugins/ask-ask-something
+
+# Google Cloud Workbench / VPC-SC（透過 git-gcs）：
+git clone -o gcs gcs://bkt-vertexai-instance-code-gcp-prj-genai-sbx/michael-chan-genai/git/ask-ask-something ~/.gemini/config/plugins/ask-ask-something
 ```
 *(離線環境可於 GitHub 下載 ZIP 後解壓至 `~/.gemini/config/plugins/ask-ask-something` 或複製 `skills/ask-ask-something/` 到 `~/.agents/skills/ask-ask-something/`。)*
 
@@ -126,6 +132,8 @@ Mean Score: 95.5% (±1.8%) | Pass@5: 100.0% (11/11) | Pass^5: 90.9% (10/11) | Fl
 #### Option 1: Launch the Full AskAsk* Workbench (Recommended)
 See [`app/README.md`](app/README.md) and run `./app/dev.sh` (or `./app/prod.sh`) from the repo root to start the FastAPI backend and Next.js Web UI.
 
+*(For Google Cloud Workbench / VPC-SC environments, clone and sync via the `gcs` Git remote with `git-gcs` — see [`app/README.md`](app/README.md#running-on-google-cloud-workbench-standard--vpc-sc--offline).)*
+
 #### Option 2: Install the Conceptual Skill (`npx skills` / `git clone` / ZIP)
 Works with Antigravity, Gemini CLI, Claude Code, Cursor, and Codex:
 ```bash
@@ -133,7 +141,11 @@ npx skills add git@github.com:p445ccm4/ask-ask-something.git
 ```
 Or install as an Antigravity Plugin:
 ```bash
+# GitHub:
 git clone git@github.com:p445ccm4/ask-ask-something.git ~/.gemini/config/plugins/ask-ask-something
+
+# Google Cloud Workbench / VPC-SC (via git-gcs):
+git clone -o gcs gcs://bkt-vertexai-instance-code-gcp-prj-genai-sbx/michael-chan-genai/git/ask-ask-something ~/.gemini/config/plugins/ask-ask-something
 ```
 *(Offline ZIP users: download from GitHub and extract into `~/.gemini/config/plugins/ask-ask-something`, or copy `skills/ask-ask-something/` into `~/.agents/skills/ask-ask-something/`.)*
 

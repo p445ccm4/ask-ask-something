@@ -4,7 +4,7 @@ Web UI and Antigravity SDK backend living alongside the `ask-ask-something` plug
 
 ## Architecture
 
-- **`app/vendor/antigravity-workbench/`** (Git submodule: `p445ccm4/antigravity-workbench`):
+- **`app/vendor/antigravity-workbench/`** (Git submodule, relative URL `../antigravity-workbench`):
   - Provides the reusable `ag-workbench` Python package (`ApprovalBroker`, `AuthLoginManager`, SQLite WAL `ConversationStore`, `ActiveTurnRegistry`, `WorkspaceLockRegistry`, `create_workbench_router` with multi-root `WorkspaceContext.extra_paths` support, slash commands & skill discovery, execution policies) and React UI components (`AgentWorkbench`, `AuthLoginModal`, `ApprovalCard`, `ExecutionModeToggle`, `MarkdownContent`, `useAgentWorkbench`, `backendClient`).
 - **`app/agent-service/`** (FastAPI + `google-antigravity`, port `8000`):
   - **SQLite SSOT & Core Eval Engine**:
@@ -22,7 +22,7 @@ Web UI and Antigravity SDK backend living alongside the `ask-ask-something` plug
 
 ## First-Time Setup on Cloud Shell
 
-If you just cloned this repository, ensure the submodule is initialized (`git submodule update --init --recursive`) and complete these one-time steps before running Eval suites or using the Maintainer Agent:
+If you just cloned this repository, ensure the submodule is initialized (`git -c protocol.gcs.allow=always submodule update --init --recursive`) and complete these one-time steps before running Eval suites or using the Maintainer Agent:
 
 1. **Verify prerequisites** (`uv`, Node.js/`npm`, and `gcloud` CLI):
    ```bash
@@ -66,6 +66,136 @@ If you just cloned this repository, ensure the submodule is initialized (`git su
      - **Cloud Run (`gcloud-id-token`):** Your `gcloud` user must have `roles/run.invoker` on the target Cloud Run service.
      - **Bearer / Header auth (`bearer-env` / `header-env`):** Export the required token env var (e.g. `export BEARER_TOKEN=...`) in the shell before launching `./app/dev.sh`.
      - **Private / intranet URLs:** Public Cloud Shell cannot reach private `10.x.x.x` intranet endpoints; run from a host with network access or point the Eval Suite endpoint at a reachable Cloud Run endpoint.
+
+## Running on Google Cloud Workbench (Standard & VPC-SC / Offline)
+
+Google Cloud Workbench proxies ports via `jupyter-server-proxy` under `/proxy/absolute/<port>/`, and typically provides ample local disk under `/home/jupyter`.
+
+1. **Use local ext4 disk (not GCSFuse)**:
+   Clone `ask-ask-something` onto local disk (for example `/home/jupyter/ask-ask-something`) using the `gcs` Git remote (requires [`git-gcs`](#install-git-gcs-prerequisite)):
+
+   - **First-time clone from GCS** (includes the `app/vendor/antigravity-workbench` submodule):
+     ```bash
+     cd /home/jupyter
+     git clone -o gcs -c protocol.gcs.allow=always --recurse-submodules \
+       gcs://bkt-vertexai-instance-code-gcp-prj-genai-sbx/michael-chan-genai/git/ask-ask-something
+     ```
+   - **Or add `gcs` to an existing checkout** and set it as the default remote:
+     ```bash
+     cd /home/jupyter/ask-ask-something
+     git remote add gcs gcs://bkt-vertexai-instance-code-gcp-prj-genai-sbx/michael-chan-genai/git/ask-ask-something
+     git fetch gcs
+     git branch --set-upstream-to=gcs/main main
+     git config remote.pushDefault gcs
+     git config checkout.defaultRemote gcs
+     git config --global protocol.gcs.allow always
+     git submodule sync --recursive
+     git submodule update --init --recursive
+     ```
+
+   Do **not** run directly from a GCSFuse mount — SQLite (`app/agent-service/.data/*.db`) and symlinks in `.venv` / `node_modules` can fail on FUSE.
+
+2. **Skip `/tmp` bind mounts automatically**:
+   When `CLOUD_SHELL` is unset and `$HOME` has `>= 8 GB` available, `app/setup_mounts.sh` automatically skips bind-mounting `$HOME/.cache`, `$HOME/.npm`, `.venv`, `node_modules`, and `.next` so existing local caches are preserved and `sudo mount --bind` is not needed. (Override with `ASK_USE_TMP_MOUNTS=true|false` if desired.)
+
+3. **Automatic VPC-SC / Artifact Registry setup for `uv` and `npm`**:
+   When running on Google Cloud Workbench (`IS_WORKBENCH_IMAGE=true`, `VERTEX_PRODUCT=WORKBENCH_INSTANCE`, `HOME=/home/jupyter`, `/opt/deeplearning`, or Jupyter markers), `app/setup_mounts.sh` sources `app/vendor/antigravity-workbench/scripts/artifact_registry.sh` to configure both Python (`uv`) and Node (`npm`) for Artifact Registry automatically:
+   - **Python (`uv`)**: Installs `uv`, `keyring`, and `keyrings.google-artifactregistry-auth` if missing and creates `~/.config/uv/uv.toml` pointing to `UV_DEFAULT_INDEX` / `UV_INDEX_URL`, `pip config`, or the default UAT Python remote repo (`https://asia-east2-python.pkg.dev/gcp-prj-dat-mtb-uat-00/gcp-python-remote-repo-uat/simple`). Note that `uv sync` rewrites `app/agent-service/uv.lock` to the Artifact Registry index URL on Workbench; if `uv sync` only changed registry URLs (without dependency version changes), run `git checkout -- app/agent-service/uv.lock` before pulling or committing.
+   - **Node (`npm`)**: Resolves the NPM registry from `NPM_REGISTRY` / `NPM_CONFIG_REGISTRY`, existing non-default `npm config get registry`, `gcloud artifacts repositories list --filter="format=NPM"`, or the default `https://asia-east2-npm.pkg.dev/gcp-prj-genai-sbx/npm-sbx/`, refreshes the short-lived `gcloud auth print-access-token` (`_authToken`), and temporarily rewrites `https://registry.npmjs.org` tarball URLs in `app/web/package-lock.json` during `npm install` (restoring both content and original mtime afterwards so `app/web/package-lock.json` stays clean in Git).
+
+   Override defaults if your project uses different repositories:
+   ```bash
+   NPM_REGISTRY=https://<REGION>-npm.pkg.dev/<PROJECT>/<NPM_REMOTE_REPO>/ \
+   UV_DEFAULT_INDEX=https://<REGION>-python.pkg.dev/<PROJECT>/<PYTHON_REMOTE_REPO>/simple \
+     ./app/setup_mounts.sh
+   ```
+
+4. **Start with `/proxy/absolute/<port>` (`NEXT_PUBLIC_BASE_PATH`)**:
+   `./app/dev.sh` and `./app/prod.sh` auto-detect Google Cloud Workbench and export:
+   ```bash
+   NEXT_PUBLIC_BASE_PATH=/proxy/absolute/3000
+   ```
+   Open in your browser:
+   ```text
+   https://<workbench-host>/proxy/absolute/3000/
+   ```
+   If you instead access the UI over an SSH tunnel at `/` (`ssh -L 3000:localhost:3000 ...`), override with an empty base path:
+   ```bash
+   NEXT_PUBLIC_BASE_PATH="" ./app/dev.sh
+   ```
+
+## Sync Code with the `gcs` Git Remote
+
+Use the `gcs` Git remote (`gcs://bkt-vertexai-instance-code-gcp-prj-genai-sbx/michael-chan-genai/git/ask-ask-something` via `git-remote-gcs`) so standard `git pull` and `git push` work directly in VPC-SC / offline Workbench environments. Because `.gitmodules` uses the relative path `../antigravity-workbench`, the `app/vendor/antigravity-workbench` submodule automatically resolves to `gcs://.../antigravity-workbench` when cloned or synced from `gcs` (and to GitHub when cloned from `origin`).
+
+### Install `git-gcs` (Prerequisite)
+
+Git delegates `gcs://` URLs to `git-remote-gcs`, provided by the `git-gcs` package:
+
+```bash
+# Recommended (isolated tool environment; uses uv's Artifact Registry config on Workbench):
+uv tool install git-gcs
+
+# Or install with pip:
+pip install --user git-gcs
+```
+
+Ensure `~/.local/bin` is on your `PATH` and allow the `gcs` transport for submodules:
+
+```bash
+export PATH="$HOME/.local/bin:$PATH"
+which git-remote-gcs
+git config --global protocol.gcs.allow always
+```
+
+* **GCS credentials**: On Google Cloud Workbench / GCE VMs, Application Default Credentials (ADC) use the attached service account automatically. On local machines, run `gcloud auth application-default login`.
+* **Troubleshooting**: Run `git-gcs doctor gcs://bkt-vertexai-instance-code-gcp-prj-genai-sbx/michael-chan-genai/git/ask-ask-something` to diagnose remote/GCS issues.
+
+### Configure `gcs` as the Default Remote
+
+- **Fresh clone from GCS**:
+  ```bash
+  git clone -o gcs -c protocol.gcs.allow=always --recurse-submodules \
+    gcs://bkt-vertexai-instance-code-gcp-prj-genai-sbx/michael-chan-genai/git/ask-ask-something
+  ```
+- **Existing checkout**:
+  ```bash
+  git remote add gcs gcs://bkt-vertexai-instance-code-gcp-prj-genai-sbx/michael-chan-genai/git/ask-ask-something
+  git fetch gcs
+  git branch --set-upstream-to=gcs/main main
+  git config remote.pushDefault gcs
+  git config checkout.defaultRemote gcs
+  git config --global protocol.gcs.allow always
+  git submodule sync --recursive
+  git submodule update --init --recursive
+  ```
+
+### Daily `git pull` / `git push`
+
+```bash
+git pull                                 # pull from gcs/main (default remote)
+git -c protocol.gcs.allow=always submodule update --init --recursive
+git push                                 # push to gcs/main (default remote)
+
+# On a machine with GitHub access, also sync with origin:
+git pull origin main
+git push origin main
+```
+
+### Post-Pull Dependency Sync & Restart
+
+After pulling updates, check `git diff --name-only ORIG_HEAD HEAD`:
+
+- **If `app/agent-service/pyproject.toml`, `app/agent-service/uv.lock`, `app/web/package.json`, or `app/web/package-lock.json` changed**:
+  ```bash
+  ./app/setup_mounts.sh --force-sync
+  ```
+  *(Workbench Artifact Registry note: `uv sync` rewrites `app/agent-service/uv.lock` to your Artifact Registry index URL on VPC-SC Workbench. If `uv sync` only changed registry URLs and no dependency versions changed, run `git checkout -- app/agent-service/uv.lock` so your working tree stays clean for future `git pull` runs. Meanwhile, `app/setup_mounts.sh` automatically restores `app/web/package-lock.json` after `npm install`.)*
+- **Restarting the app so changes take effect**:
+  - **Development mode**: restart `./app/dev.sh`
+  - **Production mode**:
+    - If UI files (`app/web/` or `app/vendor/antigravity-workbench/ui/`) changed: rebuild and restart with `./app/prod.sh`. Do **not** use `--no-build`.
+    - If only backend files changed: `./app/prod.sh --no-build` is safe and skips `npm run build`.
 
 ## Running Tests
 

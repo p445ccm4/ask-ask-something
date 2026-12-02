@@ -5,8 +5,9 @@
 1. **Initialize the submodule in new worktrees:**
    - `app/vendor/antigravity-workbench` is a git submodule; `git worktree add` leaves it empty. Inside `.worktrees/<name>`, run:
      ```bash
-     git submodule update --init --recursive
+     git -c protocol.gcs.allow=always submodule update --init --recursive
      ```
+     *(Works for both `origin` and `gcs` remotes; on `gcs`-configured machines you can also set `git config --global protocol.gcs.allow always` once.)*
 2. **Always bind-mount before installing dependencies or building:**
    - Never run `npm install`, `npm ci`, `next build`, or `uv sync` in a new checkout or `.worktrees/<name>` before setting up `/tmp` bind mounts.
    - From the checkout or worktree root, run:

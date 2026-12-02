@@ -85,6 +85,7 @@ APP_FS_TYPE="$(df -PT "$APP_DIR" 2>/dev/null | awk 'NR==2 {print $2}' || true)"
 if [[ "$APP_FS_TYPE" == *fuse* || "$APP_FS_TYPE" == *gcs* ]]; then
   echo "[AskAsk* Workbench] Warning: $APP_DIR is on filesystem '$APP_FS_TYPE' (FUSE/GCSFuse)." >&2
   echo "[AskAsk* Workbench] SQLite (.data/*.db) and symlinks (.venv, node_modules) may fail on GCSFuse." >&2
+  echo "[AskAsk* Workbench] Clone or copy the repository to local ext4 disk (e.g., /home/jupyter) instead." >&2
 fi
 
 should_use_tmp_mounts() {
@@ -157,7 +158,7 @@ fi
 AG_LOG_PREFIX="[AskAsk* Workbench]"
 ARTIFACT_REGISTRY_SCRIPT="$APP_DIR/vendor/antigravity-workbench/scripts/artifact_registry.sh"
 if [[ ! -f "$ARTIFACT_REGISTRY_SCRIPT" ]]; then
-  echo "[AskAsk* Workbench] Error: missing $ARTIFACT_REGISTRY_SCRIPT (run 'git submodule update --init --recursive')." >&2
+  echo "[AskAsk* Workbench] Error: missing $ARTIFACT_REGISTRY_SCRIPT (run 'git -c protocol.gcs.allow=always submodule update --init --recursive')." >&2
   exit 1
 fi
 # shellcheck source=vendor/antigravity-workbench/scripts/artifact_registry.sh

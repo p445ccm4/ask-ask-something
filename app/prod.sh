@@ -31,7 +31,7 @@ done
 AG_LOG_PREFIX="[AskAsk* Workbench]"
 ARTIFACT_REGISTRY_SCRIPT="$APP_DIR/vendor/antigravity-workbench/scripts/artifact_registry.sh"
 if [[ ! -f "$ARTIFACT_REGISTRY_SCRIPT" ]]; then
-  echo "[AskAsk* Workbench] Error: missing $ARTIFACT_REGISTRY_SCRIPT (run 'git submodule update --init --recursive')." >&2
+  echo "[AskAsk* Workbench] Error: missing $ARTIFACT_REGISTRY_SCRIPT (run 'git -c protocol.gcs.allow=always submodule update --init --recursive')." >&2
   exit 1
 fi
 # shellcheck source=vendor/antigravity-workbench/scripts/artifact_registry.sh
@@ -56,7 +56,7 @@ NEXT_PUBLIC_BASE_PATH="${NEXT_PUBLIC_BASE_PATH%/}"
 export NEXT_PUBLIC_BASE_PATH
 
 if [[ "$SKIP_BUILD" == "false" ]]; then
-  echo "[AskAsk* Workbench] Building Next.js production bundle..."
+  echo "[AskAsk* Workbench] Building Next.js production bundle (basePath: ${NEXT_PUBLIC_BASE_PATH:-/})..."
   (
     cd "$APP_DIR/web"
     NEXT_PUBLIC_BASE_PATH="$NEXT_PUBLIC_BASE_PATH" npm run build
@@ -86,7 +86,12 @@ echo "[AskAsk* Workbench] Starting FastAPI + Antigravity service (prod) on http:
 ) &
 AGENT_PID=$!
 
-echo "[AskAsk* Workbench] Starting Next.js UI + BFF (prod) on http://0.0.0.0:${WEB_PORT}${NEXT_PUBLIC_BASE_PATH} ..."
+if [[ -n "$NEXT_PUBLIC_BASE_PATH" ]]; then
+  echo "[AskAsk* Workbench] Starting Next.js UI + BFF (prod) on http://0.0.0.0:${WEB_PORT}${NEXT_PUBLIC_BASE_PATH} ..."
+  echo "[AskAsk* Workbench] Workbench proxy URL: https://<workbench-host>${NEXT_PUBLIC_BASE_PATH}/"
+else
+  echo "[AskAsk* Workbench] Starting Next.js UI + BFF (prod) on http://0.0.0.0:${WEB_PORT} ..."
+fi
 (
   cd "$APP_DIR/web"
   exec env AGENT_SERVICE_URL="http://127.0.0.1:${AGENT_PORT}" \
