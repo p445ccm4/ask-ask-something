@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { createWorkbenchCatchAllHandlers } from "@ag-workbench/server/backendClient";
+import { tryHandleMockApi } from "@/server/mockEvalApi";
 
 export {
   AGENT_SERVICE_URL,
@@ -28,6 +29,8 @@ export function createScopedProxyHandlers(allowedRoots: readonly string[]) {
       if (!path || path.length === 0 || !allowed.has(path[0])) {
         return NextResponse.json({ detail: "Not found" }, { status: 404 });
       }
+      const mock = tryHandleMockApi(req, path);
+      if (mock) return mock;
       return handler(req, { params: Promise.resolve({ path }) });
     };
 
