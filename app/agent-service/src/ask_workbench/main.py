@@ -25,7 +25,7 @@ from ag_workbench.runner import (
 from ag_workbench.workspaces import browse_directories
 
 from .agent_runner import build_workbench_hooks
-from .ask_workbench_db import AskWorkbenchDB, EnvName
+from .ask_workbench_db import AskWorkbenchDB, EnvName, slugify_id
 from .config import Settings, get_settings
 from .deploy_service import (
     DeployMode,
@@ -684,6 +684,35 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    @app.get("/projects/{project_id}/eval/suites/{suite_id}/cases/{case_id}/history")
+    async def get_eval_case_history_endpoint(
+        project_id: str,
+        suite_id: str,
+        case_id: str,
+        env: EnvName | None = Query(default=None),
+        limit: int = Query(default=50, ge=1, le=200),
+    ) -> dict[str, Any]:
+        def _run() -> dict[str, Any]:
+            entry = _get_project_or_404(project_id)
+            existing = db.get_suite(suite_id)
+            if existing["project_id"] != project_id:
+                raise HTTPException(status_code=404, detail=f"Eval suite '{suite_id}' not found in project.")
+            target_env = env or existing["env"]
+            return eval_service.get_case_history(
+                entry,
+                case_id,
+                env=target_env,
+                suite_id=suite_id,
+                limit=limit,
+            )
+
+        try:
+            return await asyncio.to_thread(_run)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     @app.get("/projects/{project_id}/eval/suites/{suite_id}/cases/{case_id}")
     async def get_eval_case_detail_endpoint(
         project_id: str,
@@ -969,6 +998,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         env: EnvName | None = Query(default=None),
         job_id: str | None = Query(default=None),
         run_index: int | None = Query(default=None, ge=1),
+        case_id: str | None = Query(default=None),
     ) -> FileResponse:
         def _export() -> Path:
             entry = _get_project_or_404(project_id)
@@ -979,6 +1009,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 suite_id=suite_id,
                 job_id=job_id,
                 run_index=run_index,
+                case_id=case_id,
             )
 
         try:
@@ -989,7 +1020,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
-        dl_name = f"{suite_id}_{job_id}_eval_results.csv" if job_id else f"{suite_id}_eval_results.csv"
+        parts = [suite_id]
+        if case_id and case_id.strip():
+            parts.append(slugify_id(case_id.strip(), fallback="case"))
+        if job_id and job_id.strip():
+            parts.append(job_id.strip())
+        dl_name = f"{'_'.join(parts)}_eval_results.csv"
         return FileResponse(
             path=csv_path,
             filename=dl_name,

@@ -9,7 +9,6 @@ import React, {
   useState,
 } from "react";
 import {
-  Activity,
   AlertTriangle,
   Bot,
   Check,
@@ -17,10 +16,13 @@ import {
   ChevronRight,
   Database,
   Download,
+  FileCode2,
+  FileJson,
   FileSpreadsheet,
   FileText,
   FlaskConical,
   FoldVertical,
+  GitCommitHorizontal,
   GitCompare,
   History,
   Info,
@@ -28,7 +30,6 @@ import {
   PanelLeftClose,
   PanelLeftOpen,
   Pin,
-  PinOff,
   Play,
   Plus,
   RefreshCw,
@@ -43,14 +44,26 @@ import {
   Wrench,
   X,
 } from "lucide-react";
+import { CaseEvalHistoryModal } from "@/components/CaseEvalHistoryModal";
 import {
   CurrentSessionStreamButton,
   EvalLogViewer,
 } from "@/components/EvalLogViewer";
 import { TranscriptTurnScroller } from "@/components/TranscriptTurnScroller";
 import { apiUrl } from "@/lib/basePath";
+import {
+  buildCaseExportJson,
+  buildCaseTranscriptMarkdown,
+  sanitizeFilenamePart,
+  triggerTextFileDownload,
+} from "@/lib/caseExport";
 import { detectEndpointTarget } from "@/lib/endpointTarget";
 import type { EvalLogStore } from "@/lib/evalLogStore";
+import {
+  formatRelativeTime,
+  formatRunDateTime,
+  formatRunTimeLabel,
+} from "@/lib/evalFormat";
 import type {
   EnvName,
   EvalCaseDetail,
@@ -104,15 +117,6 @@ type SortBy = "ORDER" | "STATUS" | "ID";
 function clampRunCount(val: number): number {
   if (!Number.isFinite(val)) return 1;
   return Math.max(1, Math.min(1000, Math.round(val)));
-}
-
-function formatRelativeTime(epochSec: number | null | undefined): string {
-  if (!epochSec) return "Never";
-  const diff = Math.max(0, Math.floor(Date.now() / 1000 - epochSec));
-  if (diff < 60) return "Just now";
-  if (diff < 3600) return `${Math.floor(diff / 60)}m ago`;
-  if (diff < 86400) return `${Math.floor(diff / 3600)}h ago`;
-  return `${Math.floor(diff / 86400)}d ago`;
 }
 
 function getScoreToneClass(scorePct: number | null | undefined, evaluated: number): string {
@@ -190,6 +194,7 @@ export function EvalDashboard({
   const [runMenuOpen, setRunMenuOpen] = useState(false);
   const [sidebarFilterOpen, setSidebarFilterOpen] = useState(false);
   const [detailRunMenuOpen, setDetailRunMenuOpen] = useState(false);
+  const [detailExportMenuOpen, setDetailExportMenuOpen] = useState(false);
   const [detailAgyMenuOpen, setDetailAgyMenuOpen] = useState(false);
 
   // Arbitrary N-run controls (never hardcoded to 5x)
@@ -200,6 +205,7 @@ export function EvalDashboard({
   const runMenuRef = useRef<HTMLDivElement | null>(null);
   const sidebarFilterRef = useRef<HTMLDivElement | null>(null);
   const detailRunMenuRef = useRef<HTMLDivElement | null>(null);
+  const detailExportMenuRef = useRef<HTMLDivElement | null>(null);
   const detailAgyMenuRef = useRef<HTMLDivElement | null>(null);
 
   // Transcript scroll & turn jump highlight refs
@@ -234,6 +240,10 @@ export function EvalDashboard({
   const [selectedIterRun, setSelectedIterRun] = useState<number | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
   const [detailError, setDetailError] = useState<string | null>(null);
+  const pendingJumpCaseIdRef = useRef<string | null>(null);
+
+  // Case Eval History modal
+  const [caseHistoryModalOpen, setCaseHistoryModalOpen] = useState(false);
 
   // Logs, History & Compare modal
   const [logsModalOpen, setLogsModalOpen] = useState(false);
@@ -244,12 +254,16 @@ export function EvalDashboard({
   } | null>(null);
   const [loadingRunLogs, setLoadingRunLogs] = useState(false);
   const [mutatingRunId, setMutatingRunId] = useState<string | null>(null);
+  const [confirmDeleteJobId, setConfirmDeleteJobId] = useState<string | null>(
+    null
+  );
   const [compareBaseJobId, setCompareBaseJobId] = useState<string>("");
   const [compareTargetJobId, setCompareTargetJobId] = useState<string>("");
   const [compareResult, setCompareResult] =
     useState<EvalRunCompareResult | null>(null);
   const [compareLoading, setCompareLoading] = useState(false);
   const [compareError, setCompareError] = useState<string | null>(null);
+  const lastComparedKeyRef = useRef<string>("");
 
   // Legacy import status
   const [importingLegacy, setImportingLegacy] = useState(false);
@@ -276,6 +290,7 @@ export function EvalDashboard({
     setRunMenuOpen(false);
     setSidebarFilterOpen(false);
     setDetailRunMenuOpen(false);
+    setDetailExportMenuOpen(false);
     setDetailAgyMenuOpen(false);
   }, []);
 
@@ -286,6 +301,7 @@ export function EvalDashboard({
       runMenuOpen ||
       sidebarFilterOpen ||
       detailRunMenuOpen ||
+      detailExportMenuOpen ||
       detailAgyMenuOpen;
     if (!anyOpen) return;
 
@@ -294,6 +310,7 @@ export function EvalDashboard({
       runMenuRef,
       sidebarFilterRef,
       detailRunMenuRef,
+      detailExportMenuRef,
       detailAgyMenuRef,
     ];
 
@@ -316,9 +333,16 @@ export function EvalDashboard({
     runMenuOpen,
     sidebarFilterOpen,
     detailRunMenuOpen,
+    detailExportMenuOpen,
     detailAgyMenuOpen,
     closeAllMenus,
   ]);
+
+  useEffect(() => {
+    if (!logsModalOpen || historyTab !== "logs") {
+      setConfirmDeleteJobId(null);
+    }
+  }, [logsModalOpen, historyTab]);
 
   useEffect(() => {
     if (!logsModalOpen) return;
@@ -447,10 +471,16 @@ export function EvalDashboard({
         setCasesTotal(data.total ?? incoming.length);
         setCasesHasMore(Boolean(data.has_more));
         if (!append) {
-          setSelectedCaseId((curr) => {
-            if (curr && incoming.some((c) => c.id === curr)) return curr;
-            return incoming[0]?.id || "";
-          });
+          const pendingCase = pendingJumpCaseIdRef.current;
+          if (pendingCase) {
+            pendingJumpCaseIdRef.current = null;
+            setSelectedCaseId(pendingCase);
+          } else {
+            setSelectedCaseId((curr) => {
+              if (curr && incoming.some((c) => c.id === curr)) return curr;
+              return incoming[0]?.id || "";
+            });
+          }
         }
       } finally {
         setCasesLoading(false);
@@ -675,6 +705,56 @@ export function EvalDashboard({
     }
   }, [overview?.runs, compareBaseJobId, compareTargetJobId]);
 
+  useEffect(() => {
+    if (!logsModalOpen) {
+      lastComparedKeyRef.current = "";
+      return;
+    }
+    if (historyTab !== "compare" || !resolvedSuiteId) {
+      return;
+    }
+    if (
+      !compareBaseJobId ||
+      !compareTargetJobId ||
+      compareBaseJobId === compareTargetJobId
+    ) {
+      lastComparedKeyRef.current = "";
+      setCompareResult(null);
+      setCompareError(null);
+      return;
+    }
+    const compareKey = `${resolvedSuiteId}:${compareBaseJobId}:${compareTargetJobId}:${overviewVersion}`;
+    if (lastComparedKeyRef.current === compareKey) return;
+    lastComparedKeyRef.current = compareKey;
+    void handleCompareRuns(compareBaseJobId, compareTargetJobId);
+  }, [
+    logsModalOpen,
+    historyTab,
+    resolvedSuiteId,
+    compareBaseJobId,
+    compareTargetJobId,
+    overviewVersion,
+    handleCompareRuns,
+  ]);
+
+  const jumpToCaseSnapshot = useCallback(
+    (targetCaseId: string, targetJobId: string) => {
+      if (!targetCaseId) return;
+      pendingJumpCaseIdRef.current = targetCaseId;
+      setStatusFilters([]);
+      setTurnFilter("ALL");
+      setCaseSearch("");
+      setDebouncedSearch("");
+      if (targetJobId !== selectedJobId) {
+        onSelectJobId?.(targetJobId);
+      }
+      setSelectedCaseId(targetCaseId);
+      setLogsModalOpen(false);
+      setCaseHistoryModalOpen(false);
+    },
+    [onSelectJobId, selectedJobId]
+  );
+
   const handleImportLegacy = async () => {
     if (!projectId) return;
     setImportingLegacy(true);
@@ -709,7 +789,6 @@ export function EvalDashboard({
   const failCount = summary?.fail_count ?? 0;
   const partialCount = summary?.partial_count ?? 0;
   const passCount = summary?.pass_count ?? 0;
-  const flakyCount = summary?.flaky_count ?? 0;
   const totalCases = summary?.total_cases ?? 0;
   const evaluatedCases = summary?.evaluated_cases ?? 0;
   const pendingCount = Math.max(0, totalCases - evaluatedCases);
@@ -798,6 +877,69 @@ export function EvalDashboard({
     document.body.removeChild(a);
   };
 
+  const triggerCaseExport = (format: "csv" | "md" | "json") => {
+    if (!caseDetail || !projectId || !resolvedSuiteId) return;
+    const effectiveJob =
+      selectedJobId || caseDetail.job_id || summary?.job_id || "";
+    const suiteSlug = sanitizeFilenamePart(resolvedSuiteId, "suite");
+    const caseSlug = sanitizeFilenamePart(caseDetail.id, "case");
+    const iterSuffix =
+      activeIteration && activeIterations.length > 1
+        ? `_R${activeIteration.run_index}`
+        : "";
+
+    if (format === "csv") {
+      const params = new URLSearchParams({
+        env: activeEnv,
+        case_id: caseDetail.id,
+      });
+      if (effectiveJob) params.set("job_id", effectiveJob);
+      const url = apiUrl(
+        `/api/projects/${encodeURIComponent(
+          projectId
+        )}/eval/suites/${encodeURIComponent(
+          resolvedSuiteId
+        )}/export-csv?${params.toString()}`
+      );
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = "";
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      return;
+    }
+
+    const exportOptions = {
+      env: activeEnv,
+      suiteName: activeSuite?.name || resolvedSuiteId,
+      jobId: effectiveJob || null,
+      runIndex:
+        activeIterations.length > 1
+          ? activeIteration?.run_index ?? null
+          : null,
+      turns: visibleTurns,
+      evalReview: activeIteration?.eval_review ?? caseDetail.eval_review,
+    };
+
+    if (format === "md") {
+      const md = buildCaseTranscriptMarkdown(caseDetail, exportOptions);
+      triggerTextFileDownload(
+        md,
+        `${suiteSlug}_${caseSlug}${iterSuffix}_transcript.md`,
+        "text/markdown;charset=utf-8"
+      );
+      return;
+    }
+
+    const json = buildCaseExportJson(caseDetail, exportOptions);
+    triggerTextFileDownload(
+      json,
+      `${suiteSlug}_${caseSlug}${iterSuffix}.json`,
+      "application/json;charset=utf-8"
+    );
+  };
+
   return (
     <section className="flex min-h-0 flex-1 flex-col overflow-hidden">
       {/* ARCHIVED RUN SNAPSHOT BANNER */}
@@ -811,18 +953,20 @@ export function EvalDashboard({
             </span>
             {selectedRunRecord?.runs_requested &&
               selectedRunRecord.runs_requested > 1 && (
-                <span className="tag tag-neutral font-mono">
-                  {selectedRunRecord.runs_requested}x
+                <span className="font-mono text-bea-text-secondary">
+                  · {selectedRunRecord.runs_requested}x
                 </span>
               )}
             {selectedRunRecord?.git_sha && (
-              <span className="tag tag-neutral font-mono">
-                git {selectedRunRecord.git_sha}
+              <span className="inline-flex items-center gap-1 font-mono text-bea-text-secondary">
+                <span>·</span>
+                <GitCommitHorizontal className="size-3 shrink-0" />
+                <span>{selectedRunRecord.git_sha}</span>
               </span>
             )}
             {selectedRunRecord?.started_at && (
               <span className="text-bea-text-secondary">
-                · {formatRelativeTime(selectedRunRecord.started_at)}
+                · {formatRunTimeLabel(selectedRunRecord.started_at)}
               </span>
             )}
           </div>
@@ -838,13 +982,17 @@ export function EvalDashboard({
 
       {/* WORKSPACE HERO & COMMAND BAR */}
       <div className="flex flex-wrap items-center justify-between gap-4 border-b border-bea-border bg-bea-surface-subtle px-5 py-3">
-        {/* Left: Prominent Overall Eval Score + Color Counts + Multi-Run Metrics */}
+        {/* Left: Prominent Overall Eval Score + Color Counts */}
         <div className="flex min-w-0 flex-wrap items-center gap-4">
           {/* Overall Eval Score Hero */}
           <div className="flex items-center gap-4">
             <div>
               <div className="flex items-center gap-1.5 text-[11px] font-semibold tracking-wide text-bea-text-secondary uppercase">
-                <span>{isMultiRunSummary ? `Mean Score (${runsRequested}x)` : "Overall Eval Score"}</span>
+                <span>
+                  {isMultiRunSummary
+                    ? `Mean Score (${runsRequested}x)`
+                    : "Overall Eval Score"}
+                </span>
               </div>
               <div className="mt-0.5 flex items-baseline gap-2">
                 <span
@@ -887,78 +1035,40 @@ export function EvalDashboard({
               )}
             </div>
 
-            {/* Direct Color-Coded Case Counts */}
-            <div className="flex items-center gap-3">
+            {/* Direct Color-Coded PASS / PARTIAL / FAIL Counters */}
+            <div className="flex flex-wrap items-center gap-3">
               <span
                 title={`Pass: ${passCount}`}
                 className="inline-flex items-center gap-1.5 font-mono text-xs font-bold text-bea-teal tabular-nums"
               >
-                <span className="size-2.5 shrink-0 rounded-full bg-bea-emerald" />
-                {passCount}
+                <span className="size-2 shrink-0 rounded-full bg-bea-emerald" />
+                <span>{passCount} PASS</span>
               </span>
               <span
                 title={`Partial: ${partialCount}`}
                 className="inline-flex items-center gap-1.5 font-mono text-xs font-bold text-solar-orange tabular-nums"
               >
-                <span className="size-2.5 shrink-0 rounded-full bg-solar-orange" />
-                {partialCount}
+                <span className="size-2 shrink-0 rounded-full bg-solar-orange" />
+                <span>{partialCount} PARTIAL</span>
               </span>
               <span
                 title={`Fail: ${failCount}`}
                 className="inline-flex items-center gap-1.5 font-mono text-xs font-bold text-solar-red tabular-nums"
               >
-                <span className="size-2.5 shrink-0 rounded-full bg-solar-red" />
-                {failCount}
+                <span className="size-2 shrink-0 rounded-full bg-solar-red" />
+                <span>{failCount} FAIL</span>
               </span>
-              {pendingCount > 0 && (
-                <span
-                  title={`Pending: ${pendingCount}`}
-                  className="inline-flex items-center gap-1.5 font-mono text-xs font-bold text-bea-text-secondary tabular-nums"
-                >
-                  <span className="size-2.5 shrink-0 rounded-full bg-bea-border-strong" />
-                  {pendingCount}
-                </span>
-              )}
+              <span
+                title={
+                  pendingCount > 0
+                    ? `${evaluatedCases} evaluated out of ${totalCases} total cases (${pendingCount} pending)`
+                    : `${evaluatedCases} of ${totalCases} cases evaluated`
+                }
+                className="font-mono text-xs text-bea-text-secondary tabular-nums"
+              >
+                · {evaluatedCases}/{totalCases} eval
+              </span>
             </div>
-
-            {/* Multi-run Consistency Metrics (Pass@N / Pass^N / Flaky) */}
-            {isMultiRunSummary && evaluatedCases > 0 && (
-              <div className="hidden items-center gap-3 border-l border-bea-border pl-3 text-[11px] md:flex">
-                <div
-                  title={`Cases that passed at least once in ${runsRequested} runs`}
-                  className="space-y-0.5"
-                >
-                  <div className="text-bea-text-secondary uppercase">
-                    Pass@{runsRequested}
-                  </div>
-                  <div className="font-mono font-bold text-bea-teal tabular-nums">
-                    {summary?.pass_at_k_pct ?? 0}% ({summary?.pass_at_k_count ?? 0})
-                  </div>
-                </div>
-                <div
-                  title={`Cases that passed ALL ${runsRequested} runs consistently`}
-                  className="space-y-0.5"
-                >
-                  <div className="text-bea-text-secondary uppercase">
-                    Pass^{runsRequested}
-                  </div>
-                  <div className="font-mono font-bold text-bea-text-strong tabular-nums">
-                    {summary?.pass_all_k_pct ?? 0}% ({summary?.pass_all_k_count ?? 0})
-                  </div>
-                </div>
-                {flakyCount > 0 && (
-                  <div
-                    title="Cases with mixed PASS and FAIL results across runs"
-                    className="space-y-0.5"
-                  >
-                    <div className="text-solar-orange uppercase">Flaky</div>
-                    <div className="font-mono font-bold text-solar-orange tabular-nums">
-                      {flakyCount}
-                    </div>
-                  </div>
-                )}
-              </div>
-            )}
           </div>
 
           <div className="hidden h-8 w-px bg-bea-border lg:block" />
@@ -1146,7 +1256,7 @@ export function EvalDashboard({
                   : "Run Eval Tests (1x, 5x, 10x, or custom N)"
               }
               aria-label="Run Eval Tests"
-              className="btn btn-sm btn-icon btn-solar relative"
+              className="btn btn-sm btn-icon btn-primary relative"
             >
               <Play className="size-3.5 shrink-0" />
               {isEvalRunning && (
@@ -1620,22 +1730,8 @@ export function EvalDashboard({
                           </div>
 
                           <div className="flex items-center justify-between gap-2 text-[11px] text-bea-text-secondary">
-                            <span className="inline-flex shrink-0 items-center gap-1.5">
-                              <span>
-                                {c.turn_count} {c.turn_count === 1 ? "turn" : "turns"}
-                              </span>
-                              {(c.runs_count ?? 1) > 1 && (
-                                <span className="inline-flex items-center gap-1">
-                                  <span className="tag tag-neutral px-1.5 py-0 font-mono text-[10px]">
-                                    {c.run_pass_count ?? 0}/{c.runs_count}
-                                  </span>
-                                  {c.is_flaky && (
-                                    <span className="tag tag-warning px-1.5 py-0 text-[10px]">
-                                      Flaky
-                                    </span>
-                                  )}
-                                </span>
-                              )}
+                            <span className="shrink-0">
+                              {c.turn_count} {c.turn_count === 1 ? "turn" : "turns"}
                             </span>
                             {c.comment && (
                               <span className="truncate">{c.comment}</span>
@@ -1774,65 +1870,50 @@ export function EvalDashboard({
                           ? ` · Updated ${formatRelativeTime(caseDetail.updated_at)}`
                           : ""}
                       </span>
-
-                      {activeIterations.length > 1 && (
-                        <span className="inline-flex items-center gap-1.5">
-                          <span className="tag tag-neutral font-mono">
-                            <Activity className="size-3 shrink-0 text-bea-teal" />
-                            <span>
-                              {caseDetail.run_pass_count ?? 0}/
-                              {caseDetail.runs_count ?? activeIterations.length}{" "}
-                              passed
-                            </span>
-                          </span>
-                          {caseDetail.is_flaky && (
-                            <span className="tag tag-warning">Flaky</span>
-                          )}
-                        </span>
-                      )}
                     </div>
 
                     {activeIterations.length > 1 && (
-                      <div className="flex flex-wrap items-center gap-1.5 pt-1">
-                        <span className="mr-1 text-[11px] font-semibold tracking-wide text-bea-text-secondary uppercase">
-                          Iterations:
-                        </span>
-                        {activeIterations.map((it) => {
-                          const itStatus = (
-                            it.eval_review?.status || "PENDING"
-                          ).toUpperCase();
-                          const isCurrent =
-                            (activeIteration?.run_index ?? 1) === it.run_index;
-                          return (
-                            <button
-                              key={it.run_index}
-                              type="button"
-                              onClick={() => setSelectedIterRun(it.run_index)}
-                              title={`Run #${it.run_index}: ${itStatus}${
-                                typeof it.eval_review?.score === "number"
-                                  ? ` (${it.eval_review.score})`
-                                  : ""
-                              }`}
-                              className={`btn btn-sm px-2 font-mono ${
-                                isCurrent
-                                  ? "btn-secondary border-solar-red text-bea-text-strong"
-                                  : "btn-secondary text-bea-text-secondary"
-                              }`}
-                            >
-                              <span
-                                className={`size-1.5 shrink-0 rounded-full ${getStatusDotClass(
-                                  itStatus
-                                )}`}
-                              />
-                              <span>R{it.run_index}</span>
-                              {typeof it.eval_review?.score === "number" && (
-                                <span className="opacity-75">
-                                  {it.eval_review.score}
-                                </span>
-                              )}
-                            </button>
-                          );
-                        })}
+                      <div className="pt-1">
+                        <div
+                          role="tablist"
+                          aria-label="Case iterations"
+                          className="tabs-list gap-1"
+                        >
+                          {activeIterations.map((it) => {
+                            const itStatus = (
+                              it.eval_review?.status || "PENDING"
+                            ).toUpperCase();
+                            const isCurrent =
+                              (activeIteration?.run_index ?? 1) === it.run_index;
+                            return (
+                              <button
+                                key={it.run_index}
+                                type="button"
+                                role="tab"
+                                aria-selected={isCurrent}
+                                onClick={() => setSelectedIterRun(it.run_index)}
+                                title={`Run #${it.run_index}: ${itStatus}${
+                                  typeof it.eval_review?.score === "number"
+                                    ? ` (${it.eval_review.score})`
+                                    : ""
+                                }`}
+                                className="tab-item px-2.5 py-1.5 font-mono text-xs"
+                              >
+                                <span
+                                  className={`size-1.5 shrink-0 rounded-full ${getStatusDotClass(
+                                    itStatus
+                                  )}`}
+                                />
+                                <span>R{it.run_index}</span>
+                                {typeof it.eval_review?.score === "number" && (
+                                  <span className="text-[11px] opacity-75">
+                                    {it.eval_review.score}
+                                  </span>
+                                )}
+                              </button>
+                            );
+                          })}
+                        </div>
                       </div>
                     )}
 
@@ -1874,7 +1955,7 @@ export function EvalDashboard({
                     )}
                   </div>
 
-                  {/* Right: Icon-only Expectations Toggle + Run Case Dropdown + Ask Dropdown */}
+                  {/* Right: Icon-only Expectations Toggle + Case History + Case Export + Run Case + Ask */}
                   <div className="flex shrink-0 flex-wrap items-center gap-2">
                     <button
                       type="button"
@@ -1901,6 +1982,97 @@ export function EvalDashboard({
                       )}
                     </button>
 
+                    <button
+                      type="button"
+                      onClick={() => {
+                        closeAllMenus();
+                        setCaseHistoryModalOpen(true);
+                      }}
+                      title={`Eval History for ${caseDetail.id}`}
+                      aria-label="Case Eval History"
+                      className="btn btn-sm btn-icon btn-secondary"
+                    >
+                      <History className="size-3.5 shrink-0 text-bea-text-secondary" />
+                    </button>
+
+                    <div className="relative" ref={detailExportMenuRef}>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const next = !detailExportMenuOpen;
+                          closeAllMenus();
+                          setDetailExportMenuOpen(next);
+                        }}
+                        title={`Export ${caseDetail.id}`}
+                        aria-label="Export Case"
+                        className={`btn btn-sm btn-icon ${
+                          detailExportMenuOpen ? "btn-primary" : "btn-secondary"
+                        }`}
+                      >
+                        <Download
+                          className={`size-3.5 shrink-0 ${
+                            detailExportMenuOpen
+                              ? ""
+                              : "text-bea-text-secondary"
+                          }`}
+                        />
+                      </button>
+
+                      {detailExportMenuOpen && (
+                        <div className="dropdown-menu absolute right-0 z-30 mt-1.5 w-60 p-1.5">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setDetailExportMenuOpen(false);
+                              triggerCaseExport("csv");
+                            }}
+                            className="dropdown-item text-xs"
+                          >
+                            <span className="inline-flex items-center gap-2">
+                              <FileSpreadsheet className="size-3.5 shrink-0 text-bea-teal" />
+                              <span>Export Case CSV (.csv)</span>
+                            </span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setDetailExportMenuOpen(false);
+                              triggerCaseExport("md");
+                            }}
+                            className="dropdown-item text-xs"
+                          >
+                            <span className="inline-flex items-center gap-2">
+                              <FileCode2 className="size-3.5 shrink-0 text-bea-blue" />
+                              <span>
+                                Export Transcript (.md)
+                                {activeIteration && activeIterations.length > 1
+                                  ? ` · R${activeIteration.run_index}`
+                                  : ""}
+                              </span>
+                            </span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setDetailExportMenuOpen(false);
+                              triggerCaseExport("json");
+                            }}
+                            className="dropdown-item text-xs"
+                          >
+                            <span className="inline-flex items-center gap-2">
+                              <FileJson className="size-3.5 shrink-0 text-solar-orange" />
+                              <span>
+                                Export Case JSON (.json)
+                                {activeIteration && activeIterations.length > 1
+                                  ? ` · R${activeIteration.run_index}`
+                                  : ""}
+                              </span>
+                            </span>
+                          </button>
+                        </div>
+                      )}
+                    </div>
+
                     {overview?.has_config && (
                       <div className="relative" ref={detailRunMenuRef}>
                         <button
@@ -1913,15 +2085,9 @@ export function EvalDashboard({
                           }}
                           title={`Run ${caseDetail.id} (1x, 5x, 10x, or custom N)`}
                           aria-label="Run Case"
-                          className={`btn btn-sm btn-icon ${
-                            detailRunMenuOpen ? "btn-primary" : "btn-secondary"
-                          }`}
+                          className="btn btn-sm btn-icon btn-primary"
                         >
-                          <Play
-                            className={`size-3.5 shrink-0 ${
-                              detailRunMenuOpen ? "" : "text-bea-text-secondary"
-                            }`}
-                          />
+                          <Play className="size-3.5 shrink-0" />
                         </button>
 
                         {detailRunMenuOpen && (
@@ -2443,124 +2609,198 @@ export function EvalDashboard({
                     const isViewingLogs =
                       selectedHistoricalRun?.run.job_id === r.job_id;
                     const isMutating = mutatingRunId === r.job_id;
+                    const isConfirmingDelete = confirmDeleteJobId === r.job_id;
+                    const runSummary = r.summary;
+                    const runScore = runSummary?.score_pct;
+                    const runEvaluated = runSummary?.evaluated_cases ?? 0;
                     return (
                       <div
                         key={r.job_id}
-                        className={`rounded-lg border p-2.5 text-xs transition ${
-                          isViewingLogs || isViewingSnapshot
-                            ? "border-solar-red bg-bea-card shadow-2xs"
-                            : "border-bea-border bg-bea-card hover:border-solar-orange/60"
+                        onClick={() => void handleLoadHistoricalRun(r)}
+                        className={`group/run-card cursor-pointer rounded-lg border px-2.5 py-2 text-xs transition ${
+                          isViewingLogs
+                            ? "border-solar-red bg-bea-card shadow-2xs ring-1 ring-solar-red/20"
+                            : "border-bea-border bg-bea-card hover:border-bea-border-strong"
                         }`}
                       >
                         <button
                           type="button"
-                          onClick={() => void handleLoadHistoricalRun(r)}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void handleLoadHistoricalRun(r);
+                          }}
                           className="w-full cursor-pointer text-left"
                         >
+                          {/* Row 1: Status dot + Job ID (left) | Score % (right) */}
                           <div className="flex items-center justify-between gap-2 font-mono text-[11px]">
                             <span className="flex min-w-0 items-center gap-1.5 font-bold text-bea-text-strong">
-                              {r.pinned && (
-                                <Pin className="size-3 shrink-0 text-solar-orange" />
-                              )}
+                              <span
+                                title={r.status}
+                                className={`size-1.5 shrink-0 rounded-full ${
+                                  r.status === "completed"
+                                    ? "bg-bea-emerald"
+                                    : r.status === "running"
+                                    ? "bg-solar-orange animate-pulse"
+                                    : "bg-solar-red"
+                                }`}
+                              />
                               <span className="truncate">{r.job_id}</span>
                             </span>
-                            <span
-                              title={r.status}
-                              className={`size-2 shrink-0 rounded-full ${
-                                r.status === "completed"
-                                  ? "bg-bea-emerald"
-                                  : r.status === "running"
-                                  ? "bg-solar-orange animate-pulse"
-                                  : "bg-solar-red"
-                              }`}
-                            />
+                            {typeof runScore === "number" ? (
+                              <span
+                                className={`shrink-0 font-bold tabular-nums ${getScoreToneClass(
+                                  runScore,
+                                  runEvaluated
+                                )}`}
+                              >
+                                {runScore}%
+                              </span>
+                            ) : (
+                              <span className="shrink-0 text-[10px] font-medium text-bea-text-secondary uppercase">
+                                {r.status}
+                              </span>
+                            )}
                           </div>
 
-                          <div className="mt-1 flex flex-wrap items-center justify-between gap-1 text-[11px] text-bea-text-secondary">
-                            <span>{formatRelativeTime(r.started_at)}</span>
-                            <div className="flex items-center gap-1.5">
-                              {r.runs_requested && r.runs_requested > 1 && (
-                                <span className="tag tag-neutral px-1.5 py-0 font-mono text-[10px]">
-                                  {r.runs_requested}x
-                                </span>
-                              )}
-                              {typeof r.summary?.score_pct === "number" && (
-                                <span className="font-mono font-semibold text-bea-text-strong tabular-nums">
-                                  {r.summary.score_pct}%
-                                </span>
-                              )}
-                            </div>
+                          {/* Row 2: Flat metadata (timestamp · Nx · git sha · case filter) */}
+                          <div className="mt-1 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11px] text-bea-text-secondary">
+                            <span>{formatRunTimeLabel(r.started_at)}</span>
+                            {r.runs_requested && r.runs_requested > 1 && (
+                              <span className="font-mono">· {r.runs_requested}x</span>
+                            )}
+                            {r.git_sha && (
+                              <span className="inline-flex items-center gap-1 font-mono">
+                                <span>·</span>
+                                <GitCommitHorizontal className="size-3 shrink-0" />
+                                <span>{r.git_sha}</span>
+                              </span>
+                            )}
+                            {r.case_ids_filter && (
+                              <span
+                                title={r.case_ids_filter}
+                                className="max-w-[165px] truncate font-mono"
+                              >
+                                · {r.case_ids_filter}
+                              </span>
+                            )}
                           </div>
-
-                          {(r.git_sha || r.case_ids_filter) && (
-                            <div className="mt-1 flex flex-wrap items-center gap-1">
-                              {r.git_sha && (
-                                <span className="tag tag-neutral px-1.5 py-0 font-mono text-[10px]">
-                                  {r.git_sha}
-                                </span>
-                              )}
-                              {r.case_ids_filter && (
-                                <span className="tag tag-neutral max-w-[140px] truncate px-1.5 py-0 font-mono text-[10px]">
-                                  {r.case_ids_filter}
-                                </span>
-                              )}
-                            </div>
-                          )}
                         </button>
 
-                        <div className="mt-2 flex items-center justify-between gap-1 border-t border-bea-border/60 pt-1.5">
-                          <button
-                            type="button"
-                            disabled={r.status === "running"}
-                            onClick={() => {
-                              onSelectJobId?.(
-                                isViewingSnapshot ? "" : r.job_id
-                              );
-                              setLogsModalOpen(false);
-                            }}
-                            className={`btn btn-sm h-6 min-h-0 px-2 text-[11px] ${
-                              isViewingSnapshot
-                                ? "btn-primary"
-                                : "btn-ghost text-bea-blue"
-                            }`}
-                          >
-                            <History className="size-3 shrink-0" />
-                            <span>
-                              {isViewingSnapshot ? "Viewing" : "View Snapshot"}
+                        {/* Row 3: Footer — Colored outcomes (left) + Icon actions [Trash | Pin | Clock] (right) */}
+                        <div
+                          onClick={(e) => e.stopPropagation()}
+                          className="mt-2 flex min-h-6 items-center justify-between gap-2 border-t border-bea-border/60 pt-1.5"
+                        >
+                          {runEvaluated > 0 ? (
+                            <span className="inline-flex items-center gap-2 font-mono text-[11px] font-bold tabular-nums">
+                              <span className="inline-flex items-center gap-1 text-bea-teal">
+                                <span className="size-1.5 rounded-full bg-bea-emerald" />
+                                {runSummary?.pass_count ?? 0}
+                              </span>
+                              <span className="inline-flex items-center gap-1 text-solar-orange">
+                                <span className="size-1.5 rounded-full bg-solar-orange" />
+                                {runSummary?.partial_count ?? 0}
+                              </span>
+                              <span className="inline-flex items-center gap-1 text-solar-red">
+                                <span className="size-1.5 rounded-full bg-solar-red" />
+                                {runSummary?.fail_count ?? 0}
+                              </span>
                             </span>
-                          </button>
+                          ) : (
+                            <span className="font-mono text-[11px] text-bea-text-secondary">
+                              {r.status === "running"
+                                ? "Running..."
+                                : "No results"}
+                            </span>
+                          )}
 
                           <div className="flex items-center gap-1">
+                            {r.status !== "running" &&
+                              (isConfirmingDelete ? (
+                                <span className="inline-flex h-6 items-center overflow-hidden rounded-md border border-bea-border bg-bea-card">
+                                  <button
+                                    type="button"
+                                    disabled={isMutating}
+                                    onClick={() => {
+                                      setConfirmDeleteJobId(null);
+                                      void handleDeleteRun(r);
+                                    }}
+                                    title="Confirm delete run"
+                                    aria-label="Confirm delete run"
+                                    className="inline-flex h-6 w-6 items-center justify-center bg-solar-red text-white transition hover:bg-solar-red-orange disabled:opacity-50"
+                                  >
+                                    <Check className="size-3 shrink-0" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={isMutating}
+                                    onClick={() => setConfirmDeleteJobId(null)}
+                                    title="Cancel delete"
+                                    aria-label="Cancel delete"
+                                    className="inline-flex h-6 w-6 items-center justify-center border-l border-bea-border bg-bea-card text-bea-text-secondary transition hover:bg-bea-surface-subtle hover:text-bea-text-strong disabled:opacity-50"
+                                  >
+                                    <X className="size-3 shrink-0" />
+                                  </button>
+                                </span>
+                              ) : (
+                                <button
+                                  type="button"
+                                  disabled={isMutating}
+                                  onClick={() => setConfirmDeleteJobId(r.job_id)}
+                                  title="Delete historical run"
+                                  aria-label="Delete run"
+                                  className="btn btn-sm btn-icon btn-ghost h-6 min-h-0 w-6 text-bea-text-secondary opacity-0 transition-opacity hover:text-solar-red group-hover/run-card:opacity-100 group-has-[:focus-visible]/run-card:opacity-100"
+                                >
+                                  <Trash2 className="size-3 shrink-0" />
+                                </button>
+                              ))}
+
                             <button
                               type="button"
                               disabled={isMutating}
                               onClick={() => void handleTogglePinRun(r)}
                               title={
                                 r.pinned
-                                  ? "Unpin run (allow auto-pruning)"
+                                  ? "Pinned — click to unpin (allow auto-pruning)"
                                   : "Pin run (exempt from auto-pruning)"
                               }
                               aria-label={r.pinned ? "Unpin run" : "Pin run"}
-                              className="btn btn-sm btn-icon btn-ghost h-6 min-h-0 w-6"
+                              className={`btn btn-sm btn-icon h-6 min-h-0 w-6 transition-opacity ${
+                                r.pinned
+                                  ? "btn-primary opacity-100"
+                                  : "btn-ghost text-bea-text-secondary opacity-0 group-hover/run-card:opacity-100 group-has-[:focus-visible]/run-card:opacity-100"
+                              }`}
                             >
-                              {r.pinned ? (
-                                <PinOff className="size-3 shrink-0 text-solar-orange" />
-                              ) : (
-                                <Pin className="size-3 shrink-0 text-bea-text-secondary" />
-                              )}
+                              <Pin className="size-3 shrink-0" />
                             </button>
-                            {r.status !== "running" && (
-                              <button
-                                type="button"
-                                disabled={isMutating}
-                                onClick={() => void handleDeleteRun(r)}
-                                title="Delete historical run"
-                                aria-label="Delete run"
-                                className="btn btn-sm btn-icon btn-ghost h-6 min-h-0 w-6 text-bea-text-secondary hover:text-solar-red"
-                              >
-                                <Trash2 className="size-3 shrink-0" />
-                              </button>
-                            )}
+
+                            <button
+                              type="button"
+                              disabled={r.status === "running"}
+                              onClick={() => {
+                                onSelectJobId?.(
+                                  isViewingSnapshot ? "" : r.job_id
+                                );
+                                setLogsModalOpen(false);
+                              }}
+                              title={
+                                isViewingSnapshot
+                                  ? "Snapshot loaded in dashboard (click to return to latest)"
+                                  : `Load snapshot ${r.job_id} in dashboard`
+                              }
+                              aria-label={
+                                isViewingSnapshot
+                                  ? `Unload snapshot ${r.job_id}`
+                                  : `Load snapshot ${r.job_id}`
+                              }
+                              className={`btn btn-sm btn-icon h-6 min-h-0 w-6 transition-opacity ${
+                                isViewingSnapshot
+                                  ? "btn-primary opacity-100"
+                                  : "btn-ghost text-bea-text-secondary opacity-0 group-hover/run-card:opacity-100 group-has-[:focus-visible]/run-card:opacity-100"
+                              }`}
+                            >
+                              <History className="size-3 shrink-0" />
+                            </button>
                           </div>
                         </div>
                       </div>
@@ -2589,14 +2829,16 @@ export function EvalDashboard({
                       aria-label="Base run"
                       value={compareBaseJobId}
                       onChange={(e) => setCompareBaseJobId(e.target.value)}
-                      className="select select-sm w-48 font-mono"
+                      className="select select-sm w-72 font-mono sm:w-80"
                     >
                       <option value="">Select base run...</option>
                       {(overview?.runs || [])
                         .filter((r) => r.status !== "running")
                         .map((r) => (
                           <option key={r.job_id} value={r.job_id}>
-                            {r.job_id} ({r.runs_requested ?? 1}x ·{" "}
+                            {formatRunDateTime(r.started_at)} · {r.job_id} (
+                            {r.runs_requested ?? 1}x
+                            {r.git_sha ? ` · ${r.git_sha}` : ""} ·{" "}
                             {r.summary?.score_pct ?? "—"}%)
                           </option>
                         ))}
@@ -2611,39 +2853,27 @@ export function EvalDashboard({
                       aria-label="Target run"
                       value={compareTargetJobId}
                       onChange={(e) => setCompareTargetJobId(e.target.value)}
-                      className="select select-sm w-48 font-mono"
+                      className="select select-sm w-72 font-mono sm:w-80"
                     >
                       <option value="">Select target run...</option>
                       {(overview?.runs || [])
                         .filter((r) => r.status !== "running")
                         .map((r) => (
                           <option key={r.job_id} value={r.job_id}>
-                            {r.job_id} ({r.runs_requested ?? 1}x ·{" "}
+                            {formatRunDateTime(r.started_at)} · {r.job_id} (
+                            {r.runs_requested ?? 1}x
+                            {r.git_sha ? ` · ${r.git_sha}` : ""} ·{" "}
                             {r.summary?.score_pct ?? "—"}%)
                           </option>
                         ))}
                     </select>
                   </div>
 
-                  <button
-                    type="button"
-                    disabled={
-                      compareLoading ||
-                      !compareBaseJobId ||
-                      !compareTargetJobId ||
-                      compareBaseJobId === compareTargetJobId
-                    }
-                    onClick={() =>
-                      void handleCompareRuns(
-                        compareBaseJobId,
-                        compareTargetJobId
-                      )
-                    }
-                    className="btn btn-sm btn-solar"
-                  >
-                    <GitCompare className="size-3.5 shrink-0" />
-                    <span>{compareLoading ? "Comparing..." : "Compare"}</span>
-                  </button>
+                  {compareLoading && (
+                    <span className="text-xs text-bea-text-secondary">
+                      Updating...
+                    </span>
+                  )}
                 </div>
 
                 <div className="flex-1 space-y-4 overflow-y-auto p-5">
@@ -2660,60 +2890,105 @@ export function EvalDashboard({
                         (r) => r.status !== "running"
                       ).length < 2
                         ? "Run the eval suite at least twice to compare historical snapshots."
-                        : "Select a Base and Target run above and click Compare to inspect regressions and improvements."}
+                        : compareLoading
+                        ? "Comparing selected snapshots..."
+                        : "Select two different runs above to inspect regressions and improvements."}
                     </div>
                   ) : (
                     <>
-                      <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-                        <div className="card p-3">
-                          <div className="text-[11px] font-semibold text-bea-text-secondary uppercase">
-                            Score Delta
-                          </div>
-                          <div
-                            className={`mt-1 font-mono text-xl font-extrabold tabular-nums ${
-                              compareResult.score_delta_pct > 0
-                                ? "text-bea-teal"
-                                : compareResult.score_delta_pct < 0
-                                ? "text-solar-red"
-                                : "text-bea-text-strong"
-                            }`}
-                          >
-                            {compareResult.score_delta_pct > 0 ? "+" : ""}
-                            {compareResult.score_delta_pct}%
-                          </div>
-                          <div className="mt-0.5 font-mono text-[11px] text-bea-text-secondary">
-                            {compareResult.base_run.summary?.score_pct ?? "—"}% →{" "}
-                            {compareResult.target_run.summary?.score_pct ?? "—"}%
-                          </div>
-                        </div>
+                      {(() => {
+                        const basePass =
+                          compareResult.base_run.summary?.pass_count ?? 0;
+                        const basePartial =
+                          compareResult.base_run.summary?.partial_count ?? 0;
+                        const baseFail =
+                          compareResult.base_run.summary?.fail_count ?? 0;
+                        const targetPass =
+                          compareResult.target_run.summary?.pass_count ?? 0;
+                        const targetPartial =
+                          compareResult.target_run.summary?.partial_count ?? 0;
+                        const targetFail =
+                          compareResult.target_run.summary?.fail_count ?? 0;
+                        const passDelta = targetPass - basePass;
+                        return (
+                          <div className="grid grid-cols-2 gap-3 sm:grid-cols-5">
+                            <div className="card p-3">
+                              <div className="text-[11px] font-semibold text-bea-text-secondary uppercase">
+                                Score Delta
+                              </div>
+                              <div
+                                className={`mt-1 font-mono text-xl font-extrabold tabular-nums ${
+                                  compareResult.score_delta_pct > 0
+                                    ? "text-bea-teal"
+                                    : compareResult.score_delta_pct < 0
+                                    ? "text-solar-red"
+                                    : "text-bea-text-strong"
+                                }`}
+                              >
+                                {compareResult.score_delta_pct > 0 ? "+" : ""}
+                                {compareResult.score_delta_pct}%
+                              </div>
+                              <div className="mt-0.5 font-mono text-[11px] text-bea-text-secondary">
+                                {compareResult.base_run.summary?.score_pct ??
+                                  "—"}
+                                % →{" "}
+                                {compareResult.target_run.summary?.score_pct ??
+                                  "—"}
+                                %
+                              </div>
+                            </div>
 
-                        <div className="card p-3">
-                          <div className="text-[11px] font-semibold text-bea-text-secondary uppercase">
-                            Regressions
-                          </div>
-                          <div className="mt-1 font-mono text-xl font-extrabold text-solar-red tabular-nums">
-                            {compareResult.regressions.length}
-                          </div>
-                        </div>
+                            <div className="card p-3">
+                              <div className="text-[11px] font-semibold text-bea-text-secondary uppercase">
+                                Outcome Shift
+                              </div>
+                              <div
+                                className={`mt-1 font-mono text-xl font-extrabold tabular-nums ${
+                                  passDelta > 0
+                                    ? "text-bea-teal"
+                                    : passDelta < 0
+                                    ? "text-solar-red"
+                                    : "text-bea-text-strong"
+                                }`}
+                              >
+                                {passDelta > 0 ? "+" : ""}
+                                {passDelta} PASS
+                              </div>
+                              <div className="mt-0.5 font-mono text-[11px] text-bea-text-secondary tabular-nums">
+                                {basePass}P/{basePartial}Pa/{baseFail}F →{" "}
+                                {targetPass}P/{targetPartial}Pa/{targetFail}F
+                              </div>
+                            </div>
 
-                        <div className="card p-3">
-                          <div className="text-[11px] font-semibold text-bea-text-secondary uppercase">
-                            Improvements
-                          </div>
-                          <div className="mt-1 font-mono text-xl font-extrabold text-bea-teal tabular-nums">
-                            {compareResult.improvements.length}
-                          </div>
-                        </div>
+                            <div className="card p-3">
+                              <div className="text-[11px] font-semibold text-bea-text-secondary uppercase">
+                                Regressions
+                              </div>
+                              <div className="mt-1 font-mono text-xl font-extrabold text-solar-red tabular-nums">
+                                {compareResult.regressions.length}
+                              </div>
+                            </div>
 
-                        <div className="card p-3">
-                          <div className="text-[11px] font-semibold text-bea-text-secondary uppercase">
-                            Unchanged
+                            <div className="card p-3">
+                              <div className="text-[11px] font-semibold text-bea-text-secondary uppercase">
+                                Improvements
+                              </div>
+                              <div className="mt-1 font-mono text-xl font-extrabold text-bea-teal tabular-nums">
+                                {compareResult.improvements.length}
+                              </div>
+                            </div>
+
+                            <div className="card p-3">
+                              <div className="text-[11px] font-semibold text-bea-text-secondary uppercase">
+                                Unchanged
+                              </div>
+                              <div className="mt-1 font-mono text-xl font-extrabold text-bea-text-strong tabular-nums">
+                                {compareResult.unchanged_count}
+                              </div>
+                            </div>
                           </div>
-                          <div className="mt-1 font-mono text-xl font-extrabold text-bea-text-strong tabular-nums">
-                            {compareResult.unchanged_count}
-                          </div>
-                        </div>
-                      </div>
+                        );
+                      })()}
 
                       {compareResult.regressions.length > 0 && (
                         <div className="space-y-2">
@@ -2722,27 +2997,57 @@ export function EvalDashboard({
                           </h4>
                           <div className="divide-y divide-bea-border rounded-xl border border-solar-red/30 bg-bea-card">
                             {compareResult.regressions.map((d) => (
-                              <button
+                              <div
                                 key={d.case_id}
-                                type="button"
-                                onClick={() => {
-                                  setSelectedCaseId(d.case_id);
-                                  setLogsModalOpen(false);
-                                }}
-                                className="flex w-full cursor-pointer items-center justify-between gap-3 px-4 py-2.5 text-left text-xs hover:bg-bea-surface-subtle"
+                                className="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 text-xs hover:bg-bea-surface-subtle"
                               >
-                                <span className="font-mono font-bold text-bea-text-strong">
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    jumpToCaseSnapshot(
+                                      d.case_id,
+                                      compareResult.target_run.job_id
+                                    )
+                                  }
+                                  title={`Open ${d.case_id} in target run ${compareResult.target_run.job_id}`}
+                                  className="link font-mono text-xs font-bold"
+                                >
                                   {d.case_id}
-                                </span>
-                                <span className="font-mono text-bea-text-secondary">
-                                  {d.base_status || "PENDING"} (
-                                  {d.base_score ?? "—"}) →{" "}
-                                  <span className="font-bold text-solar-red">
+                                </button>
+                                <span className="inline-flex items-center gap-1.5 font-mono">
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      jumpToCaseSnapshot(
+                                        d.case_id,
+                                        compareResult.base_run.job_id
+                                      )
+                                    }
+                                    title={`View ${d.case_id} in base run ${compareResult.base_run.job_id}`}
+                                    className="link text-xs"
+                                  >
+                                    {d.base_status || "PENDING"} (
+                                    {d.base_score ?? "—"})
+                                  </button>
+                                  <span className="text-bea-text-secondary">
+                                    →
+                                  </span>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      jumpToCaseSnapshot(
+                                        d.case_id,
+                                        compareResult.target_run.job_id
+                                      )
+                                    }
+                                    title={`View ${d.case_id} in target run ${compareResult.target_run.job_id}`}
+                                    className="link text-xs font-bold"
+                                  >
                                     {d.target_status || "PENDING"} (
                                     {d.target_score ?? "—"})
-                                  </span>
+                                  </button>
                                 </span>
-                              </button>
+                              </div>
                             ))}
                           </div>
                         </div>
@@ -2755,27 +3060,57 @@ export function EvalDashboard({
                           </h4>
                           <div className="divide-y divide-bea-border rounded-xl border border-bea-emerald/30 bg-bea-card">
                             {compareResult.improvements.map((d) => (
-                              <button
+                              <div
                                 key={d.case_id}
-                                type="button"
-                                onClick={() => {
-                                  setSelectedCaseId(d.case_id);
-                                  setLogsModalOpen(false);
-                                }}
-                                className="flex w-full cursor-pointer items-center justify-between gap-3 px-4 py-2.5 text-left text-xs hover:bg-bea-surface-subtle"
+                                className="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 text-xs hover:bg-bea-surface-subtle"
                               >
-                                <span className="font-mono font-bold text-bea-text-strong">
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    jumpToCaseSnapshot(
+                                      d.case_id,
+                                      compareResult.target_run.job_id
+                                    )
+                                  }
+                                  title={`Open ${d.case_id} in target run ${compareResult.target_run.job_id}`}
+                                  className="link font-mono text-xs font-bold"
+                                >
                                   {d.case_id}
-                                </span>
-                                <span className="font-mono text-bea-text-secondary">
-                                  {d.base_status || "PENDING"} (
-                                  {d.base_score ?? "—"}) →{" "}
-                                  <span className="font-bold text-bea-teal">
+                                </button>
+                                <span className="inline-flex items-center gap-1.5 font-mono">
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      jumpToCaseSnapshot(
+                                        d.case_id,
+                                        compareResult.base_run.job_id
+                                      )
+                                    }
+                                    title={`View ${d.case_id} in base run ${compareResult.base_run.job_id}`}
+                                    className="link text-xs"
+                                  >
+                                    {d.base_status || "PENDING"} (
+                                    {d.base_score ?? "—"})
+                                  </button>
+                                  <span className="text-bea-text-secondary">
+                                    →
+                                  </span>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      jumpToCaseSnapshot(
+                                        d.case_id,
+                                        compareResult.target_run.job_id
+                                      )
+                                    }
+                                    title={`View ${d.case_id} in target run ${compareResult.target_run.job_id}`}
+                                    className="link text-xs font-bold"
+                                  >
                                     {d.target_status || "PENDING"} (
                                     {d.target_score ?? "—"})
-                                  </span>
+                                  </button>
                                 </span>
-                              </button>
+                              </div>
                             ))}
                           </div>
                         </div>
@@ -2788,6 +3123,22 @@ export function EvalDashboard({
           </div>
         </div>
       )}
+
+      <CaseEvalHistoryModal
+        open={caseHistoryModalOpen}
+        onClose={() => setCaseHistoryModalOpen(false)}
+        projectId={projectId}
+        suiteId={resolvedSuiteId}
+        suiteName={activeSuite?.name}
+        activeEnv={activeEnv}
+        caseId={caseDetail?.id || ""}
+        selectedJobId={selectedJobId}
+        onSelectSnapshot={(jobId) => {
+          if (caseDetail?.id) {
+            jumpToCaseSnapshot(caseDetail.id, jobId);
+          }
+        }}
+      />
     </section>
   );
 }

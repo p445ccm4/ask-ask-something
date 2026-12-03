@@ -1582,6 +1582,83 @@ class AskWorkbenchDB:
             )
         return payloads
 
+    def get_case_history(
+        self, suite_id: str, case_id: str, *, limit: int = 50
+    ) -> list[dict[str, Any]]:
+        """Return chronological per-run history summary for a single eval case."""
+        clean_cid = case_id.strip()
+        if not clean_cid:
+            raise KeyError("Eval case ID is required.")
+        max_runs = max(1, min(int(limit), 200))
+        with self._connect() as conn:
+            case_row = conn.execute(
+                """
+                SELECT case_id
+                FROM eval_cases
+                WHERE suite_id = ? AND LOWER(case_id) = LOWER(?)
+                """,
+                (suite_id, clean_cid),
+            ).fetchone()
+            if not case_row:
+                raise KeyError(f"Eval case '{case_id}' not found in suite '{suite_id}'.")
+            canonical_cid = str(case_row["case_id"])
+
+            rows = conn.execute(
+                """
+                SELECT
+                    r.job_id, r.status AS run_status, r.runs_requested, r.git_sha,
+                    r.pinned, r.started_at, r.finished_at,
+                    rr.run_index, rr.status, rr.score, rr.comment, rr.updated_at
+                FROM eval_run_results rr
+                JOIN eval_runs r ON r.job_id = rr.job_id
+                WHERE rr.suite_id = ? AND LOWER(rr.case_id) = LOWER(?)
+                ORDER BY r.started_at DESC, rr.run_index ASC
+                """,
+                (suite_id, canonical_cid),
+            ).fetchall()
+
+        grouped: dict[str, list[sqlite3.Row]] = {}
+        run_meta: dict[str, sqlite3.Row] = {}
+        ordered_job_ids: list[str] = []
+        for row in rows:
+            jid = str(row["job_id"])
+            if jid not in grouped:
+                if len(ordered_job_ids) >= max_runs:
+                    continue
+                ordered_job_ids.append(jid)
+                grouped[jid] = []
+                run_meta[jid] = row
+            grouped[jid].append(row)
+
+        history: list[dict[str, Any]] = []
+        for jid in ordered_job_ids:
+            meta = run_meta[jid]
+            agg = self._aggregate_case_iterations(grouped[jid])
+            history.append(
+                {
+                    "job_id": jid,
+                    "case_id": canonical_cid,
+                    "run_status": meta["run_status"],
+                    "runs_requested": int(meta["runs_requested"] or 1),
+                    "git_sha": meta["git_sha"] or "",
+                    "pinned": bool(meta["pinned"]),
+                    "started_at": meta["started_at"],
+                    "finished_at": meta["finished_at"],
+                    "status": agg["status"],
+                    "score": agg["score"],
+                    "mean_score": agg["mean_score"],
+                    "stddev_score": agg["stddev_score"],
+                    "comment": agg["comment"],
+                    "runs_count": agg["runs_count"],
+                    "evaluated_runs": agg["evaluated_runs"],
+                    "run_pass_count": agg["run_pass_count"],
+                    "run_partial_count": agg["run_partial_count"],
+                    "run_fail_count": agg["run_fail_count"],
+                    "updated_at": agg["updated_at"],
+                }
+            )
+        return history
+
     def list_full_results_for_export(
         self,
         suite_id: str,
@@ -1589,7 +1666,9 @@ class AskWorkbenchDB:
         job_id: str | None = None,
         run_index: int | None = None,
         all_iterations: bool = False,
+        case_id: str | None = None,
     ) -> list[dict[str, Any]]:
+        clean_case = case_id.strip() if case_id and case_id.strip() else None
         with self._connect() as conn:
             if job_id:
                 run_row = conn.execute(
@@ -1600,16 +1679,21 @@ class AskWorkbenchDB:
                     raise KeyError(f"Eval run '{job_id}' not found in suite '{suite_id}'.")
 
                 if all_iterations and run_index is None:
+                    where_sql = "rr.job_id = ?"
+                    params: list[Any] = [job_id]
+                    if clean_case:
+                        where_sql += " AND LOWER(c.case_id) = LOWER(?)"
+                        params.append(clean_case)
                     rows = conn.execute(
-                        """
+                        f"""
                         SELECT c.case_id, c.turns_json, rr.run_index, rr.status, rr.score, rr.comment, rr.result_json
                         FROM eval_run_results rr
                         JOIN eval_cases c
                             ON c.suite_id = rr.suite_id AND c.case_id = rr.case_id
-                        WHERE rr.job_id = ?
+                        WHERE {where_sql}
                         ORDER BY c.sort_order ASC, c.case_id ASC, rr.run_index ASC
                         """,
-                        (job_id,),
+                        tuple(params),
                     ).fetchall()
                     out: list[dict[str, Any]] = []
                     for row in rows:
@@ -1636,6 +1720,11 @@ class AskWorkbenchDB:
                 target_run_idx = run_index if run_index is not None else 1
                 is_targeted = bool(str(run_row["case_ids_filter"] or "").strip())
                 join_kw = "JOIN" if is_targeted else "LEFT JOIN"
+                where_sql = "c.suite_id = ?"
+                params = [job_id, target_run_idx, suite_id]
+                if clean_case:
+                    where_sql += " AND LOWER(c.case_id) = LOWER(?)"
+                    params.append(clean_case)
                 rows = conn.execute(
                     f"""
                     SELECT c.case_id, c.turns_json, rr.status, rr.score, rr.comment, rr.result_json
@@ -1643,22 +1732,27 @@ class AskWorkbenchDB:
                     {join_kw} eval_run_results rr
                         ON rr.suite_id = c.suite_id AND rr.case_id = c.case_id
                        AND rr.job_id = ? AND rr.run_index = ?
-                    WHERE c.suite_id = ?
+                    WHERE {where_sql}
                     ORDER BY c.sort_order ASC, c.case_id ASC
                     """,
-                    (job_id, target_run_idx, suite_id),
+                    tuple(params),
                 ).fetchall()
             else:
+                where_sql = "c.suite_id = ?"
+                params = [suite_id]
+                if clean_case:
+                    where_sql += " AND LOWER(c.case_id) = LOWER(?)"
+                    params.append(clean_case)
                 rows = conn.execute(
-                    """
+                    f"""
                     SELECT c.case_id, c.turns_json, r.status, r.score, r.comment, r.result_json
                     FROM eval_cases c
                     LEFT JOIN eval_latest_results r
                         ON r.suite_id = c.suite_id AND r.case_id = c.case_id
-                    WHERE c.suite_id = ?
+                    WHERE {where_sql}
                     ORDER BY c.sort_order ASC, c.case_id ASC
                     """,
-                    (suite_id,),
+                    tuple(params),
                 ).fetchall()
 
             out = []

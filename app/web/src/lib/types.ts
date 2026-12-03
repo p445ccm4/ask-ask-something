@@ -219,6 +219,36 @@ export interface EvalCaseDetail {
   iterations?: EvalCaseIteration[];
 }
 
+export interface EvalCaseHistoryItem {
+  job_id: string;
+  case_id: string;
+  run_status: string;
+  runs_requested: number;
+  git_sha: string;
+  pinned: boolean;
+  started_at: number | null;
+  finished_at: number | null;
+  status: EvalCaseStatus;
+  score: number | null;
+  mean_score: number | null;
+  stddev_score: number;
+  comment: string;
+  runs_count: number;
+  evaluated_runs: number;
+  run_pass_count: number;
+  run_partial_count: number;
+  run_fail_count: number;
+  updated_at: number | null;
+}
+
+export interface EvalCaseHistoryResponse {
+  env: EnvName;
+  suite_id: string;
+  suite_name: string;
+  case_id: string;
+  history: EvalCaseHistoryItem[];
+}
+
 export interface EvalPerRunStat {
   run_index: number;
   evaluated_cases: number;
