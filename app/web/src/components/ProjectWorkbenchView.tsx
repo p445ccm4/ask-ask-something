@@ -732,7 +732,10 @@ export function ProjectWorkbenchView({
       {projectsLoading ? (
         <div className="flex flex-1 items-center justify-center p-6">
           <div className="flex items-center gap-2 text-sm text-bea-text-secondary">
-            <Loader2 className="size-4 animate-spin text-solar-red" />
+            <Loader2
+              className="size-4 shrink-0 animate-spin text-solar-red"
+              aria-hidden="true"
+            />
             <span>Loading project...</span>
           </div>
         </div>
@@ -740,7 +743,7 @@ export function ProjectWorkbenchView({
         <div className="flex flex-1 items-center justify-center p-6">
           <div className="card w-full max-w-md space-y-4 p-6 text-center">
             <div className="mx-auto flex size-11 items-center justify-center rounded-xl bg-bea-coral/25 text-solar-red">
-              <AlertTriangle className="size-5" />
+              <AlertTriangle className="size-5 shrink-0" aria-hidden="true" />
             </div>
             <div>
               <h1 className="text-section-title">Project not found</h1>
@@ -754,14 +757,17 @@ export function ProjectWorkbenchView({
             </div>
             <div className="flex flex-wrap items-center justify-center gap-2.5">
               <Link href={getHomePickerHref()} className="btn btn-sm btn-solar">
-                <LayoutGrid className="size-3.5 shrink-0" />
+                <LayoutGrid className="size-3.5 shrink-0" aria-hidden="true" />
                 <span>Choose a Project</span>
               </Link>
               <Link
                 href={getNewProjectHref()}
                 className="btn btn-sm btn-secondary"
               >
-                <FolderPlus className="size-3.5 shrink-0 text-solar-red" />
+                <FolderPlus
+                  className="size-3.5 shrink-0 text-solar-red"
+                  aria-hidden="true"
+                />
                 <span>New Project</span>
               </Link>
             </div>
