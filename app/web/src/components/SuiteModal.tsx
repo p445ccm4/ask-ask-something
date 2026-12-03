@@ -1,8 +1,14 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import { Settings2, Trash2, X } from "lucide-react";
+import { DEFAULT_MODEL_OPTIONS } from "@ag-workbench/constants";
+import type { ModelOption } from "@ag-workbench/types";
 import { apiUrl } from "@/lib/basePath";
+import {
+  DEFAULT_JUDGE_MODEL_ID,
+  resolveJudgeModelOptions,
+} from "@/lib/judgeModels";
 import type { EnvName, EvalSuiteFull } from "@/lib/types";
 
 interface SuiteModalProps {
@@ -11,6 +17,7 @@ interface SuiteModalProps {
   projectId: string;
   env: EnvName;
   suiteId?: string | null;
+  availableModels?: ModelOption[];
   onClose: () => void;
   onSaved: (suiteId: string) => void;
   onDeleted?: (suiteId: string) => void;
@@ -22,6 +29,7 @@ export function SuiteModal({
   projectId,
   env,
   suiteId,
+  availableModels = DEFAULT_MODEL_OPTIONS,
   onClose,
   onSaved,
   onDeleted,
@@ -36,12 +44,17 @@ export function SuiteModal({
   const [endpoint, setEndpoint] = useState("");
   const [authMode, setAuthMode] = useState("none");
   const [responseMode, setResponseMode] = useState("sse");
-  const [judgeModel, setJudgeModel] = useState("gemini-2.5-flash");
+  const [judgeModel, setJudgeModel] = useState(DEFAULT_JUDGE_MODEL_ID);
   const [judgeProjectId, setJudgeProjectId] = useState("");
   const [judgeLocation, setJudgeLocation] = useState("global");
   const [rubricMd, setRubricMd] = useState("");
   const [isDefault, setIsDefault] = useState(false);
   const [extraConfig, setExtraConfig] = useState<Record<string, unknown>>({});
+
+  const judgeModelOptions = useMemo(
+    () => resolveJudgeModelOptions(availableModels, judgeModel),
+    [availableModels, judgeModel]
+  );
 
   useEffect(() => {
     if (!open) return;
@@ -73,7 +86,7 @@ export function SuiteModal({
           setEndpoint(String(cfg.endpoint || ""));
           setAuthMode(String(authCfg.mode || "none"));
           setResponseMode(String(respCfg.mode || "sse"));
-          setJudgeModel(String(judgeCfg.model || "gemini-2.5-flash"));
+          setJudgeModel(String(judgeCfg.model || DEFAULT_JUDGE_MODEL_ID));
           setJudgeProjectId(String(judgeCfg.project_id || ""));
           setJudgeLocation(String(judgeCfg.location || "global"));
           setRubricMd(s.rubric_md || "");
@@ -97,7 +110,7 @@ export function SuiteModal({
     setEndpoint("");
     setAuthMode("none");
     setResponseMode("sse");
-    setJudgeModel("gemini-2.5-flash");
+    setJudgeModel(DEFAULT_JUDGE_MODEL_ID);
     setJudgeProjectId("");
     setJudgeLocation("global");
     setRubricMd("");
@@ -129,7 +142,7 @@ export function SuiteModal({
         },
         judge: {
           ...((extraConfig.judge as Record<string, unknown>) || {}),
-          model: judgeModel.trim() || "gemini-2.5-flash",
+          model: judgeModel.trim() || DEFAULT_JUDGE_MODEL_ID,
           location: judgeLocation.trim() || "global",
           ...(judgeProjectId.trim()
             ? { project_id: judgeProjectId.trim() }
@@ -312,12 +325,17 @@ export function SuiteModal({
                 <label className="mb-1 block text-xs font-semibold text-bea-text-strong">
                   Judge Model
                 </label>
-                <input
-                  type="text"
+                <select
                   value={judgeModel}
                   onChange={(e) => setJudgeModel(e.target.value)}
-                  className="input font-mono text-xs"
-                />
+                  className="select font-mono text-xs"
+                >
+                  {judgeModelOptions.map((m) => (
+                    <option key={m.id} value={m.id}>
+                      {m.label}
+                    </option>
+                  ))}
+                </select>
               </div>
               <div>
                 <label className="mb-1 block text-xs font-semibold text-bea-text-strong">
