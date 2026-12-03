@@ -204,12 +204,15 @@ test("decodeProjectParam decodes URL segments safely", () => {
   assert.equal(decodeProjectParam(undefined), "");
 });
 
-test("buildProjectDocumentTitle formats active project and env cleanly", () => {
+test("buildProjectDocumentTitle formats active project cleanly", () => {
   assert.equal(
-    buildProjectDocumentTitle("AskHR", "uat"),
-    "AskAsk* — AskHR (UAT)"
+    buildProjectDocumentTitle("AskHR"),
+    "AskHR · AskAsk* Workbench"
   );
-  assert.equal(buildProjectDocumentTitle("AskHR"), "AskAsk* — AskHR");
+  assert.equal(
+    buildProjectDocumentTitle("  AskLegal  "),
+    "AskLegal · AskAsk* Workbench"
+  );
   assert.equal(
     buildProjectDocumentTitle(""),
     "AskAsk* Workbench — Multi-Env Eval & Maintainer"

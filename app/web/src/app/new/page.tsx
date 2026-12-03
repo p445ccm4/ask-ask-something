@@ -20,7 +20,7 @@ export default function NewProjectPage() {
   const { projects, reloadProjects } = useProjects();
 
   useEffect(() => {
-    document.title = "New Project — AskAsk* Workbench";
+    document.title = "New Project · AskAsk* Workbench";
   }, []);
 
   const handleSave = async (payload: ProjectConfigSavePayload) => {

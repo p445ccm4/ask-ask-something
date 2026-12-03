@@ -307,13 +307,10 @@ export function ProjectWorkbenchView({
     }
   }, [activeProject, activeEnv, rawEnvParam, rawSuiteParam, rawJobParam, router]);
 
-  // Sync browser tab title with Project + Environment
+  // Sync browser tab title with active project
   useEffect(() => {
-    document.title = buildProjectDocumentTitle(
-      activeProject?.name,
-      activeProject ? activeEnv : undefined
-    );
-  }, [activeProject, activeEnv]);
+    document.title = buildProjectDocumentTitle(activeProject?.name);
+  }, [activeProject?.name]);
 
   const loadOverview = useCallback(
     async (projId: string, env: EnvName, suiteId?: string, jobId?: string) => {

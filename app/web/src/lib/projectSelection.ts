@@ -146,19 +146,12 @@ export function resolveProjectEnv({
   return "dev";
 }
 
-export function buildProjectDocumentTitle(
-  projectName?: string,
-  env?: ProjectEnvName | string
-): string {
+export function buildProjectDocumentTitle(projectName?: string): string {
   const trimmed = (projectName || "").trim();
   if (!trimmed) {
     return "AskAsk* Workbench — Multi-Env Eval & Maintainer";
   }
-  const envNorm = (env || "").trim().toLowerCase();
-  if (isValidProjectEnv(envNorm)) {
-    return `AskAsk* — ${trimmed} (${envNorm.toUpperCase()})`;
-  }
-  return `AskAsk* — ${trimmed}`;
+  return `${trimmed} · AskAsk* Workbench`;
 }
 
 export function resolveActiveProjectId({
