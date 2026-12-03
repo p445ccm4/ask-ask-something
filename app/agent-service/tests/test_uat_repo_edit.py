@@ -299,12 +299,16 @@ def test_api_file_endpoint_git_diff_and_eval_overview_with_env_param(tmp_path: P
     assert r_uat_rel.status_code == 200
     assert "UAT_ONLY = True" in r_uat_rel.json()["content"]
 
-    for forbidden in (
+    for previewable in (
         str(uat_repo / ".env"),
         str(uat_repo / "private.key"),
-        str(uat_repo / "escape_link.txt"),
         str(uat_repo / "env_link.txt"),
         str(uat_repo / ".git" / "HEAD"),
+    ):
+        assert client.get(f"/workspaces/{pid}/file", params={"path": previewable}).status_code == 200
+
+    for forbidden in (
+        str(uat_repo / "escape_link.txt"),
         str(tmp_path / "outside-secret.txt"),
     ):
         assert client.get(f"/workspaces/{pid}/file", params={"path": forbidden}).status_code == 403
