@@ -938,6 +938,7 @@ export default function WorkbenchPage() {
           project={activeProject}
           activeEnv={activeEnv}
           activeSuiteId={activeSuiteId}
+          availableModels={wb.availableModels}
           onClose={() =>
             setProjectModalState((prev) => ({ ...prev, open: false }))
           }
@@ -956,6 +957,7 @@ export default function WorkbenchPage() {
           projectId={activeProjectId}
           env={activeEnv}
           suiteId={suiteModalState.suiteId}
+          availableModels={wb.availableModels}
           onClose={() =>
             setSuiteModalState((prev) => ({ ...prev, open: false }))
           }

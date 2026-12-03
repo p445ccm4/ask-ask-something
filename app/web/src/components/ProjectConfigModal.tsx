@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
 import {
   ChevronDown,
   ChevronUp,
@@ -14,7 +14,13 @@ import {
   FolderBrowser,
   type BrowseFolderItem,
 } from "@ag-workbench/components/FolderBrowser";
+import { DEFAULT_MODEL_OPTIONS } from "@ag-workbench/constants";
+import type { ModelOption } from "@ag-workbench/types";
 import { apiUrl } from "@/lib/basePath";
+import {
+  DEFAULT_JUDGE_MODEL_ID,
+  resolveJudgeModelOptions,
+} from "@/lib/judgeModels";
 import {
   ENV_LABELS,
   ENV_ORDER,
@@ -59,6 +65,7 @@ export interface ProjectConfigModalProps {
   project?: ProjectSummary | null;
   activeEnv: EnvName;
   activeSuiteId?: string;
+  availableModels?: ModelOption[];
   onClose: () => void;
   onSwitchMode?: (mode: "create" | "edit") => void;
   onSaveConfig: (payload: ProjectConfigSavePayload) => Promise<void>;
@@ -99,6 +106,7 @@ export function ProjectConfigModal({
   project,
   activeEnv,
   activeSuiteId,
+  availableModels = DEFAULT_MODEL_OPTIONS,
   onClose,
   onSwitchMode,
   onSaveConfig,
@@ -113,12 +121,17 @@ export function ProjectConfigModal({
   const [suiteName, setSuiteName] = useState("");
   const [authMode, setAuthMode] = useState("none");
   const [responseMode, setResponseMode] = useState("sse");
-  const [judgeModel, setJudgeModel] = useState("gemini-2.5-flash");
+  const [judgeModel, setJudgeModel] = useState(DEFAULT_JUDGE_MODEL_ID);
   const [judgeLocation, setJudgeLocation] = useState("global");
   const [judgeProjectId, setJudgeProjectId] = useState("");
   const [rubricMd, setRubricMd] = useState("");
   const [showRubric, setShowRubric] = useState(false);
   const [applyToAllEnvs, setApplyToAllEnvs] = useState(true);
+
+  const judgeModelOptions = useMemo(
+    () => resolveJudgeModelOptions(availableModels, judgeModel),
+    [availableModels, judgeModel]
+  );
 
   // Per-Environment Repo Path & Endpoint state
   const [tabStates, setTabStates] = useState<Record<EnvName, EnvTabState>>({
@@ -156,7 +169,7 @@ export function ProjectConfigModal({
       setSuiteName("Default Eval Suite");
       setAuthMode("none");
       setResponseMode("sse");
-      setJudgeModel("gemini-2.5-flash");
+      setJudgeModel(DEFAULT_JUDGE_MODEL_ID);
       setJudgeLocation("global");
       setJudgeProjectId("");
       setRubricMd("");
@@ -275,7 +288,7 @@ export function ProjectConfigModal({
         );
         setAuthMode(String(authCfg.mode || "none"));
         setResponseMode(String(respCfg.mode || "sse"));
-        setJudgeModel(String(judgeCfg.model || "gemini-2.5-flash"));
+        setJudgeModel(String(judgeCfg.model || DEFAULT_JUDGE_MODEL_ID));
         setJudgeLocation(String(judgeCfg.location || "global"));
         setJudgeProjectId(String(judgeCfg.project_id || ""));
         const rubric =
@@ -403,7 +416,7 @@ export function ProjectConfigModal({
           name: suiteName.trim() || "Default Eval Suite",
           authMode,
           responseMode,
-          judgeModel: judgeModel.trim() || "gemini-2.5-flash",
+          judgeModel: judgeModel.trim() || DEFAULT_JUDGE_MODEL_ID,
           judgeLocation: judgeLocation.trim() || "global",
           judgeProjectId: judgeProjectId.trim(),
           rubricMd,
@@ -604,12 +617,17 @@ export function ProjectConfigModal({
               <label className="mb-1 block text-xs font-semibold text-bea-text-strong">
                 Judge Model
               </label>
-              <input
-                type="text"
+              <select
                 value={judgeModel}
                 onChange={(e) => setJudgeModel(e.target.value)}
-                className="input input-sm font-mono"
-              />
+                className="select select-sm font-mono"
+              >
+                {judgeModelOptions.map((m) => (
+                  <option key={m.id} value={m.id}>
+                    {m.label}
+                  </option>
+                ))}
+              </select>
             </div>
             <div>
               <label className="mb-1 block text-xs font-semibold text-bea-text-strong">
