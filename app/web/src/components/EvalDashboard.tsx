@@ -49,6 +49,7 @@ import {
 } from "@/components/EvalLogViewer";
 import { TranscriptTurnScroller } from "@/components/TranscriptTurnScroller";
 import { apiUrl } from "@/lib/basePath";
+import { detectEndpointTarget } from "@/lib/endpointTarget";
 import type { EvalLogStore } from "@/lib/evalLogStore";
 import type {
   EnvName,
@@ -976,14 +977,31 @@ export function EvalDashboard({
               </span>
             </div>
             <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] text-bea-text-secondary">
-              {activeSuite?.endpoint ? (
-                <span
-                  title={activeSuite.endpoint}
-                  className="max-w-[280px] truncate font-mono"
-                >
-                  {activeSuite.endpoint}
-                </span>
-              ) : (
+              {activeSuite?.endpoint ? (() => {
+                const epInfo = detectEndpointTarget(activeSuite.endpoint);
+                const suiteCfg = (overview?.config || {}) as Record<string, unknown>;
+                const epDisplayName = String(suiteCfg.display_name || "").trim();
+                const displayText = epDisplayName
+                  ? `${epInfo.label} · ${epDisplayName}`
+                  : epInfo.targetKind === "vertex_agent_engine" ||
+                      epInfo.targetKind === "gemini_enterprise"
+                    ? epInfo.label
+                    : activeSuite.endpoint;
+                return (
+                  <span
+                    title={[
+                      epInfo.label,
+                      epDisplayName || undefined,
+                      activeSuite.endpoint,
+                    ]
+                      .filter(Boolean)
+                      .join(" · ")}
+                    className="max-w-[340px] truncate font-mono"
+                  >
+                    {displayText}
+                  </span>
+                );
+              })() : (
                 <span className="italic">No endpoint configured</span>
               )}
               {activeRepoPath && (

@@ -28,6 +28,7 @@ from typing import Any
 import httpx
 
 from .ask_workbench_db import AskWorkbenchDB, _EVALUATED_STATUSES
+from .endpoint_resolver import detect_endpoint_target, resolve_endpoint_target_async
 
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(line_buffering=True)
@@ -83,12 +84,15 @@ RETRYABLE_ERROR_MARKERS = (
 
 _cached_token: str | None = None
 _token_timestamp: float = 0.0
+_cached_access_token: str | None = None
+_access_token_timestamp: float = 0.0
 _TOKEN_TTL_SECONDS = 2700.0
 _auth_env_synced: bool = False
 _judge_client: Any = None
 _judge_client_created_at: float = 0.0
 _JUDGE_CLIENT_TTL_SECONDS = 600.0
 _token_lock: asyncio.Lock | None = None
+_access_token_lock: asyncio.Lock | None = None
 _judge_lock: asyncio.Lock | None = None
 
 
@@ -97,6 +101,13 @@ def _get_token_lock() -> asyncio.Lock:
     if _token_lock is None:
         _token_lock = asyncio.Lock()
     return _token_lock
+
+
+def _get_access_token_lock() -> asyncio.Lock:
+    global _access_token_lock
+    if _access_token_lock is None:
+        _access_token_lock = asyncio.Lock()
+    return _access_token_lock
 
 
 def _get_judge_lock() -> asyncio.Lock:
@@ -322,6 +333,103 @@ def get_gcloud_identity_token(
     ) from last_err
 
 
+def get_gcloud_access_token(
+    explicit_token: str | None = None,
+    gcloud_account: str | None = None,
+    force_refresh: bool = False,
+) -> str:
+    """Retrieve a GCP OAuth2 Access Token via explicit token, env var, gcloud CLI, or ADC."""
+    global _cached_access_token, _access_token_timestamp
+
+    if explicit_token:
+        return explicit_token.strip()
+
+    env_token = os.environ.get("ACCESS_TOKEN") or os.environ.get("GCP_ACCESS_TOKEN")
+    if env_token and not force_refresh:
+        return env_token.strip()
+
+    now = time.time()
+    if (
+        not force_refresh
+        and _cached_access_token
+        and (now - _access_token_timestamp) < _TOKEN_TTL_SECONDS
+    ):
+        return _cached_access_token
+
+    _sync_cloudshell_auth_env(force=force_refresh)
+
+    uid = os.getuid()
+    cfg_candidates: list[str | None] = [os.environ.get("CLOUDSDK_CONFIG")]
+    tmp_root = Path("/tmp")
+    if tmp_root.is_dir():
+        for td in sorted(
+            tmp_root.glob("tmp.*"),
+            key=lambda p: p.stat().st_mtime if p.exists() else 0.0,
+            reverse=True,
+        ):
+            try:
+                if td.is_dir() and td.stat().st_uid == uid and (td / "credentials.db").is_file():
+                    if str(td) not in cfg_candidates:
+                        cfg_candidates.append(str(td))
+            except Exception:
+                pass
+    home_cfg = str(Path.home() / ".config" / "gcloud")
+    if home_cfg not in cfg_candidates:
+        cfg_candidates.append(home_cfg)
+
+    account = gcloud_account or os.environ.get("GCLOUD_ACCOUNT")
+    cmds = [["gcloud", "auth", "print-access-token"]]
+    if account:
+        cmds.append(["gcloud", "auth", "print-access-token", f"--account={account}"])
+
+    last_err: Exception | None = None
+    for cfg_dir in cfg_candidates:
+        env_copy = os.environ.copy()
+        if cfg_dir:
+            env_copy["CLOUDSDK_CONFIG"] = cfg_dir
+        for cmd in cmds:
+            try:
+                result = subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                    timeout=30,
+                    env=env_copy,
+                )
+                token = result.stdout.strip()
+                if token:
+                    if cfg_dir:
+                        os.environ["CLOUDSDK_CONFIG"] = cfg_dir
+                        adc_path = Path(cfg_dir) / "application_default_credentials.json"
+                        if adc_path.is_file():
+                            os.environ["GOOGLE_APPLICATION_CREDENTIALS"] = str(adc_path)
+                    _cached_access_token = token
+                    _access_token_timestamp = now
+                    return token
+            except Exception as exc:
+                last_err = exc
+
+    try:
+        import google.auth
+        import google.auth.transport.requests
+
+        creds, _ = google.auth.default(scopes=["https://www.googleapis.com/auth/cloud-platform"])
+        creds.refresh(google.auth.transport.requests.Request())
+        adc_access_token = getattr(creds, "token", None)
+        if adc_access_token and isinstance(adc_access_token, str) and adc_access_token.strip():
+            _cached_access_token = adc_access_token.strip()
+            _access_token_timestamp = now
+            return _cached_access_token
+    except Exception as exc:
+        if last_err is None:
+            last_err = exc
+
+    raise RuntimeError(
+        f"Failed to obtain GCP OAuth2 access token via gcloud or ADC: {last_err}"
+    ) from last_err
+
+
 def _build_auth_headers(
     auth_cfg: dict[str, Any],
     explicit_token: str | None = None,
@@ -329,7 +437,7 @@ def _build_auth_headers(
 ) -> dict[str, str]:
     """Build HTTP authentication headers based on configured auth mode."""
     mode = str(auth_cfg.get("mode") or "none").lower()
-    if mode == "none":
+    if mode in ("none", "auto"):
         return {}
 
     if mode == "gcloud-id-token":
@@ -339,6 +447,18 @@ def _build_auth_headers(
             force_refresh=force_refresh,
         )
         return {"Authorization": f"bearer {token}"}
+
+    if mode == "gcloud-access-token":
+        token = get_gcloud_access_token(
+            explicit_token=explicit_token,
+            gcloud_account=auth_cfg.get("gcloud_account"),
+            force_refresh=force_refresh,
+        )
+        headers: dict[str, str] = {"Authorization": f"Bearer {token}"}
+        user_project = auth_cfg.get("user_project")
+        if isinstance(user_project, str) and user_project.strip():
+            headers["X-Goog-User-Project"] = user_project.strip()
+        return headers
 
     if mode == "bearer-env":
         token_env = str(auth_cfg.get("token_env") or "BEARER_TOKEN")
@@ -369,20 +489,40 @@ async def _build_auth_headers_async(
 ) -> dict[str, str]:
     """Non-blocking, stampede-safe wrapper around `_build_auth_headers`."""
     mode = str(auth_cfg.get("mode") or "none").lower()
-    if mode != "gcloud-id-token":
-        return _build_auth_headers(auth_cfg, explicit_token=explicit_token, force_refresh=force_refresh)
+    if mode == "gcloud-id-token":
+        now = time.time()
+        if not force_refresh and not explicit_token and _cached_token and (now - _token_timestamp) < _TOKEN_TTL_SECONDS:
+            return {"Authorization": f"bearer {_cached_token}"}
+        async with _get_token_lock():
+            return await asyncio.to_thread(
+                _build_auth_headers,
+                auth_cfg,
+                explicit_token,
+                force_refresh,
+            )
 
-    now = time.time()
-    if not force_refresh and not explicit_token and _cached_token and (now - _token_timestamp) < _TOKEN_TTL_SECONDS:
-        return {"Authorization": f"bearer {_cached_token}"}
+    if mode == "gcloud-access-token":
+        now = time.time()
+        if (
+            not force_refresh
+            and not explicit_token
+            and _cached_access_token
+            and (now - _access_token_timestamp) < _TOKEN_TTL_SECONDS
+        ):
+            headers: dict[str, str] = {"Authorization": f"Bearer {_cached_access_token}"}
+            user_project = auth_cfg.get("user_project")
+            if isinstance(user_project, str) and user_project.strip():
+                headers["X-Goog-User-Project"] = user_project.strip()
+            return headers
+        async with _get_access_token_lock():
+            return await asyncio.to_thread(
+                _build_auth_headers,
+                auth_cfg,
+                explicit_token,
+                force_refresh,
+            )
 
-    async with _get_token_lock():
-        return await asyncio.to_thread(
-            _build_auth_headers,
-            auth_cfg,
-            explicit_token,
-            force_refresh,
-        )
+    return _build_auth_headers(auth_cfg, explicit_token=explicit_token, force_refresh=force_refresh)
 
 
 def _detect_gcp_project() -> str | None:
@@ -472,6 +612,9 @@ def _build_request_body(
     question: str,
     req_cfg: dict[str, Any],
     adapter: Any = None,
+    *,
+    session_id: str | None = None,
+    user_id: str | None = None,
 ) -> dict[str, Any]:
     """Construct the JSON request payload for the target AI agent endpoint."""
     if adapter is not None and hasattr(adapter, "build_request"):
@@ -501,14 +644,33 @@ def _build_request_body(
                 {"user": t["question"], "assistant": t["answer"]} for t in history_turns
             ],
         }
+    elif fmt == "adk-reasoning-engine":
+        class_method = str(req_cfg.get("class_method") or "async_stream_query")
+        eff_user_id = str(user_id or req_cfg.get("user_id") or "ask-eval-user")
+        adk_input: dict[str, Any] = {
+            "user_id": eff_user_id,
+            "message": question,
+        }
+        if session_id:
+            adk_input["session_id"] = session_id
+        body = {
+            "class_method": class_method,
+            "input": adk_input,
+        }
     else:
         raise ValueError(
             f"Unsupported request.format '{fmt}'. "
-            "Use 'gemini-contents', 'openai-messages', 'simple-chat', or --adapter."
+            "Use 'gemini-contents', 'openai-messages', 'simple-chat', 'adk-reasoning-engine', or --adapter."
         )
 
-    if isinstance(extra_body, dict):
-        body.update(extra_body)
+    if isinstance(extra_body, dict) and extra_body:
+        if fmt == "adk-reasoning-engine" and isinstance(extra_body.get("input"), dict):
+            body["input"].update(extra_body["input"])
+            for k, v in extra_body.items():
+                if k != "input":
+                    body[k] = v
+        else:
+            body.update(extra_body)
     return body
 
 
@@ -543,6 +705,225 @@ def _parse_json_payload(
     return stream_error
 
 
+def _parse_adk_event(
+    payload: Any,
+    partial_parts: list[str],
+    final_parts: list[str],
+    sources: list[Any],
+    grounding_chunks: list[dict[str, Any]],
+) -> str | None:
+    """Extract non-thought assistant text, sources, and errors from an ADK Event payload."""
+    if isinstance(payload, list):
+        last_err: str | None = None
+        for item in payload:
+            err = _parse_adk_event(item, partial_parts, final_parts, sources, grounding_chunks)
+            if err:
+                last_err = err
+        return last_err
+
+    if not isinstance(payload, dict):
+        if payload is not None and str(payload).strip():
+            final_parts.append(str(payload))
+        return None
+
+    if "output" in payload and "content" not in payload and "actions" not in payload:
+        out = payload["output"]
+        if isinstance(out, str):
+            if out.strip():
+                final_parts.append(out)
+            return None
+        return _parse_adk_event(out, partial_parts, final_parts, sources, grounding_chunks)
+
+    err_val = payload.get("error") or payload.get("error_message") or payload.get("errorMessage")
+    stream_error: str | None = None
+    if err_val:
+        if isinstance(err_val, dict):
+            stream_error = str(err_val.get("message") or json.dumps(err_val))
+        else:
+            stream_error = str(err_val)
+
+    gm = payload.get("grounding_metadata") or payload.get("groundingMetadata")
+    if isinstance(gm, dict):
+        chunks = gm.get("grounding_chunks") or gm.get("groundingChunks") or []
+        if isinstance(chunks, list):
+            for ch in chunks:
+                if isinstance(ch, dict):
+                    grounding_chunks.append(ch)
+                    rc = (
+                        ch.get("retrieved_context")
+                        or ch.get("retrievedContext")
+                        or ch.get("web")
+                        or {}
+                    )
+                    if isinstance(rc, dict):
+                        title = rc.get("title") or rc.get("uri")
+                        if title and title not in sources:
+                            sources.append(title)
+
+    content = payload.get("content")
+    if isinstance(content, dict):
+        role = str(content.get("role") or "").lower()
+        if role != "user":
+            parts = content.get("parts") or []
+            event_texts: list[str] = []
+            if isinstance(parts, list):
+                for part in parts:
+                    if not isinstance(part, dict):
+                        continue
+                    if part.get("thought") is True:
+                        continue
+                    txt = part.get("text")
+                    if isinstance(txt, str) and txt:
+                        event_texts.append(txt)
+            joined = "".join(event_texts)
+            if joined:
+                if payload.get("partial") is True:
+                    partial_parts.append(joined)
+                else:
+                    final_parts.append(joined)
+    elif isinstance(payload.get("text"), str) and payload.get("text"):
+        final_parts.append(str(payload["text"]))
+
+    return stream_error
+
+
+def _reasoning_engine_query_url(endpoint_url: str) -> str:
+    """Convert any Vertex AI Reasoning Engine URL to its synchronous :query endpoint."""
+    base = endpoint_url.split("?", 1)[0]
+    for suffix in (":streamQuery", ":query"):
+        if base.endswith(suffix):
+            base = base[: -len(suffix)]
+            break
+    return f"{base}:query"
+
+
+def _extract_adk_session_id(payload: Any) -> str | None:
+    if isinstance(payload, dict):
+        out = payload.get("output")
+        if isinstance(out, dict):
+            for key in ("id", "session_id", "sessionId"):
+                val = out.get(key)
+                if isinstance(val, str) and val.strip():
+                    return val.strip()
+        for key in ("id", "session_id", "sessionId"):
+            val = payload.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    return None
+
+
+async def _create_adk_session(
+    client: httpx.AsyncClient,
+    *,
+    endpoint_url: str,
+    auth_cfg: dict[str, Any],
+    user_id: str,
+    explicit_token: str | None = None,
+    extra_headers: dict[str, Any] | None = None,
+    max_retries: int = 4,
+) -> str | None:
+    query_url = _reasoning_engine_query_url(endpoint_url)
+    auth_mode = str(auth_cfg.get("mode") or "none").lower()
+    last_err: str | None = None
+
+    for attempt in range(max_retries):
+        try:
+            headers = {"Content-Type": "application/json"}
+            headers.update(
+                await _build_auth_headers_async(auth_cfg, explicit_token=explicit_token)
+            )
+            if isinstance(extra_headers, dict):
+                headers.update({str(k): str(v) for k, v in extra_headers.items()})
+
+            resp = await client.post(
+                query_url,
+                headers=headers,
+                json={"class_method": "create_session", "input": {"user_id": user_id}},
+            )
+            if resp.status_code == 401 and auth_mode in ("gcloud-id-token", "gcloud-access-token") and not explicit_token:
+                await _build_auth_headers_async(auth_cfg, explicit_token=None, force_refresh=True)
+                if attempt < max_retries - 1:
+                    await asyncio.sleep(1.5 * (attempt + 1))
+                    continue
+            if resp.status_code != 200:
+                last_err = f"HTTP {resp.status_code}: {resp.text.strip()}"
+            else:
+                session_id = _extract_adk_session_id(resp.json())
+                if session_id:
+                    return session_id
+                last_err = f"create_session returned no session id: {resp.text.strip()[:300]}"
+        except Exception as exc:
+            last_err = str(exc) or exc.__class__.__name__
+
+        if (
+            last_err
+            and any(marker in last_err for marker in RETRYABLE_ERROR_MARKERS)
+            and attempt < max_retries - 1
+        ):
+            await asyncio.sleep(min(20.0, 2.0 * (attempt + 1)))
+            continue
+        break
+
+    raise RuntimeError(last_err or "Failed to create ADK session")
+
+
+async def _delete_adk_session(
+    client: httpx.AsyncClient,
+    *,
+    endpoint_url: str,
+    auth_cfg: dict[str, Any],
+    user_id: str,
+    session_id: str,
+    explicit_token: str | None = None,
+    extra_headers: dict[str, Any] | None = None,
+) -> None:
+    query_url = _reasoning_engine_query_url(endpoint_url)
+    try:
+        headers = {"Content-Type": "application/json"}
+        headers.update(
+            await _build_auth_headers_async(auth_cfg, explicit_token=explicit_token)
+        )
+        if isinstance(extra_headers, dict):
+            headers.update({str(k): str(v) for k, v in extra_headers.items()})
+        await client.post(
+            query_url,
+            headers=headers,
+            json={
+                "class_method": "delete_session",
+                "input": {"user_id": user_id, "session_id": session_id},
+            },
+        )
+    except Exception:
+        pass
+
+
+def _apply_endpoint_autodetect(config: dict[str, Any]) -> dict[str, Any]:
+    """Resolve 'auto' or missing auth/request/response modes from the endpoint target."""
+    cfg = dict(config)
+    auth_cfg = dict(cfg.get("auth") or {})
+    req_cfg = dict(cfg.get("request") or {})
+    resp_cfg = dict(cfg.get("response") or {})
+
+    raw_endpoint = str(cfg.get("endpoint") or "").strip()
+    if raw_endpoint:
+        detected = detect_endpoint_target(raw_endpoint)
+        if not detected.needs_remote_resolution and detected.normalized_endpoint:
+            cfg["endpoint"] = detected.normalized_endpoint
+        if str(auth_cfg.get("mode") or "auto").lower() == "auto":
+            auth_cfg["mode"] = detected.auth_mode
+        if str(req_cfg.get("format") or "auto").lower() == "auto":
+            req_cfg["format"] = detected.request_format
+        if str(resp_cfg.get("mode") or "auto").lower() == "auto":
+            resp_cfg["mode"] = detected.response_mode
+        if detected.user_project and not auth_cfg.get("user_project"):
+            auth_cfg["user_project"] = detected.user_project
+
+    cfg["auth"] = auth_cfg
+    cfg["request"] = req_cfg
+    cfg["response"] = resp_cfg
+    return cfg
+
+
 def _parse_retry_after(headers: httpx.Headers | None) -> float | None:
     if not headers:
         return None
@@ -564,20 +945,35 @@ async def execute_turn(
     adapter: Any = None,
     max_retries: int = 8,
     rate_limiter: _RateLimiter | None = None,
+    *,
+    session_id: str | None = None,
+    user_id: str | None = None,
 ) -> dict[str, Any]:
     """Execute one conversation turn against the configured agent endpoint with retries."""
-    endpoint_url = str(config["endpoint"])
-    auth_cfg = config.get("auth") or {}
-    req_cfg = config.get("request") or {}
-    resp_cfg = config.get("response") or {}
+    resolved_cfg = _apply_endpoint_autodetect(config)
+    endpoint_url = str(resolved_cfg["endpoint"])
+    auth_cfg = resolved_cfg.get("auth") or {}
+    auth_mode = str(auth_cfg.get("mode") or "none").lower()
+    req_cfg = resolved_cfg.get("request") or {}
+    resp_cfg = resolved_cfg.get("response") or {}
     resp_mode = str(resp_cfg.get("mode") or "sse").lower()
     extra_headers = req_cfg.get("extra_headers") or {}
 
-    request_body = _build_request_body(history_turns, question, req_cfg, adapter=adapter)
+    request_body = _build_request_body(
+        history_turns,
+        question,
+        req_cfg,
+        adapter=adapter,
+        session_id=session_id,
+        user_id=user_id,
+    )
 
     for attempt in range(max_retries):
         answer_parts: list[str] = []
+        adk_partial_parts: list[str] = []
+        adk_final_parts: list[str] = []
         sources: list[Any] = []
+        grounding_chunks: list[dict[str, Any]] = []
         stream_error: str | None = None
         retry_after_s: float | None = None
 
@@ -591,9 +987,13 @@ async def execute_turn(
             if isinstance(extra_headers, dict):
                 headers.update({str(k): str(v) for k, v in extra_headers.items()})
 
-            if resp_mode == "json":
+            if resp_mode in ("json", "adk-json"):
                 response = await client.post(endpoint_url, headers=headers, json=request_body)
-                if response.status_code == 401 and auth_cfg.get("mode") == "gcloud-id-token" and not explicit_token:
+                if (
+                    response.status_code == 401
+                    and auth_mode in ("gcloud-id-token", "gcloud-access-token")
+                    and not explicit_token
+                ):
                     await _build_auth_headers_async(auth_cfg, explicit_token=None, force_refresh=True)
                     if attempt < max_retries - 1:
                         await asyncio.sleep(2.0 * (attempt + 1))
@@ -607,12 +1007,21 @@ async def execute_turn(
                     if adapter is not None and hasattr(adapter, "parse_response"):
                         parsed = adapter.parse_response(raw_json)
                         return {"raw_response": parsed, "error": parsed.get("error")}
-                    stream_error = _parse_json_payload(raw_json, resp_cfg, answer_parts, sources)
+                    if resp_mode == "adk-json":
+                        stream_error = _parse_adk_event(
+                            raw_json, adk_partial_parts, adk_final_parts, sources, grounding_chunks
+                        )
+                    else:
+                        stream_error = _parse_json_payload(raw_json, resp_cfg, answer_parts, sources)
             else:
                 async with client.stream(
                     "POST", endpoint_url, headers=headers, json=request_body
                 ) as response:
-                    if response.status_code == 401 and auth_cfg.get("mode") == "gcloud-id-token" and not explicit_token:
+                    if (
+                        response.status_code == 401
+                        and auth_mode in ("gcloud-id-token", "gcloud-access-token")
+                        and not explicit_token
+                    ):
                         await _build_auth_headers_async(auth_cfg, explicit_token=None, force_refresh=True)
                         if attempt < max_retries - 1:
                             await asyncio.sleep(2.0 * (attempt + 1))
@@ -637,11 +1046,23 @@ async def execute_turn(
                                 continue
                             try:
                                 payload = json.loads(line)
-                                err = _parse_json_payload(payload, resp_cfg, answer_parts, sources)
+                                if resp_mode == "adk-stream":
+                                    err = _parse_adk_event(
+                                        payload,
+                                        adk_partial_parts,
+                                        adk_final_parts,
+                                        sources,
+                                        grounding_chunks,
+                                    )
+                                else:
+                                    err = _parse_json_payload(payload, resp_cfg, answer_parts, sources)
                                 if err:
                                     stream_error = err
                             except json.JSONDecodeError:
-                                answer_parts.append(line)
+                                if resp_mode == "adk-stream":
+                                    adk_final_parts.append(line)
+                                else:
+                                    answer_parts.append(line)
 
                         if adapter is not None and hasattr(adapter, "parse_response"):
                             parsed = adapter.parse_response(raw_lines)
@@ -660,10 +1081,20 @@ async def execute_turn(
             await asyncio.sleep(backoff)
             continue
 
+        if resp_mode in ("adk-stream", "adk-json"):
+            if adk_final_parts:
+                final_text = "\n\n".join(p.strip() for p in adk_final_parts if p.strip()).strip()
+            else:
+                final_text = "".join(adk_partial_parts).strip()
+        else:
+            final_text = "".join(answer_parts).strip()
+
         raw_response: dict[str, Any] = {
-            "text": "".join(answer_parts).strip(),
+            "text": final_text,
             "sources": sources,
         }
+        if grounding_chunks:
+            raw_response["grounding_metadata"] = {"grounding_chunks": grounding_chunks}
         if stream_error:
             raw_response["error"] = stream_error
         return {"raw_response": raw_response, "error": stream_error}
@@ -941,9 +1372,9 @@ def load_suite_eval_config(
     cfg: dict[str, Any] = {
         "agent_name": "AI Agent",
         "endpoint": "",
-        "auth": {"mode": "none"},
-        "request": {"format": "gemini-contents"},
-        "response": {"mode": "sse", "text_field": "text", "sources_field": "sources", "error_field": "error"},
+        "auth": {"mode": "auto"},
+        "request": {"format": "auto"},
+        "response": {"mode": "auto", "text_field": "text", "sources_field": "sources", "error_field": "error"},
         "judge": {"backend": "auto", "model": DEFAULT_JUDGE_MODEL, "location": DEFAULT_JUDGE_LOCATION},
         "concurrency": DEFAULT_CONCURRENCY,
         "timeout_seconds": DEFAULT_TIMEOUT_SECONDS,
@@ -998,6 +1429,8 @@ def load_suite_eval_config(
 
     if not cfg.get("endpoint"):
         raise ValueError("Missing endpoint URL. Configure 'endpoint' on the Eval Suite or pass --endpoint.")
+
+    cfg = _apply_endpoint_autodetect(cfg)
 
     eff_rubric = rubric_path
     if not eff_rubric and cfg["judge"].get("rubric_file"):
@@ -1067,6 +1500,41 @@ async def run_eval_batch(
     if limit is not None and limit > 0:
         questions_data = questions_data[:limit]
 
+    # Resolve auto-detected or Gemini Enterprise targets before launching concurrent workers
+    config = _apply_endpoint_autodetect(config)
+    raw_endpoint = str(config.get("endpoint") or "").strip()
+    detected_target = detect_endpoint_target(raw_endpoint) if raw_endpoint else None
+    if detected_target and detected_target.needs_remote_resolution:
+        async def _fetch_access_token() -> str:
+            return await asyncio.to_thread(
+                get_gcloud_access_token,
+                explicit_token=explicit_token,
+                gcloud_account=(config.get("auth") or {}).get("gcloud_account"),
+            )
+
+        resolved_target = await resolve_endpoint_target_async(
+            raw_endpoint,
+            fetch_remote=True,
+            async_token_provider=_fetch_access_token,
+        )
+        config = dict(config)
+        config["endpoint"] = resolved_target.normalized_endpoint
+        auth_cfg_mut = dict(config.get("auth") or {})
+        req_cfg_mut = dict(config.get("request") or {})
+        resp_cfg_mut = dict(config.get("response") or {})
+        if str(auth_cfg_mut.get("mode") or "auto").lower() in ("auto", "none"):
+            auth_cfg_mut["mode"] = resolved_target.auth_mode
+        if str(req_cfg_mut.get("format") or "auto").lower() in ("auto", "gemini-contents"):
+            req_cfg_mut["format"] = resolved_target.request_format
+        if str(resp_cfg_mut.get("mode") or "auto").lower() in ("auto", "sse"):
+            resp_cfg_mut["mode"] = resolved_target.response_mode
+        if resolved_target.user_project and not auth_cfg_mut.get("user_project"):
+            auth_cfg_mut["user_project"] = resolved_target.user_project
+        config["auth"] = auth_cfg_mut
+        config["request"] = req_cfg_mut
+        config["response"] = resp_cfg_mut
+        _emit(f"Resolved Target: {resolved_target.label} -> {resolved_target.normalized_endpoint}")
+
     # Validate auth and judge client upfront before launching concurrent workers
     await _build_auth_headers_async(config.get("auth") or {}, explicit_token=explicit_token)
     judge_cfg = config.get("judge") or {}
@@ -1075,6 +1543,9 @@ async def run_eval_batch(
 
     agent_name = str(config.get("agent_name") or "AI Agent")
     endpoint_url = str(config["endpoint"])
+    req_cfg = config.get("request") or {}
+    req_format = str(req_cfg.get("format") or "gemini-contents").lower()
+    use_adk_session = req_format == "adk-reasoning-engine" and bool(req_cfg.get("create_session", True))
     concurrency = max(1, int(config.get("concurrency") or DEFAULT_CONCURRENCY))
     timeout_s = float(config.get("timeout_seconds") or DEFAULT_TIMEOUT_SECONDS)
     judge_model = str(judge_cfg.get("model") or DEFAULT_JUDGE_MODEL)
@@ -1093,6 +1564,8 @@ async def run_eval_batch(
     _emit("=" * 80)
     _emit(f"{agent_name} - Concurrent Eval Batch Runner")
     _emit(f"Endpoint URL: {endpoint_url}")
+    if req_format == "adk-reasoning-engine":
+        _emit("Protocol    : Vertex AI ADK Reasoning Engine (session-per-conversation)")
     if resolved_db and suite_id:
         _emit(f"SQLite Suite: {suite_id} ({total_cases} cases x {total_runs} run(s) = {total_iterations} iterations)")
     else:
@@ -1141,62 +1614,101 @@ async def run_eval_batch(
                 turn_records: list[dict[str, Any]] = []
                 cached_map = cached_turns_by_id.get(q_id, {})
 
-                for t_idx, turn in enumerate(turns, 1):
-                    if target_turn is not None and t_idx > target_turn:
-                        break
+                adk_user_id = str(req_cfg.get("user_id") or f"ask-eval-{q_id}-r{run_idx}")
+                adk_session_id: str | None = None
+                session_error: str | None = None
 
-                    question = turn["question"]
-                    if target_turn is not None and t_idx < target_turn and t_idx in cached_map:
-                        cached_tr = cached_map[t_idx]
-                        cached_text = (cached_tr.get("raw_response") or {}).get("text", "")
-                        history_turns.append({"question": question, "answer": cached_text})
-                        turn_records.append(cached_tr)
-                        continue
+                if use_adk_session:
+                    try:
+                        adk_session_id = await _create_adk_session(
+                            http_client,
+                            endpoint_url=endpoint_url,
+                            auth_cfg=config.get("auth") or {},
+                            user_id=adk_user_id,
+                            explicit_token=explicit_token,
+                            extra_headers=req_cfg.get("extra_headers"),
+                        )
+                    except Exception as exc:
+                        session_error = f"ADK create_session failed: {exc}"
 
-                    exec_data = await execute_turn(
-                        history_turns=list(history_turns),
-                        question=question,
-                        client=http_client,
-                        config=config,
-                        explicit_token=explicit_token,
-                        adapter=adapter,
-                        rate_limiter=agent_limiter,
-                    )
-                    raw_response = exec_data["raw_response"]
-                    history_turns.append(
-                        {"question": question, "answer": raw_response.get("text", "")}
-                    )
+                try:
+                    for t_idx, turn in enumerate(turns, 1):
+                        if target_turn is not None and t_idx > target_turn:
+                            break
 
-                    default_rev = {
-                        "status": "PENDING_REVIEW",
-                        "score": 0.0,
-                        "behavior_check": "",
-                        "answer_check": "",
-                        "comment": "",
-                    }
-                    turn_record: dict[str, Any] = {
-                        "turn": t_idx,
-                        "question": question,
-                        "raw_response": raw_response,
-                        "expected_answer": turn["expected_answer"],
-                        "expected_behavior": turn["expected_behavior"],
-                        "eval_review": dict(default_rev),
-                    }
+                        question = turn["question"]
+                        if target_turn is not None and t_idx < target_turn and t_idx in cached_map:
+                            cached_tr = cached_map[t_idx]
+                            cached_text = (cached_tr.get("raw_response") or {}).get("text", "")
+                            history_turns.append({"question": question, "answer": cached_text})
+                            turn_records.append(cached_tr)
+                            continue
 
-                    if evaluate:
-                        eval_input = dict(turn_record)
-                        eval_input["id"] = f"{q_id} (Turn {t_idx})"
-                        turn_record["eval_review"] = await evaluate_turn_result(
-                            record=eval_input,
-                            history=list(turn_records),
-                            agent_name=agent_name,
-                            judge_cfg=judge_cfg,
-                            domain_rubric=domain_rubric,
-                            judge_semaphore=judge_semaphore,
-                            judge_rate_limiter=judge_limiter,
+                        if session_error:
+                            raw_response: dict[str, Any] = {
+                                "text": "",
+                                "sources": [],
+                                "error": session_error,
+                            }
+                        else:
+                            exec_data = await execute_turn(
+                                history_turns=list(history_turns),
+                                question=question,
+                                client=http_client,
+                                config=config,
+                                explicit_token=explicit_token,
+                                adapter=adapter,
+                                rate_limiter=agent_limiter,
+                                session_id=adk_session_id,
+                                user_id=adk_user_id if req_format == "adk-reasoning-engine" else None,
+                            )
+                            raw_response = exec_data["raw_response"]
+
+                        history_turns.append(
+                            {"question": question, "answer": raw_response.get("text", "")}
                         )
 
-                    turn_records.append(turn_record)
+                        default_rev = {
+                            "status": "PENDING_REVIEW",
+                            "score": 0.0,
+                            "behavior_check": "",
+                            "answer_check": "",
+                            "comment": "",
+                        }
+                        turn_record: dict[str, Any] = {
+                            "turn": t_idx,
+                            "question": question,
+                            "raw_response": raw_response,
+                            "expected_answer": turn["expected_answer"],
+                            "expected_behavior": turn["expected_behavior"],
+                            "eval_review": dict(default_rev),
+                        }
+
+                        if evaluate:
+                            eval_input = dict(turn_record)
+                            eval_input["id"] = f"{q_id} (Turn {t_idx})"
+                            turn_record["eval_review"] = await evaluate_turn_result(
+                                record=eval_input,
+                                history=list(turn_records),
+                                agent_name=agent_name,
+                                judge_cfg=judge_cfg,
+                                domain_rubric=domain_rubric,
+                                judge_semaphore=judge_semaphore,
+                                judge_rate_limiter=judge_limiter,
+                            )
+
+                        turn_records.append(turn_record)
+                finally:
+                    if use_adk_session and adk_session_id:
+                        await _delete_adk_session(
+                            http_client,
+                            endpoint_url=endpoint_url,
+                            auth_cfg=config.get("auth") or {},
+                            user_id=adk_user_id,
+                            session_id=adk_session_id,
+                            explicit_token=explicit_token,
+                            extra_headers=req_cfg.get("extra_headers"),
+                        )
 
                 elapsed = round(time.perf_counter() - t0, 2)
                 conv_review = _aggregate_conversation_review(turn_records, evaluate=evaluate)
@@ -1360,13 +1872,28 @@ def main() -> None:
     parser.add_argument("--config", type=Path, default=None, help="Path to eval config JSON")
     parser.add_argument("--input", "-i", type=Path, default=None, help="Input eval questions JSON")
     parser.add_argument("--output", "-o", type=Path, default=None, help="Output results JSON")
-    parser.add_argument("--endpoint", "--url", dest="endpoint", type=str, default=None, help="Agent chat endpoint URL")
+    parser.add_argument("--endpoint", "--url", dest="endpoint", type=str, default=None, help="Agent chat endpoint URL or resource ID")
     parser.add_argument("--agent-name", type=str, default=None, help="Display name of the agent under test")
-    parser.add_argument("--auth-mode", choices=["none", "gcloud-id-token", "bearer-env", "header-env"], default=None, help="Endpoint auth mode")
-    parser.add_argument("--gcloud-account", type=str, default=None, help="Optional gcloud account for identity token")
+    parser.add_argument(
+        "--auth-mode",
+        choices=["auto", "none", "gcloud-id-token", "gcloud-access-token", "bearer-env", "header-env"],
+        default=None,
+        help="Endpoint auth mode",
+    )
+    parser.add_argument("--gcloud-account", type=str, default=None, help="Optional gcloud account for identity/access token")
     parser.add_argument("--token", type=str, default=None, help="Explicit Bearer/API token override")
-    parser.add_argument("--request-format", choices=["gemini-contents", "openai-messages", "simple-chat"], default=None, help="Request payload preset")
-    parser.add_argument("--response-mode", choices=["sse", "json"], default=None, help="Response parsing mode")
+    parser.add_argument(
+        "--request-format",
+        choices=["auto", "gemini-contents", "openai-messages", "simple-chat", "adk-reasoning-engine"],
+        default=None,
+        help="Request payload preset",
+    )
+    parser.add_argument(
+        "--response-mode",
+        choices=["auto", "sse", "json", "adk-stream", "adk-json"],
+        default=None,
+        help="Response parsing mode",
+    )
     parser.add_argument("--adapter", type=Path, default=None, help="Optional Python adapter with build_request()/parse_response()")
     parser.add_argument("--rubric", type=Path, default=None, help="Optional markdown file with domain-specific judge rules")
     parser.add_argument("--id", type=str, default=None, help="Comma-separated case IDs to run (e.g. Q1,E003)")

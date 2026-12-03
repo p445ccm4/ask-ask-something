@@ -34,10 +34,17 @@ from .deploy_service import (
     execute_deploy,
     preview_deploy,
 )
+from .endpoint_resolver import detect_endpoint_target, resolve_endpoint_target_async
+from .eval_runner import get_gcloud_access_token
 from .eval_service import EvalRunRequest, EvalService
 from .workspaces import ProjectEntry, ProjectRegistry, inspect_workspace_git
 
 logger = logging.getLogger(__name__)
+
+
+class ResolveEndpointRequest(BaseModel):
+    target: str = ""
+    probe: bool = True
 
 
 class CreateProjectRequest(BaseModel):
@@ -807,6 +814,37 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except (ValueError, FileNotFoundError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/eval/resolve-endpoint")
+    async def resolve_eval_endpoint(req: ResolveEndpointRequest) -> dict[str, Any]:
+        raw = req.target.strip()
+        try:
+            detected = detect_endpoint_target(raw)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        should_probe = req.probe and (
+            detected.needs_remote_resolution
+            or detected.target_kind == "vertex_agent_engine"
+        )
+        if not should_probe:
+            return {"ok": True, "resolved": detected.to_dict()}
+
+        async def _token_provider() -> str:
+            return await asyncio.to_thread(get_gcloud_access_token)
+
+        try:
+            resolved = await resolve_endpoint_target_async(
+                raw,
+                fetch_remote=True,
+                probe_metadata=True,
+                async_token_provider=_token_provider,
+            )
+            return {"ok": True, "resolved": resolved.to_dict()}
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except RuntimeError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.get("/eval/jobs/{job_id}/stream")

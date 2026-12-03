@@ -20,7 +20,12 @@ import {
 } from "@ag-workbench/components/FolderBrowser";
 import { DEFAULT_MODEL_OPTIONS } from "@ag-workbench/constants";
 import type { ModelOption } from "@ag-workbench/types";
+import { AgentEndpointField } from "@/components/AgentEndpointField";
 import { apiUrl } from "@/lib/basePath";
+import {
+  detectEndpointTarget,
+  extractOverrideModesFromConfig,
+} from "@/lib/endpointTarget";
 import {
   DEFAULT_JUDGE_MODEL_ID,
   resolveJudgeModelOptions,
@@ -42,8 +47,6 @@ export interface ProjectConfigSavePayload {
   environments: Partial<Record<EnvName, string>>;
   sharedSuite: {
     name: string;
-    authMode: string;
-    responseMode: string;
     judgeModel: string;
     judgeLocation: string;
     judgeProjectId: string;
@@ -57,6 +60,12 @@ export interface ProjectConfigSavePayload {
         suiteId: string | null;
         suiteName: string;
         endpoint: string;
+        resolvedEndpoint?: string;
+        authOverride: string;
+        requestOverride: string;
+        responseOverride: string;
+        sourceTarget?: string;
+        displayName?: string;
         extraConfig: Record<string, unknown>;
       }
     >
@@ -80,6 +89,12 @@ export interface ProjectConfigFormProps {
 interface EnvTabState {
   repoPath: string;
   endpoint: string;
+  resolvedEndpoint: string;
+  authOverride: string;
+  requestOverride: string;
+  responseOverride: string;
+  sourceTarget: string;
+  displayName: string;
   suiteId: string | null;
   suiteName: string;
   extraConfig: Record<string, unknown>;
@@ -88,6 +103,12 @@ interface EnvTabState {
 const EMPTY_TAB = (): EnvTabState => ({
   repoPath: "",
   endpoint: "",
+  resolvedEndpoint: "",
+  authOverride: "auto",
+  requestOverride: "auto",
+  responseOverride: "auto",
+  sourceTarget: "",
+  displayName: "",
   suiteId: null,
   suiteName: "",
   extraConfig: {},
@@ -125,8 +146,6 @@ export function ProjectConfigForm({
 
   // Project / Shared Eval Suite Config Fields
   const [suiteName, setSuiteName] = useState("");
-  const [authMode, setAuthMode] = useState("none");
-  const [responseMode, setResponseMode] = useState("sse");
   const [judgeModel, setJudgeModel] = useState(DEFAULT_JUDGE_MODEL_ID);
   const [judgeLocation, setJudgeLocation] = useState("global");
   const [judgeProjectId, setJudgeProjectId] = useState("");
@@ -173,8 +192,6 @@ export function ProjectConfigForm({
       setDefaultEnv("dev");
       setEnvTab("dev");
       setSuiteName("Default Eval Suite");
-      setAuthMode("none");
-      setResponseMode("sse");
       setJudgeModel(DEFAULT_JUDGE_MODEL_ID);
       setJudgeLocation("global");
       setJudgeProjectId("");
@@ -263,9 +280,21 @@ export function ProjectConfigForm({
             string,
             unknown
           >;
+          const endpointVal = String(
+            cfg.endpoint || ov.active_suite?.endpoint || ""
+          );
+          const overrides = extractOverrideModesFromConfig({
+            ...cfg,
+            endpoint: endpointVal,
+          });
           nextTabs[env] = {
             ...nextTabs[env],
-            endpoint: String(cfg.endpoint || ov.active_suite?.endpoint || ""),
+            endpoint: endpointVal,
+            authOverride: overrides.authOverride,
+            requestOverride: overrides.requestOverride,
+            responseOverride: overrides.responseOverride,
+            sourceTarget: String(cfg.source_target || ""),
+            displayName: String(cfg.display_name || ""),
             suiteId: ov.active_suite?.id || null,
             suiteName: ov.active_suite?.name || "",
             extraConfig: cfg,
@@ -283,8 +312,6 @@ export function ProjectConfigForm({
         const cfg = (primarySuite?.config ||
           primaryOverview?.config ||
           {}) as Record<string, unknown>;
-        const authCfg = (cfg.auth || {}) as Record<string, unknown>;
-        const respCfg = (cfg.response || {}) as Record<string, unknown>;
         const judgeCfg = (cfg.judge || {}) as Record<string, unknown>;
 
         setSuiteName(
@@ -292,8 +319,6 @@ export function ProjectConfigForm({
             primaryOverview?.active_suite?.name ||
             "Default Eval Suite"
         );
-        setAuthMode(String(authCfg.mode || "none"));
-        setResponseMode(String(respCfg.mode || "sse"));
         setJudgeModel(String(judgeCfg.model || DEFAULT_JUDGE_MODEL_ID));
         setJudgeLocation(String(judgeCfg.location || "global"));
         setJudgeProjectId(String(judgeCfg.project_id || ""));
@@ -381,6 +406,20 @@ export function ProjectConfigForm({
       );
       return;
     }
+
+    for (const env of ENV_ORDER) {
+      if (!cleanedEnvs[env]) continue;
+      const ep = tabStates[env].endpoint.trim();
+      if (ep) {
+        const det = detectEndpointTarget(ep);
+        if (det.targetKind === "invalid" && det.error) {
+          setEnvTab(env);
+          setError(`${env.toUpperCase()} endpoint: ${det.error}`);
+          return;
+        }
+      }
+    }
+
     const chosenActiveEnv: EnvName = cleanedEnvs[defaultEnv]
       ? defaultEnv
       : (ENV_ORDER.find((env) => Boolean(cleanedEnvs[env])) as EnvName);
@@ -394,6 +433,12 @@ export function ProjectConfigForm({
         suiteName:
           tabStates[env].suiteName || suiteName.trim() || "Default Eval Suite",
         endpoint: tabStates[env].endpoint.trim(),
+        resolvedEndpoint: tabStates[env].resolvedEndpoint || undefined,
+        authOverride: tabStates[env].authOverride,
+        requestOverride: tabStates[env].requestOverride,
+        responseOverride: tabStates[env].responseOverride,
+        sourceTarget: tabStates[env].sourceTarget || undefined,
+        displayName: tabStates[env].displayName || undefined,
         extraConfig: tabStates[env].extraConfig,
       };
     }
@@ -409,8 +454,6 @@ export function ProjectConfigForm({
         environments: cleanedEnvs,
         sharedSuite: {
           name: suiteName.trim() || "Default Eval Suite",
-          authMode,
-          responseMode,
           judgeModel: judgeModel.trim() || DEFAULT_JUDGE_MODEL_ID,
           judgeLocation: judgeLocation.trim() || "global",
           judgeProjectId: judgeProjectId.trim(),
@@ -470,8 +513,7 @@ export function ProjectConfigForm({
                 : "Create New Project"}
             </h1>
             <p className="hint-text mt-0.5">
-              Configure project-level eval defaults and per-environment repo paths
-              &amp; endpoints.
+              Configure judge defaults and per-environment repository paths &amp; agent endpoints.
             </p>
           </div>
         </div>
@@ -490,17 +532,26 @@ export function ProjectConfigForm({
       </div>
 
       {error && (
-        <div className="alert alert-danger text-xs">
+        <div className="alert alert-danger items-start gap-3 text-xs">
           <AlertTriangle className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
-          <span>{error}</span>
+          <span className="min-w-0 flex-1">{error}</span>
+          <button
+            type="button"
+            onClick={() => setError(null)}
+            aria-label="Dismiss error"
+            title="Dismiss error"
+            className="btn btn-sm btn-icon btn-ghost shrink-0"
+          >
+            <X className="size-3.5 shrink-0" aria-hidden="true" />
+          </button>
         </div>
       )}
 
-      {/* TOP SECTION: Project-Level & Eval Suite Config */}
+      {/* TOP SECTION: Project-Level & Judge Config */}
       <div className="space-y-3 rounded-xl border border-bea-border bg-bea-surface-subtle p-4">
         <div className="flex items-center justify-between gap-2">
           <span className="text-xs font-bold tracking-wide text-bea-text-strong uppercase">
-            Project &amp; Eval Suite Configuration
+            Project &amp; Eval Judge Defaults
           </span>
           {loadingSuites && (
             <span className="hint-text inline-flex items-center gap-1.5">
@@ -569,37 +620,6 @@ export function ProjectConfigForm({
           </div>
           <div>
             <label className="mb-1 block text-xs font-semibold text-bea-text-strong">
-              Auth Mode
-            </label>
-            <select
-              value={authMode}
-              onChange={(e) => setAuthMode(e.target.value)}
-              className="select select-sm"
-            >
-              <option value="none">None</option>
-              <option value="gcloud-id-token">GCP ID Token</option>
-              <option value="bearer-env">Bearer Env</option>
-              <option value="header-env">Header Env</option>
-            </select>
-          </div>
-          <div>
-            <label className="mb-1 block text-xs font-semibold text-bea-text-strong">
-              Response Mode
-            </label>
-            <select
-              value={responseMode}
-              onChange={(e) => setResponseMode(e.target.value)}
-              className="select select-sm"
-            >
-              <option value="sse">SSE Stream</option>
-              <option value="json">JSON</option>
-            </select>
-          </div>
-        </div>
-
-        <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-          <div>
-            <label className="mb-1 block text-xs font-semibold text-bea-text-strong">
               Judge Model
             </label>
             <select
@@ -625,18 +645,19 @@ export function ProjectConfigForm({
               className="input input-sm font-mono"
             />
           </div>
-          <div>
-            <label className="mb-1 block text-xs font-semibold text-bea-text-strong">
-              Vertex Judge Project ID
-            </label>
-            <input
-              type="text"
-              value={judgeProjectId}
-              onChange={(e) => setJudgeProjectId(e.target.value)}
-              placeholder="Optional (defaults to active)"
-              className="input input-sm font-mono"
-            />
-          </div>
+        </div>
+
+        <div>
+          <label className="mb-1 block text-xs font-semibold text-bea-text-strong">
+            Vertex Judge Project ID
+          </label>
+          <input
+            type="text"
+            value={judgeProjectId}
+            onChange={(e) => setJudgeProjectId(e.target.value)}
+            placeholder="Optional (defaults to active gcloud / GOOGLE_CLOUD_PROJECT)"
+            className="input input-sm font-mono"
+          />
         </div>
 
         <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
@@ -664,7 +685,7 @@ export function ProjectConfigForm({
               onChange={(e) => setApplyToAllEnvs(e.target.checked)}
               className="checkbox"
             />
-            <span>Sync eval settings across configured environments</span>
+            <span>Sync judge &amp; rubric across configured environments</span>
           </label>
         </div>
 
@@ -814,24 +835,68 @@ export function ProjectConfigForm({
             </div>
           )}
 
-          {/* Endpoint URL */}
-          <div>
-            <label className="mb-1 block text-xs font-semibold text-bea-text-strong">
-              {envTab.toUpperCase()} Agent Endpoint URL
-            </label>
-            <input
-              type="url"
-              value={currentTab.endpoint}
-              onChange={(e) =>
-                setTabStates((prev) => ({
+          {/* Agent Endpoint (single human-readable field with auto-detection) */}
+          <AgentEndpointField
+            label={`${envTab.toUpperCase()} Agent Endpoint`}
+            value={currentTab.endpoint}
+            authOverride={currentTab.authOverride}
+            requestOverride={currentTab.requestOverride}
+            responseOverride={currentTab.responseOverride}
+            sourceTarget={currentTab.sourceTarget}
+            displayName={currentTab.displayName}
+            placeholder={
+              envTab === "dev"
+                ? "Cloud Run URL, Gemini Enterprise URL, Agent Engine ID, or localhost:8080/chat"
+                : `Paste ${envTab.toUpperCase()} Cloud Run URL, Gemini Enterprise URL, or Agent Engine ID`
+            }
+            onChangeValue={(nextValue) =>
+              setTabStates((prev) => {
+                const prevTab = prev[envTab];
+                const changed = nextValue.trim() !== prevTab.endpoint.trim();
+                return {
                   ...prev,
-                  [envTab]: { ...prev[envTab], endpoint: e.target.value },
-                }))
-              }
-              placeholder={`https://your-agent-${envTab}.run.app/chat`}
-              className="input input-sm font-mono"
-            />
-          </div>
+                  [envTab]: {
+                    ...prevTab,
+                    endpoint: nextValue,
+                    ...(changed
+                      ? {
+                          resolvedEndpoint: "",
+                          sourceTarget: "",
+                          displayName: "",
+                        }
+                      : {}),
+                  },
+                };
+              })
+            }
+            onChangeOverrides={(next) =>
+              setTabStates((prev) => ({
+                ...prev,
+                [envTab]: {
+                  ...prev[envTab],
+                  authOverride: next.authOverride,
+                  requestOverride: next.requestOverride,
+                  responseOverride: next.responseOverride,
+                },
+              }))
+            }
+            onResolvedRemote={(resolved) =>
+              setTabStates((prev) => ({
+                ...prev,
+                [envTab]: {
+                  ...prev[envTab],
+                  resolvedEndpoint: resolved.normalized_endpoint,
+                  sourceTarget:
+                    resolved.raw_target &&
+                    resolved.raw_target.trim() !==
+                      resolved.normalized_endpoint.trim()
+                      ? resolved.raw_target
+                      : "",
+                  displayName: resolved.display_name || "",
+                },
+              }))
+            }
+          />
         </div>
       </div>
 

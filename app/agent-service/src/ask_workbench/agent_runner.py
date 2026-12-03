@@ -380,7 +380,7 @@ def build_host_tools(
         rubric_md: str | None = None,
         is_default: bool | None = None,
     ) -> dict[str, Any]:
-        """Create or update an Eval Suite's endpoint config, domain rubric, or metadata directly in SQLite (never writes to target repo)."""
+        """Create or update an Eval Suite's endpoint config, domain rubric, or metadata directly in SQLite (never writes to target repo). Endpoint accepts Cloud Run, Workbench/local URLs, Vertex AI Reasoning Engine resources, or Gemini Enterprise Console URLs (auth/protocol auto-detected when set to 'auto' or omitted)."""
 
         def _run() -> dict[str, Any]:
             proj = _current_project()

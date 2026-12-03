@@ -1,14 +1,17 @@
 "use client";
 
 import React, { useEffect, useMemo, useState } from "react";
-import { AlertTriangle, Check, Settings2, Trash2, X } from "lucide-react";
+import { AlertTriangle, Check, Loader2, Settings2, Trash2, X } from "lucide-react";
 import { DEFAULT_MODEL_OPTIONS } from "@ag-workbench/constants";
 import type { ModelOption } from "@ag-workbench/types";
+import { AgentEndpointField } from "@/components/AgentEndpointField";
 import { apiUrl } from "@/lib/basePath";
+import { extractOverrideModesFromConfig } from "@/lib/endpointTarget";
 import {
   DEFAULT_JUDGE_MODEL_ID,
   resolveJudgeModelOptions,
 } from "@/lib/judgeModels";
+import { resolveEndpointTargetIfNeeded } from "@/lib/projectConfigClient";
 import type { EnvName, EvalSuiteFull } from "@/lib/types";
 
 interface SuiteModalProps {
@@ -42,8 +45,12 @@ export function SuiteModal({
   const [name, setName] = useState("");
   const [description, setDescription] = useState("");
   const [endpoint, setEndpoint] = useState("");
-  const [authMode, setAuthMode] = useState("none");
-  const [responseMode, setResponseMode] = useState("sse");
+  const [resolvedEndpoint, setResolvedEndpoint] = useState("");
+  const [authOverride, setAuthOverride] = useState("auto");
+  const [requestOverride, setRequestOverride] = useState("auto");
+  const [responseOverride, setResponseOverride] = useState("auto");
+  const [sourceTarget, setSourceTarget] = useState("");
+  const [displayName, setDisplayName] = useState("");
   const [judgeModel, setJudgeModel] = useState(DEFAULT_JUDGE_MODEL_ID);
   const [judgeProjectId, setJudgeProjectId] = useState("");
   const [judgeLocation, setJudgeLocation] = useState("global");
@@ -78,14 +85,17 @@ export function SuiteModal({
         .then((s) => {
           if (!active) return;
           const cfg = (s.config || {}) as Record<string, unknown>;
-          const authCfg = (cfg.auth || {}) as Record<string, unknown>;
-          const respCfg = (cfg.response || {}) as Record<string, unknown>;
+          const overrides = extractOverrideModesFromConfig(cfg);
           const judgeCfg = (cfg.judge || {}) as Record<string, unknown>;
           setName(s.name || "");
           setDescription(s.description || "");
           setEndpoint(String(cfg.endpoint || ""));
-          setAuthMode(String(authCfg.mode || "none"));
-          setResponseMode(String(respCfg.mode || "sse"));
+          setResolvedEndpoint("");
+          setAuthOverride(overrides.authOverride);
+          setRequestOverride(overrides.requestOverride);
+          setResponseOverride(overrides.responseOverride);
+          setSourceTarget(String(cfg.source_target || ""));
+          setDisplayName(String(cfg.display_name || ""));
           setJudgeModel(String(judgeCfg.model || DEFAULT_JUDGE_MODEL_ID));
           setJudgeProjectId(String(judgeCfg.project_id || ""));
           setJudgeLocation(String(judgeCfg.location || "global"));
@@ -108,8 +118,12 @@ export function SuiteModal({
     setName("");
     setDescription("");
     setEndpoint("");
-    setAuthMode("none");
-    setResponseMode("sse");
+    setResolvedEndpoint("");
+    setAuthOverride("auto");
+    setRequestOverride("auto");
+    setResponseOverride("auto");
+    setSourceTarget("");
+    setDisplayName("");
     setJudgeModel(DEFAULT_JUDGE_MODEL_ID);
     setJudgeProjectId("");
     setJudgeLocation("global");
@@ -138,16 +152,26 @@ export function SuiteModal({
     setSaving(true);
     setError(null);
     try {
+      const resolved = await resolveEndpointTargetIfNeeded(
+        endpoint,
+        sourceTarget,
+        displayName,
+        resolvedEndpoint || undefined
+      );
       const nextConfig: Record<string, unknown> = {
         ...extraConfig,
-        endpoint: endpoint.trim(),
+        endpoint: resolved.endpoint,
         auth: {
           ...((extraConfig.auth as Record<string, unknown>) || {}),
-          mode: authMode,
+          mode: authOverride || "auto",
+        },
+        request: {
+          ...((extraConfig.request as Record<string, unknown>) || {}),
+          format: requestOverride || "auto",
         },
         response: {
           ...((extraConfig.response as Record<string, unknown>) || {}),
-          mode: responseMode,
+          mode: responseOverride || "auto",
         },
         judge: {
           ...((extraConfig.judge as Record<string, unknown>) || {}),
@@ -158,6 +182,16 @@ export function SuiteModal({
             : {}),
         },
       };
+      if (resolved.sourceTarget) {
+        nextConfig.source_target = resolved.sourceTarget;
+      } else {
+        delete nextConfig.source_target;
+      }
+      if (resolved.displayName) {
+        nextConfig.display_name = resolved.displayName;
+      } else {
+        delete nextConfig.display_name;
+      }
 
       const isEdit = mode === "edit" && Boolean(suiteId);
       const url = isEdit
@@ -235,7 +269,7 @@ export function SuiteModal({
       >
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-2.5">
-            <Settings2 className="size-5 shrink-0 text-solar-red" />
+            <Settings2 className="size-5 shrink-0 text-solar-red" aria-hidden="true" />
             <div>
               <h3 className="text-section-title leading-tight">
                 {mode === "edit" ? "Eval Suite Settings" : "Create Eval Suite"} (
@@ -252,16 +286,26 @@ export function SuiteModal({
             onClick={onClose}
             disabled={saving}
             aria-label="Close modal"
+            title="Close modal"
             className="btn btn-sm btn-icon btn-ghost"
           >
-            <X className="size-4 shrink-0" />
+            <X className="size-4 shrink-0" aria-hidden="true" />
           </button>
         </div>
 
         {error && (
-          <div className="alert alert-danger text-xs">
-            <AlertTriangle className="mt-0.5 size-4 shrink-0" />
-            <span>{error}</span>
+          <div className="alert alert-danger items-start gap-3 text-xs">
+            <AlertTriangle className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
+            <span className="min-w-0 flex-1">{error}</span>
+            <button
+              type="button"
+              onClick={() => setError(null)}
+              aria-label="Dismiss error"
+              title="Dismiss error"
+              className="btn btn-sm btn-icon btn-ghost shrink-0"
+            >
+              <X className="size-3.5 shrink-0" aria-hidden="true" />
+            </button>
           </div>
         )}
 
@@ -299,48 +343,42 @@ export function SuiteModal({
               </div>
             </div>
 
-            <div>
-              <label className="mb-1 block text-xs font-semibold text-bea-text-strong">
-                Agent Endpoint URL
-              </label>
-              <input
-                type="url"
-                value={endpoint}
-                onChange={(e) => setEndpoint(e.target.value)}
-                placeholder="https://service-url.run.app/chat"
-                className="input input-sm font-mono"
-              />
-            </div>
+            <AgentEndpointField
+              label="Agent Endpoint"
+              value={endpoint}
+              authOverride={authOverride}
+              requestOverride={requestOverride}
+              responseOverride={responseOverride}
+              sourceTarget={sourceTarget}
+              displayName={displayName}
+              onChangeValue={(nextValue) => {
+                const changed = nextValue.trim() !== endpoint.trim();
+                setEndpoint(nextValue);
+                if (changed) {
+                  setResolvedEndpoint("");
+                  setSourceTarget("");
+                  setDisplayName("");
+                }
+              }}
+              onChangeOverrides={(next) => {
+                setAuthOverride(next.authOverride);
+                setRequestOverride(next.requestOverride);
+                setResponseOverride(next.responseOverride);
+              }}
+              onResolvedRemote={(resolved) => {
+                setResolvedEndpoint(resolved.normalized_endpoint);
+                setSourceTarget(
+                  resolved.raw_target &&
+                    resolved.raw_target.trim() !==
+                      resolved.normalized_endpoint.trim()
+                    ? resolved.raw_target
+                    : ""
+                );
+                setDisplayName(resolved.display_name || "");
+              }}
+            />
 
-            <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-              <div>
-                <label className="mb-1 block text-xs font-semibold text-bea-text-strong">
-                  Auth Mode
-                </label>
-                <select
-                  value={authMode}
-                  onChange={(e) => setAuthMode(e.target.value)}
-                  className="select select-sm"
-                >
-                  <option value="none">None</option>
-                  <option value="gcloud-id-token">GCP ID Token</option>
-                  <option value="bearer-env">Bearer Env</option>
-                  <option value="header-env">Header Env</option>
-                </select>
-              </div>
-              <div>
-                <label className="mb-1 block text-xs font-semibold text-bea-text-strong">
-                  Response Mode
-                </label>
-                <select
-                  value={responseMode}
-                  onChange={(e) => setResponseMode(e.target.value)}
-                  className="select select-sm"
-                >
-                  <option value="sse">SSE Stream</option>
-                  <option value="json">JSON</option>
-                </select>
-              </div>
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
               <div>
                 <label className="mb-1 block text-xs font-semibold text-bea-text-strong">
                   Judge Model
@@ -368,9 +406,6 @@ export function SuiteModal({
                   className="input input-sm font-mono"
                 />
               </div>
-            </div>
-
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               <div>
                 <label className="mb-1 block text-xs font-semibold text-bea-text-strong">
                   Vertex Judge Project ID (optional)
@@ -379,22 +414,21 @@ export function SuiteModal({
                   type="text"
                   value={judgeProjectId}
                   onChange={(e) => setJudgeProjectId(e.target.value)}
-                  placeholder="Defaults to active gcloud / GOOGLE_CLOUD_PROJECT"
+                  placeholder="Active gcloud project"
                   className="input input-sm font-mono"
                 />
               </div>
-              <div className="flex items-end pb-2">
-                <label className="flex cursor-pointer items-center gap-2 text-xs font-semibold text-bea-text-strong">
-                  <input
-                    type="checkbox"
-                    checked={isDefault}
-                    onChange={(e) => setIsDefault(e.target.checked)}
-                    className="checkbox"
-                  />
-                  Set as default suite for {env.toUpperCase()}
-                </label>
-              </div>
             </div>
+
+            <label className="flex cursor-pointer items-center gap-2 text-xs font-semibold text-bea-text-strong">
+              <input
+                type="checkbox"
+                checked={isDefault}
+                onChange={(e) => setIsDefault(e.target.checked)}
+                className="checkbox"
+              />
+              Set as default suite for {env.toUpperCase()}
+            </label>
 
             <div>
               <label className="mb-1 block text-xs font-semibold text-bea-text-strong">
@@ -425,7 +459,12 @@ export function SuiteModal({
                         onClick={handleDelete}
                         className="btn btn-sm btn-danger"
                       >
-                        Confirm
+                        {saving ? (
+                          <Loader2 className="size-3.5 shrink-0 animate-spin" aria-hidden="true" />
+                        ) : (
+                          <Trash2 className="size-3.5 shrink-0" aria-hidden="true" />
+                        )}
+                        <span>Confirm</span>
                       </button>
                       <button
                         type="button"
@@ -433,7 +472,8 @@ export function SuiteModal({
                         onClick={() => setConfirmDelete(false)}
                         className="btn btn-sm btn-secondary"
                       >
-                        Cancel
+                        <X className="size-3.5 shrink-0" aria-hidden="true" />
+                        <span>Keep</span>
                       </button>
                     </div>
                   ) : (
@@ -443,7 +483,7 @@ export function SuiteModal({
                       onClick={() => setConfirmDelete(true)}
                       className="btn btn-sm btn-ghost text-bea-burgundy hover:bg-bea-coral/20"
                     >
-                      <Trash2 className="size-3.5 shrink-0" />
+                      <Trash2 className="size-3.5 shrink-0" aria-hidden="true" />
                       <span>Delete Suite</span>
                     </button>
                   ))}
@@ -454,16 +494,24 @@ export function SuiteModal({
                   type="button"
                   onClick={onClose}
                   disabled={saving}
-                  className="btn btn-sm btn-secondary"
+                  className="btn btn-secondary"
                 >
-                  Cancel
+                  <X
+                    className="size-4 shrink-0 text-bea-text-secondary"
+                    aria-hidden="true"
+                  />
+                  <span>Cancel</span>
                 </button>
                 <button
                   type="submit"
                   disabled={saving}
-                  className="btn btn-sm btn-solar"
+                  className="btn btn-solar"
                 >
-                  <Check className="size-3.5 shrink-0" />
+                  {saving ? (
+                    <Loader2 className="size-4 shrink-0 animate-spin" aria-hidden="true" />
+                  ) : (
+                    <Check className="size-4 shrink-0" aria-hidden="true" />
+                  )}
                   <span>
                     {saving
                       ? "Saving..."
