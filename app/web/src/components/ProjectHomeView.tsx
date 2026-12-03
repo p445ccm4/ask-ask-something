@@ -92,7 +92,10 @@ export function ProjectHomeView() {
     return (
       <div className="flex flex-1 items-center justify-center p-6">
         <div className="flex items-center gap-2 text-sm text-bea-text-secondary">
-          <Loader2 className="size-4 animate-spin text-solar-red" />
+          <Loader2
+            className="size-4 shrink-0 animate-spin text-solar-red"
+            aria-hidden="true"
+          />
           <span>Loading projects...</span>
         </div>
       </div>
@@ -104,7 +107,7 @@ export function ProjectHomeView() {
       <div className="flex flex-1 items-center justify-center p-6">
         <div className="card w-full max-w-md space-y-4 text-center">
           <div className="mx-auto flex size-11 items-center justify-center rounded-xl bg-bea-coral/25 text-solar-red">
-            <AlertTriangle className="size-5" />
+            <AlertTriangle className="size-5 shrink-0" aria-hidden="true" />
           </div>
           <div>
             <h1 className="text-section-title">Unable to load projects</h1>
@@ -118,11 +121,11 @@ export function ProjectHomeView() {
               onClick={() => void reloadProjects()}
               className="btn btn-sm btn-secondary"
             >
-              <RefreshCw className="size-3.5 shrink-0" />
+              <RefreshCw className="size-3.5 shrink-0" aria-hidden="true" />
               <span>Retry</span>
             </button>
             <Link href={getNewProjectHref()} className="btn btn-sm btn-solar">
-              <FolderPlus className="size-3.5 shrink-0" />
+              <FolderPlus className="size-3.5 shrink-0" aria-hidden="true" />
               <span>New Project</span>
             </Link>
           </div>
@@ -136,13 +139,13 @@ export function ProjectHomeView() {
       <div className="flex flex-1 items-center justify-center overflow-y-auto p-6">
         <div className="card w-full max-w-xl space-y-5 p-8 text-center">
           <div className="white-on-solar mx-auto flex size-12 items-center justify-center rounded-2xl shadow-sm">
-            <Sparkles className="size-6" />
+            <Sparkles className="size-6 shrink-0" aria-hidden="true" />
           </div>
           <div className="space-y-1.5">
             <h1 className="text-page-title">
               Create Your First AskAsk* Project
             </h1>
-            <p className="text-muted mx-auto max-w-md text-sm">
+            <p className="text-muted mx-auto max-w-md">
               Register one or more environment repositories (SBX, DEV, UAT,
               PROD) to run concurrent multi-turn Evals, compare environments, and
               debug with the Maintainer Agent.
@@ -152,30 +155,39 @@ export function ProjectHomeView() {
           <div className="grid grid-cols-1 gap-2.5 text-left sm:grid-cols-3">
             <div className="rounded-xl border border-bea-border bg-bea-surface-subtle p-3">
               <div className="flex items-center gap-1.5 text-xs font-bold text-bea-text-strong">
-                <FolderGit2 className="size-3.5 shrink-0 text-solar-red" />
+                <FolderGit2
+                  className="size-3.5 shrink-0 text-solar-red"
+                  aria-hidden="true"
+                />
                 <span>1. Map Repos</span>
               </div>
-              <p className="mt-1 text-[11px] leading-relaxed text-bea-text-secondary">
+              <p className="mt-1 text-xs leading-relaxed text-bea-text-secondary">
                 Link local agent directories per environment without writing
                 test artifacts into target repos.
               </p>
             </div>
             <div className="rounded-xl border border-bea-border bg-bea-surface-subtle p-3">
               <div className="flex items-center gap-1.5 text-xs font-bold text-bea-text-strong">
-                <FlaskConical className="size-3.5 shrink-0 text-bea-teal" />
+                <FlaskConical
+                  className="size-3.5 shrink-0 text-bea-teal"
+                  aria-hidden="true"
+                />
                 <span>2. Run N-Run Evals</span>
               </div>
-              <p className="mt-1 text-[11px] leading-relaxed text-bea-text-secondary">
+              <p className="mt-1 text-xs leading-relaxed text-bea-text-secondary">
                 Import .xlsx suites into SQLite and measure Mean ± StdDev,
                 Pass@N, and Pass^N.
               </p>
             </div>
             <div className="rounded-xl border border-bea-border bg-bea-surface-subtle p-3">
               <div className="flex items-center gap-1.5 text-xs font-bold text-bea-text-strong">
-                <GitBranch className="size-3.5 shrink-0 text-solar-orange" />
+                <GitBranch
+                  className="size-3.5 shrink-0 text-solar-orange"
+                  aria-hidden="true"
+                />
                 <span>3. Fix &amp; Promote</span>
               </div>
-              <p className="mt-1 text-[11px] leading-relaxed text-bea-text-secondary">
+              <p className="mt-1 text-xs leading-relaxed text-bea-text-secondary">
                 Inspect failing turns with the AI Maintainer, verify full
                 regressions, and promote safely.
               </p>
@@ -184,7 +196,7 @@ export function ProjectHomeView() {
 
           <div className="pt-1">
             <Link href={getNewProjectHref()} className="btn btn-solar">
-              <FolderPlus className="size-4 shrink-0" />
+              <FolderPlus className="size-4 shrink-0" aria-hidden="true" />
               <span>Create New Project</span>
             </Link>
           </div>
@@ -198,47 +210,44 @@ export function ProjectHomeView() {
       <div className="mx-auto w-full max-w-4xl space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
-            <h1 className="text-page-title">Projects</h1>
-            <p className="hint-text">
+            <h1 className="text-page-title">All Projects</h1>
+            <p className="hint-text mt-0.5">
               Choose a project workspace to open, or open multiple projects in
               separate browser tabs.
             </p>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
-            {projects.length > 3 && (
-              <div className="relative">
-                <Search className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-bea-text-secondary" />
-                <input
-                  type="text"
-                  value={search}
-                  onChange={(e) => setSearch(e.target.value)}
-                  placeholder="Filter projects..."
-                  aria-label="Filter projects"
-                  className="input input-sm w-48 pr-7 pl-8"
-                />
-                {search && (
-                  <button
-                    type="button"
-                    onClick={() => setSearch("")}
-                    aria-label="Clear filter"
-                    className="btn btn-sm btn-icon btn-ghost absolute top-1/2 right-1 h-6 min-h-0 w-6 -translate-y-1/2"
-                  >
-                    <X className="size-3" />
-                  </button>
-                )}
-              </div>
-            )}
-            <Link href={getNewProjectHref()} className="btn btn-sm btn-solar">
-              <FolderPlus className="size-3.5 shrink-0" />
-              <span>New Project</span>
-            </Link>
-          </div>
+          {projects.length > 3 && (
+            <div className="relative">
+              <Search
+                className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 shrink-0 -translate-y-1/2 text-bea-text-secondary"
+                aria-hidden="true"
+              />
+              <input
+                type="text"
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder="Filter projects..."
+                aria-label="Filter projects"
+                className="input input-sm w-52 pr-7 pl-8"
+              />
+              {search && (
+                <button
+                  type="button"
+                  onClick={() => setSearch("")}
+                  aria-label="Clear filter"
+                  className="btn btn-sm btn-icon btn-ghost absolute top-1/2 right-1 h-6 min-h-0 w-6 -translate-y-1/2"
+                >
+                  <X className="size-3.5 shrink-0" aria-hidden="true" />
+                </button>
+              )}
+            </div>
+          )}
         </div>
 
         {(actionError || projectsError) && (
           <div className="alert alert-danger text-xs">
-            <AlertTriangle className="mt-0.5 size-4 shrink-0" />
+            <AlertTriangle className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
             <span>{actionError || projectsError}</span>
           </div>
         )}
@@ -273,15 +282,21 @@ export function ProjectHomeView() {
                           }}
                           className="inline-flex items-center gap-2 rounded-sm text-base font-bold text-bea-text-strong hover:text-solar-red focus:outline-none focus-visible:ring-2 focus-visible:ring-solar-red"
                         >
-                          <FolderGit2 className="size-4 shrink-0 text-solar-red-orange" />
+                          <FolderGit2
+                            className="size-4 shrink-0 text-solar-red-orange"
+                            aria-hidden="true"
+                          />
                           <span>{proj.name}</span>
                         </Link>
-                        <span className="tag tag-neutral font-mono text-[11px]">
+                        <span className="tag tag-neutral font-mono">
                           {proj.id}
                         </span>
                         {proj.branch && (
-                          <span className="inline-flex items-center gap-1 font-mono text-[11px] text-bea-text-secondary">
-                            <GitBranch className="size-3 shrink-0" />
+                          <span className="tag tag-neutral font-mono">
+                            <GitBranch
+                              className="size-3.5 shrink-0 text-bea-text-secondary"
+                              aria-hidden="true"
+                            />
                             <span>{proj.branch}</span>
                           </span>
                         )}
@@ -305,8 +320,16 @@ export function ProjectHomeView() {
                             onClick={() => void handleDeleteProject(proj.id)}
                             className="btn btn-sm btn-danger"
                           >
-                            {isDeleting && (
-                              <Loader2 className="size-3 animate-spin" />
+                            {isDeleting ? (
+                              <Loader2
+                                className="size-3.5 shrink-0 animate-spin"
+                                aria-hidden="true"
+                              />
+                            ) : (
+                              <Trash2
+                                className="size-3.5 shrink-0"
+                                aria-hidden="true"
+                              />
                             )}
                             <span>
                               {isDeleting ? "Deleting..." : "Confirm Delete"}
@@ -318,7 +341,8 @@ export function ProjectHomeView() {
                             onClick={() => setConfirmDeleteId(null)}
                             className="btn btn-sm btn-secondary"
                           >
-                            Cancel
+                            <X className="size-3.5 shrink-0" aria-hidden="true" />
+                            <span>Cancel</span>
                           </button>
                         </>
                       ) : (
@@ -331,7 +355,10 @@ export function ProjectHomeView() {
                             aria-label={`Open ${proj.name} in new tab`}
                             className="btn btn-sm btn-icon btn-ghost"
                           >
-                            <ExternalLink className="size-3.5 shrink-0" />
+                            <ExternalLink
+                              className="size-3.5 shrink-0"
+                              aria-hidden="true"
+                            />
                           </Link>
                           <button
                             type="button"
@@ -341,7 +368,10 @@ export function ProjectHomeView() {
                             aria-label={`Configure ${proj.name}`}
                             className="btn btn-sm btn-icon btn-ghost"
                           >
-                            <Settings2 className="size-3.5 shrink-0" />
+                            <Settings2
+                              className="size-3.5 shrink-0"
+                              aria-hidden="true"
+                            />
                           </button>
                           <button
                             type="button"
@@ -354,7 +384,10 @@ export function ProjectHomeView() {
                             aria-label={`Delete ${proj.name}`}
                             className="btn btn-sm btn-icon btn-ghost text-bea-burgundy hover:bg-bea-coral/20"
                           >
-                            <Trash2 className="size-3.5 shrink-0" />
+                            <Trash2
+                              className="size-3.5 shrink-0"
+                              aria-hidden="true"
+                            />
                           </button>
                         </>
                       )}
@@ -382,10 +415,10 @@ export function ProjectHomeView() {
                             }
                           }}
                           title={`Open ${proj.name} (${env.toUpperCase()})`}
-                          className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-semibold transition ${
+                          className={`btn btn-sm font-semibold ${
                             isPrimaryEnv
-                              ? "border-solar-red/45 bg-bea-coral/10 text-bea-text-strong hover:border-solar-red"
-                              : "border-bea-border bg-bea-surface-subtle text-bea-text-primary hover:border-solar-orange hover:text-bea-text-strong"
+                              ? "border-solar-red/45 bg-bea-coral/10 text-bea-text-strong hover:border-solar-red hover:bg-bea-coral/15"
+                              : "btn-secondary"
                           }`}
                         >
                           <span className="font-mono uppercase">{env}</span>

@@ -96,18 +96,33 @@ export function HeaderBar({
         <div className="flex items-center gap-2.5">
           <Link
             href={getHomePickerHref()}
+            target={currentRoute === "project" ? "_blank" : undefined}
+            rel={currentRoute === "project" ? "noopener noreferrer" : undefined}
             tabIndex={-1}
             aria-hidden="true"
-            title="Browse all projects"
+            title={
+              currentRoute === "project"
+                ? "Browse all projects in a new tab"
+                : "Browse all projects"
+            }
             className="white-on-solar flex size-8 shrink-0 items-center justify-center rounded-lg text-xs font-extrabold tracking-tight shadow-xs transition hover:opacity-95"
           >
             <span className="leading-none">A</span>
-            <Sparkles className="ml-0.5 size-3 shrink-0 text-solar-yellow" />
+            <Sparkles
+              className="ml-0.5 size-3.5 shrink-0 text-solar-yellow"
+              aria-hidden="true"
+            />
           </Link>
           <div className="leading-tight">
             <Link
               href={getHomePickerHref()}
-              title="Browse all projects"
+              target={currentRoute === "project" ? "_blank" : undefined}
+              rel={currentRoute === "project" ? "noopener noreferrer" : undefined}
+              title={
+                currentRoute === "project"
+                  ? "Browse all projects in a new tab"
+                  : "Browse all projects"
+              }
               className="solar-on-white block rounded-sm text-sm font-extrabold tracking-tight focus:outline-none focus-visible:ring-2 focus-visible:ring-solar-red"
             >
               AskAsk* Workbench
@@ -149,6 +164,7 @@ export function HeaderBar({
                   className={`size-3.5 shrink-0 text-bea-text-secondary transition-transform ${
                     switcherOpen ? "rotate-180" : ""
                   }`}
+                  aria-hidden="true"
                 />
               </button>
 
@@ -181,7 +197,10 @@ export function HeaderBar({
                               }}
                               className="dropdown-item min-w-0 flex-1 justify-start"
                             >
-                              <FolderGit2 className="size-3.5 shrink-0 text-solar-red-orange" />
+                              <FolderGit2
+                                className="size-3.5 shrink-0 text-solar-red-orange"
+                                aria-hidden="true"
+                              />
                               <div className="min-w-0 flex-1">
                                 <div className="flex items-center gap-1.5">
                                   <span className="truncate text-xs font-semibold">
@@ -209,7 +228,10 @@ export function HeaderBar({
                               aria-label={`Open ${p.name} in new tab`}
                               className="btn btn-sm btn-icon btn-ghost size-7 min-h-0 shrink-0 text-bea-text-secondary opacity-70 group-hover:opacity-100"
                             >
-                              <ExternalLink className="size-3 shrink-0" />
+                              <ExternalLink
+                                className="size-3.5 shrink-0"
+                                aria-hidden="true"
+                              />
                             </Link>
                           </div>
                         );
@@ -221,34 +243,33 @@ export function HeaderBar({
                     </div>
                   )}
 
-                  <div className="mt-2 flex items-center gap-1.5 border-t border-bea-border pt-2">
-                    <div className="flex flex-1 items-center overflow-hidden rounded-lg border border-bea-border bg-bea-surface-subtle">
-                      <Link
-                        href={getNewProjectHref()}
-                        onClick={() => setSwitcherOpen(false)}
-                        className="flex flex-1 items-center justify-center gap-1.5 px-2.5 py-1.5 text-xs font-semibold text-bea-text-strong transition hover:bg-bea-canvas"
-                      >
-                        <FolderPlus className="size-3.5 shrink-0 text-solar-red" />
-                        <span>New Project</span>
-                      </Link>
-                      <Link
-                        href={getNewProjectHref()}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        title="Create new project in new tab (preserves current workspace)"
-                        aria-label="Create new project in new tab"
-                        className="border-l border-bea-border px-2 py-1.5 text-bea-text-secondary transition hover:bg-bea-canvas hover:text-bea-text-strong"
-                      >
-                        <ExternalLink className="size-3 shrink-0" />
-                      </Link>
-                    </div>
+                  <div className="mt-2 flex items-center gap-2 border-t border-bea-border pt-2">
+                    <Link
+                      href={getNewProjectHref()}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      onClick={() => setSwitcherOpen(false)}
+                      title="Create a new project in a new tab"
+                      className="btn btn-sm btn-secondary flex-1 hover:border-solar-red"
+                    >
+                      <FolderPlus
+                        className="size-3.5 shrink-0 text-solar-red"
+                        aria-hidden="true"
+                      />
+                      <span>New Project</span>
+                    </Link>
                     <Link
                       href={getHomePickerHref()}
+                      target="_blank"
+                      rel="noopener noreferrer"
                       onClick={() => setSwitcherOpen(false)}
-                      title="Open project home page"
-                      className="btn btn-sm btn-secondary px-2.5 text-xs"
+                      title="Browse all projects in a new tab"
+                      className="btn btn-sm btn-secondary shrink-0 hover:border-solar-red"
                     >
-                      <LayoutGrid className="size-3.5 shrink-0" />
+                      <LayoutGrid
+                        className="size-3.5 shrink-0 text-bea-text-secondary"
+                        aria-hidden="true"
+                      />
                       <span>All</span>
                     </Link>
                   </div>
@@ -268,6 +289,10 @@ export function HeaderBar({
                 );
                 const isActive = activeEnv === env;
                 const envDirty = activeProject?.env_git?.[env]?.dirty_count ?? 0;
+                const envTitleLabel =
+                  ENV_LABELS[env].toUpperCase() !== env.toUpperCase()
+                    ? `${ENV_LABELS[env]} (${env.toUpperCase()})`
+                    : env.toUpperCase();
                 return (
                   <button
                     key={env}
@@ -278,7 +303,7 @@ export function HeaderBar({
                     onClick={() => onSelectEnv?.(env)}
                     title={
                       configured
-                        ? `Switch to ${ENV_LABELS[env]} (${env.toUpperCase()})`
+                        ? `Switch to ${envTitleLabel}`
                         : `${env.toUpperCase()} not configured — click Settings`
                     }
                     className={`tab-item h-[var(--control-height-sm)] px-2.5 py-0 text-xs uppercase ${
@@ -310,7 +335,10 @@ export function HeaderBar({
                 aria-label="Configure project"
                 className="btn btn-sm btn-icon btn-secondary"
               >
-                <Settings2 className="size-3.5 shrink-0 text-bea-text-secondary" />
+                <Settings2
+                  className="size-3.5 shrink-0 text-bea-text-secondary"
+                  aria-hidden="true"
+                />
               </button>
             )}
           </>
@@ -332,8 +360,14 @@ export function HeaderBar({
             aria-label="Git Diff and Deploy"
             className="btn btn-sm btn-secondary gap-1.5 px-2.5"
           >
-            <GitBranch className="size-3.5 shrink-0 text-solar-red" />
-            <Rocket className="size-3.5 shrink-0 text-bea-text-strong" />
+            <GitBranch
+              className="size-3.5 shrink-0 text-solar-red"
+              aria-hidden="true"
+            />
+            <Rocket
+              className="size-3.5 shrink-0 text-bea-text-strong"
+              aria-hidden="true"
+            />
             <span
               className={`size-2 shrink-0 rounded-full ${
                 hasChanges ? "bg-solar-orange" : "bg-bea-emerald"
@@ -344,7 +378,7 @@ export function HeaderBar({
 
         {currentRoute === "home" && projects.length > 0 && (
           <Link href={getNewProjectHref()} className="btn btn-sm btn-solar">
-            <FolderPlus className="size-3.5 shrink-0" />
+            <FolderPlus className="size-3.5 shrink-0" aria-hidden="true" />
             <span>New Project</span>
           </Link>
         )}
@@ -354,7 +388,7 @@ export function HeaderBar({
             href={getHomePickerHref()}
             className="btn btn-sm btn-secondary"
           >
-            <ArrowLeft className="size-3.5 shrink-0" />
+            <ArrowLeft className="size-3.5 shrink-0" aria-hidden="true" />
             <span>All Projects</span>
           </Link>
         )}
