@@ -1,4 +1,5 @@
 import type { Metadata } from "next";
+import { ProjectsProvider } from "@/components/ProjectsProvider";
 import "./globals.css";
 
 export const metadata: Metadata = {
@@ -29,7 +30,7 @@ export default function RootLayout({
         <script dangerouslySetInnerHTML={{ __html: THEME_INIT_SCRIPT }} />
       </head>
       <body className="bg-bea-canvas text-bea-text-primary antialiased selection:bg-bea-coral/40 selection:text-bea-burgundy">
-        {children}
+        <ProjectsProvider>{children}</ProjectsProvider>
       </body>
     </html>
   );
