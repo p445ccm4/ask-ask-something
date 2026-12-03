@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import socket
 import stat
 import subprocess
 from pathlib import Path
@@ -94,10 +95,17 @@ def _base_env(tmp_path: Path, fake_bin: Path, extra: dict[str, str] | None = Non
         "PATH": f"{fake_bin}:{python_dir}:/usr/bin:/bin",
         "CLOUD_SHELL": "true",
         "NEXT_PUBLIC_BASE_PATH": "",
+        "AG_SKIP_PORT_CHECK": "1",
     }
     if extra:
         env.update(extra)
     return env
+
+
+def _free_port(host: str = "127.0.0.1") -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind((host, 0))
+        return int(s.getsockname()[1])
 
 
 def test_ask_dev_sh_launches_python_m_uvicorn_and_next_without_wrappers(tmp_path: Path) -> None:
@@ -196,3 +204,125 @@ def test_ask_prod_sh_no_build_launches_python_m_uvicorn_and_next_start_without_w
     ]
     assert next_calls[0]["argv"] == ["start", "--hostname", "0.0.0.0", "--port", "3000"]
     assert next_calls[0]["NODE_OPTIONS"] == ""
+
+
+def test_ask_dev_sh_fails_fast_when_port_is_in_use(tmp_path: Path) -> None:
+    app, fake_bin, logs = _prepare_ask_launcher_fixture(tmp_path)
+    free_web_port = _free_port("0.0.0.0")
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as busy_agent:
+        busy_agent.bind(("127.0.0.1", 0))
+        busy_agent.listen(1)
+        busy_agent_port = int(busy_agent.getsockname()[1])
+
+        res = subprocess.run(
+            [str(app / "dev.sh")],
+            env=_base_env(
+                tmp_path,
+                fake_bin,
+                {
+                    "AG_SKIP_PORT_CHECK": "0",
+                    "AGENT_SERVICE_PORT": str(busy_agent_port),
+                    "PORT": str(free_web_port),
+                },
+            ),
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+
+    assert res.returncode != 0
+    assert str(busy_agent_port) in res.stderr
+    assert not (logs / "python_calls.jsonl").exists()
+    assert not (logs / "next_calls.jsonl").exists()
+
+
+def test_ask_prod_sh_fails_fast_before_build_when_port_is_in_use(tmp_path: Path) -> None:
+    app, fake_bin, logs = _prepare_ask_launcher_fixture(tmp_path)
+    free_agent_port = _free_port("127.0.0.1")
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as busy_web:
+        busy_web.bind(("0.0.0.0", 0))
+        busy_web.listen(1)
+        busy_web_port = int(busy_web.getsockname()[1])
+
+        res = subprocess.run(
+            [str(app / "prod.sh")],
+            env=_base_env(
+                tmp_path,
+                fake_bin,
+                {
+                    "AG_SKIP_PORT_CHECK": "0",
+                    "AGENT_SERVICE_PORT": str(free_agent_port),
+                    "PORT": str(busy_web_port),
+                },
+            ),
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+
+    assert res.returncode != 0
+    assert str(busy_web_port) in res.stderr
+    assert not (logs / "forbidden_wrappers.log").exists()
+    assert not (logs / "python_calls.jsonl").exists()
+    assert not (logs / "next_calls.jsonl").exists()
+
+
+def test_ask_dev_sh_and_prod_sh_succeed_when_ports_are_free(tmp_path: Path) -> None:
+    app, fake_bin, logs = _prepare_ask_launcher_fixture(tmp_path)
+    agent_port = _free_port("127.0.0.1")
+    web_port = _free_port("0.0.0.0")
+    while web_port == agent_port:
+        web_port = _free_port("0.0.0.0")
+
+    for cmd in ([str(app / "dev.sh")], [str(app / "prod.sh"), "--no-build"]):
+        res = subprocess.run(
+            cmd,
+            env=_base_env(
+                tmp_path,
+                fake_bin,
+                {
+                    "AG_SKIP_PORT_CHECK": "0",
+                    "AGENT_SERVICE_PORT": str(agent_port),
+                    "PORT": str(web_port),
+                },
+            ),
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        assert res.returncode == 0, f"cmd={cmd}\nstdout={res.stdout}\nstderr={res.stderr}"
+
+    py_calls = [
+        json.loads(line)
+        for line in (logs / "python_calls.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    assert len(py_calls) == 2
+    assert str(agent_port) in py_calls[0]["argv"]
+    assert str(agent_port) in py_calls[1]["argv"]
+
+
+def test_ask_dev_sh_fails_fast_when_agent_and_web_ports_are_identical(tmp_path: Path) -> None:
+    app, fake_bin, logs = _prepare_ask_launcher_fixture(tmp_path)
+    shared_port = _free_port("127.0.0.1")
+
+    res = subprocess.run(
+        [str(app / "dev.sh")],
+        env=_base_env(
+            tmp_path,
+            fake_bin,
+            {
+                "AG_SKIP_PORT_CHECK": "0",
+                "AGENT_SERVICE_PORT": str(shared_port),
+                "PORT": str(shared_port),
+            },
+        ),
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+
+    assert res.returncode != 0
+    assert str(shared_port) in res.stderr
+    assert not (logs / "python_calls.jsonl").exists()
+    assert not (logs / "next_calls.jsonl").exists()
+
