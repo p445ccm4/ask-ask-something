@@ -11,7 +11,6 @@ import {
   FolderPlus,
   GitBranch,
   LayoutGrid,
-  Rocket,
   Settings2,
   Sparkles,
 } from "lucide-react";
@@ -226,7 +225,7 @@ export function HeaderBar({
                               rel="noopener noreferrer"
                               title={`Open ${p.name} in new tab`}
                               aria-label={`Open ${p.name} in new tab`}
-                              className="btn btn-sm btn-icon btn-ghost size-7 min-h-0 shrink-0 text-bea-text-secondary opacity-70 group-hover:opacity-100"
+                              className="btn btn-sm btn-icon btn-ghost size-7 min-h-0 shrink-0 text-bea-text-secondary opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100 [@media(hover:none)]:opacity-100"
                             >
                               <ExternalLink
                                 className="size-3.5 shrink-0"
@@ -357,18 +356,16 @@ export function HeaderBar({
                 ? `Git Diff & Deploy (${activeEnv.toUpperCase()}): ${dirtyCount} modified, ${unpushedCount} unpushed`
                 : `Git Diff, Compare & Deploy (${activeEnv.toUpperCase()}) — Clean`
             }
-            aria-label="Git Diff and Deploy"
-            className="btn btn-sm btn-secondary gap-1.5 px-2.5"
+            aria-label="Git & Deploy"
+            className="btn btn-sm btn-secondary"
           >
             <GitBranch
               className="size-3.5 shrink-0 text-solar-red"
               aria-hidden="true"
             />
-            <Rocket
-              className="size-3.5 shrink-0 text-bea-text-strong"
-              aria-hidden="true"
-            />
+            <span>Git &amp; Deploy</span>
             <span
+              aria-hidden="true"
               className={`size-2 shrink-0 rounded-full ${
                 hasChanges ? "bg-solar-orange" : "bg-bea-emerald"
               }`}

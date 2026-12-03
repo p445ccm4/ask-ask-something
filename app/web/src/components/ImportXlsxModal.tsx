@@ -423,14 +423,15 @@ export function ImportXlsxModal({
             disabled={importing}
             className="btn btn-sm btn-secondary"
           >
-            Cancel
+            <X className="size-3.5 shrink-0 text-bea-text-secondary" aria-hidden="true" />
+            <span>Cancel</span>
           </button>
           <button
             type="submit"
             disabled={importing || inspecting || !file || !inspectData}
             className="btn btn-sm btn-solar"
           >
-            <Upload className="size-3.5 shrink-0" />
+            <Upload className="size-3.5 shrink-0" aria-hidden="true" />
             <span>
               {importing ? "Importing to SQLite..." : "Import Eval Cases"}
             </span>

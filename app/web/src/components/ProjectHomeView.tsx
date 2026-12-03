@@ -268,7 +268,7 @@ export function ProjectHomeView() {
               return (
                 <div
                   key={proj.id}
-                  className="card flex flex-col gap-3 p-4 transition hover:border-solar-orange/60"
+                  className="group card flex flex-col gap-3 p-4 transition hover:border-solar-orange/60"
                 >
                   <div className="flex flex-wrap items-start justify-between gap-3">
                     <div className="min-w-0 flex-1 space-y-1">
@@ -353,7 +353,7 @@ export function ProjectHomeView() {
                             rel="noopener noreferrer"
                             title={`Open ${proj.name} in new tab`}
                             aria-label={`Open ${proj.name} in new tab`}
-                            className="btn btn-sm btn-icon btn-ghost"
+                            className="btn btn-sm btn-icon btn-ghost opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100 [@media(hover:none)]:opacity-100"
                           >
                             <ExternalLink
                               className="size-3.5 shrink-0"
@@ -366,7 +366,7 @@ export function ProjectHomeView() {
                             onClick={() => setEditingProject(proj)}
                             title={`Configure ${proj.name}`}
                             aria-label={`Configure ${proj.name}`}
-                            className="btn btn-sm btn-icon btn-ghost"
+                            className="btn btn-sm btn-icon btn-ghost opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100 [@media(hover:none)]:opacity-100"
                           >
                             <Settings2
                               className="size-3.5 shrink-0"
@@ -382,7 +382,7 @@ export function ProjectHomeView() {
                             }}
                             title={`Delete ${proj.name}`}
                             aria-label={`Delete ${proj.name}`}
-                            className="btn btn-sm btn-icon btn-ghost text-bea-burgundy hover:bg-bea-coral/20"
+                            className="btn btn-sm btn-icon btn-ghost text-bea-burgundy opacity-0 transition-opacity hover:bg-bea-coral/20 group-hover:opacity-100 group-focus-within:opacity-100 [@media(hover:none)]:opacity-100"
                           >
                             <Trash2
                               className="size-3.5 shrink-0"

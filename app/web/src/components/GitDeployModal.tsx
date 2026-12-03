@@ -101,7 +101,7 @@ function TooltipBadge({
         type="button"
         onClick={() => setPinned((prev) => !prev)}
         aria-expanded={isOpen}
-        className={`btn btn-sm h-7 min-h-0 px-2.5 text-xs ${toneButtonClass} ${
+        className={`btn btn-sm ${toneButtonClass} ${
           pinned ? "ring-2 ring-solar-red/30" : ""
         }`}
       >
@@ -445,7 +445,7 @@ export function GitDeployModal({
                         : "btn-secondary"
                     }`}
                   >
-                    Local
+                    <span>Local</span>
                   </button>
                   {availSources.map((src) => (
                     <button
@@ -462,13 +462,13 @@ export function GitDeployModal({
                           : "btn-secondary"
                       }`}
                     >
-                      {src}
+                      <span>{src}</span>
                     </button>
                   ))}
                 </div>
               </div>
 
-              <ArrowRight className="size-3.5 shrink-0 text-bea-text-secondary" />
+              <ArrowRight className="size-3.5 shrink-0 text-bea-text-secondary" aria-hidden="true" />
 
               <div className="flex flex-wrap items-center gap-1.5">
                 <span className="font-semibold text-bea-text-secondary">
@@ -891,7 +891,7 @@ export function GitDeployModal({
                       onClick={() => setFocusedFile(null)}
                       className="link shrink-0 text-xs"
                     >
-                      Show all files
+                      <span>Show all files</span>
                     </button>
                   )}
                 </div>
@@ -907,7 +907,7 @@ export function GitDeployModal({
                 {deployError && (
                   <div className="shrink-0 px-3 pb-2">
                     <div className="alert alert-danger py-2 text-xs">
-                      <AlertTriangle className="mt-0.5 size-4 shrink-0" />
+                      <AlertTriangle className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
                       <div className="whitespace-pre-wrap">{deployError}</div>
                     </div>
                   </div>
@@ -942,7 +942,7 @@ export function GitDeployModal({
         {/* Footer */}
         <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-t border-bea-border bg-bea-card px-5 py-3">
           <div className="flex items-center gap-1.5 text-xs text-bea-text-secondary">
-            <ShieldCheck className="size-4 shrink-0 text-bea-emerald" />
+            <ShieldCheck className="size-4 shrink-0 text-bea-emerald" aria-hidden="true" />
             <span>
               Human-only push — sibling monorepo services are excluded from
               staging
@@ -956,7 +956,7 @@ export function GitDeployModal({
               disabled={executing}
               className="btn btn-sm btn-secondary"
             >
-              {result ? "Close" : "Cancel"}
+              <span>{result ? "Close" : "Cancel"}</span>
             </button>
             {!result && (
               <button
@@ -970,7 +970,7 @@ export function GitDeployModal({
                 }
                 className="btn btn-sm btn-primary"
               >
-                <Rocket className="size-3.5 shrink-0" />
+                <Rocket className="size-3.5 shrink-0" aria-hidden="true" />
                 <span>
                   {executing
                     ? "Committing & Pushing..."

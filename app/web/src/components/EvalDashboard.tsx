@@ -30,6 +30,7 @@ import {
   PanelLeftClose,
   PanelLeftOpen,
   Pin,
+  PinOff,
   Play,
   Plus,
   RefreshCw,
@@ -946,7 +947,7 @@ export function EvalDashboard({
       {selectedJobId && (
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-bea-blue/30 bg-bea-blue/10 px-5 py-1.5 text-xs">
           <div className="flex flex-wrap items-center gap-2 text-bea-text-strong">
-            <History className="size-3.5 shrink-0 text-bea-blue" />
+            <History className="size-3.5 shrink-0 text-bea-blue" aria-hidden="true" />
             <span>
               Viewing archived run snapshot{" "}
               <span className="font-mono font-bold">{selectedJobId}</span>
@@ -960,7 +961,7 @@ export function EvalDashboard({
             {selectedRunRecord?.git_sha && (
               <span className="inline-flex items-center gap-1 font-mono text-bea-text-secondary">
                 <span>·</span>
-                <GitCommitHorizontal className="size-3 shrink-0" />
+                <GitCommitHorizontal className="size-3.5 shrink-0" aria-hidden="true" />
                 <span>{selectedRunRecord.git_sha}</span>
               </span>
             )}
@@ -975,7 +976,7 @@ export function EvalDashboard({
             onClick={() => onSelectJobId?.("")}
             className="btn btn-sm btn-secondary"
           >
-            Return to Latest
+            <span>Return to Latest</span>
           </button>
         </div>
       )}
@@ -1020,9 +1021,9 @@ export function EvalDashboard({
                 )}
               </div>
               {evaluatedCases > 0 && (
-                <div className="mt-1.5 h-1.5 w-32 overflow-hidden rounded-full bg-bea-border">
+                <div className="mt-1.5 h-1.5 w-32 overflow-hidden rounded bg-bea-border">
                   <div
-                    className={`h-full rounded-full transition-all ${
+                    className={`h-full rounded transition-all ${
                       scorePct >= 80
                         ? "bg-bea-emerald"
                         : scorePct >= 50
@@ -1140,6 +1141,7 @@ export function EvalDashboard({
               className={`size-3.5 shrink-0 text-bea-text-secondary ${
                 loading ? "animate-spin" : ""
               }`}
+              aria-hidden="true"
             />
           </button>
 
@@ -1153,19 +1155,19 @@ export function EvalDashboard({
             }}
             title="View Eval Logs, Run History & Compare Runs"
             aria-label="Run History"
-            className="btn btn-sm btn-icon btn-secondary relative"
+            className="btn btn-sm btn-secondary"
           >
-            <History className="size-3.5 shrink-0 text-bea-text-secondary" />
-            {(overview?.runs?.length ?? 0) > 0 && (
-              <span className="sr-only">History</span>
-            )}
+            <History className="size-3.5 shrink-0 text-bea-text-secondary" aria-hidden="true" />
+            <span>History</span>
           </button>
 
-          {/* Consolidated Export / Import Dropdown (icon-only) */}
+          {/* Consolidated Export / Import Dropdown */}
           <div className="relative" ref={exportMenuRef}>
             <button
               type="button"
               disabled={!projectId}
+              aria-haspopup="menu"
+              aria-expanded={exportMenuOpen}
               onClick={() => {
                 const next = !exportMenuOpen;
                 closeAllMenus();
@@ -1173,7 +1175,7 @@ export function EvalDashboard({
               }}
               title="Export or import Excel / CSV"
               aria-label="Export or import"
-              className={`btn btn-sm btn-icon ${
+              className={`btn btn-sm ${
                 exportMenuOpen ? "btn-primary" : "btn-secondary"
               }`}
             >
@@ -1181,6 +1183,14 @@ export function EvalDashboard({
                 className={`size-3.5 shrink-0 ${
                   exportMenuOpen ? "" : "text-bea-text-secondary"
                 }`}
+                aria-hidden="true"
+              />
+              <span>Export / Import</span>
+              <ChevronDown
+                className={`size-3.5 shrink-0 transition-transform ${
+                  exportMenuOpen ? "rotate-180" : "text-bea-text-secondary"
+                }`}
+                aria-hidden="true"
               />
             </button>
 
@@ -1245,6 +1255,8 @@ export function EvalDashboard({
             <button
               type="button"
               disabled={!projectId}
+              aria-haspopup="menu"
+              aria-expanded={runMenuOpen}
               onClick={() => {
                 const next = !runMenuOpen;
                 closeAllMenus();
@@ -1256,12 +1268,19 @@ export function EvalDashboard({
                   : "Run Eval Tests (1x, 5x, 10x, or custom N)"
               }
               aria-label="Run Eval Tests"
-              className="btn btn-sm btn-icon btn-primary relative"
+              className="btn btn-sm btn-primary"
             >
-              <Play className="size-3.5 shrink-0" />
+              <Play className="size-3.5 shrink-0" aria-hidden="true" />
+              <span>Run Evals</span>
               {isEvalRunning && (
-                <span className="absolute top-1 right-1 size-1.5 animate-pulse rounded-full bg-white" />
+                <span aria-hidden="true" className="size-1.5 shrink-0 animate-pulse rounded-full bg-white" />
               )}
+              <ChevronDown
+                className={`size-3.5 shrink-0 transition-transform ${
+                  runMenuOpen ? "rotate-180" : ""
+                }`}
+                aria-hidden="true"
+              />
             </button>
 
             {runMenuOpen && (
@@ -1272,8 +1291,8 @@ export function EvalDashboard({
                 {/* Arbitrary N-Run Selector */}
                 <div className="mb-2 space-y-1.5 rounded-lg border border-bea-border bg-bea-surface-subtle p-2">
                   <div className="flex items-center justify-between text-[11px] font-semibold text-bea-text-secondary">
-                    <span className="inline-flex items-center gap-1">
-                      <FlaskConical className="size-3 shrink-0 text-bea-teal" />
+                    <span className="inline-flex items-center gap-1.5">
+                      <FlaskConical className="size-3.5 shrink-0 text-bea-teal" aria-hidden="true" />
                       <span>Repeat Runs (N)</span>
                     </span>
                     <span className="font-mono text-bea-text-strong">
@@ -1489,7 +1508,7 @@ export function EvalDashboard({
                       aria-label="Clear search"
                       className="btn btn-sm btn-icon btn-ghost absolute top-1/2 right-1 h-6 min-h-0 w-6 -translate-y-1/2"
                     >
-                      <X className="size-3 shrink-0" />
+                      <X className="size-3.5 shrink-0" aria-hidden="true" />
                     </button>
                   )}
                 </div>
@@ -1990,14 +2009,17 @@ export function EvalDashboard({
                       }}
                       title={`Eval History for ${caseDetail.id}`}
                       aria-label="Case Eval History"
-                      className="btn btn-sm btn-icon btn-secondary"
+                      className="btn btn-sm btn-secondary"
                     >
-                      <History className="size-3.5 shrink-0 text-bea-text-secondary" />
+                      <History className="size-3.5 shrink-0 text-bea-text-secondary" aria-hidden="true" />
+                      <span>History</span>
                     </button>
 
                     <div className="relative" ref={detailExportMenuRef}>
                       <button
                         type="button"
+                        aria-haspopup="menu"
+                        aria-expanded={detailExportMenuOpen}
                         onClick={() => {
                           const next = !detailExportMenuOpen;
                           closeAllMenus();
@@ -2005,7 +2027,7 @@ export function EvalDashboard({
                         }}
                         title={`Export ${caseDetail.id}`}
                         aria-label="Export Case"
-                        className={`btn btn-sm btn-icon ${
+                        className={`btn btn-sm ${
                           detailExportMenuOpen ? "btn-primary" : "btn-secondary"
                         }`}
                       >
@@ -2015,6 +2037,14 @@ export function EvalDashboard({
                               ? ""
                               : "text-bea-text-secondary"
                           }`}
+                          aria-hidden="true"
+                        />
+                        <span>Export</span>
+                        <ChevronDown
+                          className={`size-3.5 shrink-0 transition-transform ${
+                            detailExportMenuOpen ? "rotate-180" : "text-bea-text-secondary"
+                          }`}
+                          aria-hidden="true"
                         />
                       </button>
 
@@ -2078,6 +2108,8 @@ export function EvalDashboard({
                         <button
                           type="button"
                           disabled={isEvalRunning}
+                          aria-haspopup="menu"
+                          aria-expanded={detailRunMenuOpen}
                           onClick={() => {
                             const next = !detailRunMenuOpen;
                             closeAllMenus();
@@ -2085,9 +2117,16 @@ export function EvalDashboard({
                           }}
                           title={`Run ${caseDetail.id} (1x, 5x, 10x, or custom N)`}
                           aria-label="Run Case"
-                          className="btn btn-sm btn-icon btn-primary"
+                          className="btn btn-sm btn-secondary"
                         >
-                          <Play className="size-3.5 shrink-0" />
+                          <Play className="size-3.5 shrink-0 text-solar-red" aria-hidden="true" />
+                          <span>Run Case</span>
+                          <ChevronDown
+                            className={`size-3.5 shrink-0 text-bea-text-secondary transition-transform ${
+                              detailRunMenuOpen ? "rotate-180" : ""
+                            }`}
+                            aria-hidden="true"
+                          />
                         </button>
 
                         {detailRunMenuOpen && (
@@ -2097,8 +2136,8 @@ export function EvalDashboard({
                           >
                             <div className="mb-2 space-y-1.5 rounded-lg border border-bea-border bg-bea-surface-subtle p-2">
                               <div className="flex items-center justify-between text-[11px] font-semibold text-bea-text-secondary">
-                                <span className="inline-flex items-center gap-1">
-                                  <FlaskConical className="size-3 shrink-0 text-bea-teal" />
+                                <span className="inline-flex items-center gap-1.5">
+                                  <FlaskConical className="size-3.5 shrink-0 text-bea-teal" aria-hidden="true" />
                                   <span>Repeat Runs (N)</span>
                                 </span>
                                 <span className="font-mono text-bea-text-strong">
@@ -2166,10 +2205,12 @@ export function EvalDashboard({
                       </div>
                     )}
 
-                    {/* Consolidated Ask[Project] Dropdown (icon-only) */}
+                    {/* Consolidated Ask[Project] Dropdown */}
                     <div className="relative" ref={detailAgyMenuRef}>
                       <button
                         type="button"
+                        aria-haspopup="menu"
+                        aria-expanded={detailAgyMenuOpen}
                         onClick={() => {
                           const next = !detailAgyMenuOpen;
                           closeAllMenus();
@@ -2177,9 +2218,16 @@ export function EvalDashboard({
                         }}
                         title={`Ask${projectName} — Diagnose or Fix ${caseDetail.id}`}
                         aria-label={`Ask${projectName}`}
-                        className="btn btn-sm btn-icon btn-solar"
+                        className="btn btn-sm btn-solar"
                       >
-                        <Sparkles className="size-3.5 shrink-0" />
+                        <Sparkles className="size-3.5 shrink-0" aria-hidden="true" />
+                        <span>Ask{projectName}</span>
+                        <ChevronDown
+                          className={`size-3.5 shrink-0 transition-transform ${
+                            detailAgyMenuOpen ? "rotate-180" : ""
+                          }`}
+                          aria-hidden="true"
+                        />
                       </button>
 
                       {detailAgyMenuOpen && (
@@ -2263,7 +2311,7 @@ export function EvalDashboard({
                           <div className="flex justify-end">
                             <div
                               data-transcript-msg={`${turn.turn}-u`}
-                              className={`w-full max-w-[85%] rounded-2xl rounded-tr-xs border border-bea-border bg-bea-card px-4 py-3 shadow-xs transition-shadow ${
+                              className={`group/turn-bubble w-full max-w-[85%] rounded-2xl rounded-tr-xs border border-bea-border bg-bea-card px-4 py-3 shadow-xs transition-shadow ${
                                 highlightedTurn === turn.turn ||
                                 highlightedMsgKey === `${turn.turn}-u`
                                   ? "bea-turn-jump-flash"
@@ -2272,7 +2320,7 @@ export function EvalDashboard({
                             >
                               <div className="mb-1.5 flex items-center justify-between gap-3">
                                 <div className="flex items-center gap-1.5 text-xs font-semibold text-bea-text-secondary">
-                                  <User className="size-3.5 shrink-0 text-solar-red" />
+                                  <User className="size-3.5 shrink-0 text-solar-red" aria-hidden="true" />
                                   <span>User · Turn {turn.turn}</span>
                                 </div>
                                 {overview?.has_config && (
@@ -2289,9 +2337,10 @@ export function EvalDashboard({
                                     }}
                                     title={`Replay from Turn ${turn.turn}`}
                                     aria-label={`Replay from Turn ${turn.turn}`}
-                                    className="btn btn-sm btn-icon btn-ghost h-6 min-h-0 w-6"
+                                    className="btn btn-sm btn-ghost min-h-[28px] px-2 text-xs text-bea-teal opacity-0 transition-opacity group-hover/turn-bubble:opacity-100 group-focus-within/turn-bubble:opacity-100 [@media(hover:none)]:opacity-100"
                                   >
-                                    <RotateCcw className="size-3 shrink-0 text-bea-teal" />
+                                    <RotateCcw className="size-3.5 shrink-0" aria-hidden="true" />
+                                    <span>Replay</span>
                                   </button>
                                 )}
                               </div>
@@ -2566,7 +2615,7 @@ export function EvalDashboard({
                     onClick={() => onCancelRun?.(activeJobId)}
                     className="btn btn-sm btn-secondary text-solar-red"
                   >
-                    <Square className="size-3 shrink-0" />
+                    <Square className="size-3.5 shrink-0" aria-hidden="true" />
                     <span>Cancel</span>
                   </button>
                 )}
@@ -2577,7 +2626,7 @@ export function EvalDashboard({
                   aria-label="Close logs modal"
                   className="btn btn-sm btn-icon btn-ghost"
                 >
-                  <X className="size-4 shrink-0" />
+                  <X className="size-4 shrink-0" aria-hidden="true" />
                 </button>
               </div>
             </div>
@@ -2594,7 +2643,7 @@ export function EvalDashboard({
                         onClick={() => onSelectJobId?.("")}
                         className="link text-[11px]"
                       >
-                        Reset to Latest
+                        <span>Reset to Latest</span>
                       </button>
                     )}
                   </div>
@@ -2656,7 +2705,7 @@ export function EvalDashboard({
                                 {runScore}%
                               </span>
                             ) : (
-                              <span className="shrink-0 text-[10px] font-medium text-bea-text-secondary uppercase">
+                              <span className="shrink-0 text-[11px] font-medium text-bea-text-secondary uppercase">
                                 {r.status}
                               </span>
                             )}
@@ -2671,7 +2720,7 @@ export function EvalDashboard({
                             {r.git_sha && (
                               <span className="inline-flex items-center gap-1 font-mono">
                                 <span>·</span>
-                                <GitCommitHorizontal className="size-3 shrink-0" />
+                                <GitCommitHorizontal className="size-3.5 shrink-0" aria-hidden="true" />
                                 <span>{r.git_sha}</span>
                               </span>
                             )}
@@ -2689,7 +2738,7 @@ export function EvalDashboard({
                         {/* Row 3: Footer — Colored outcomes (left) + Icon actions [Trash | Pin | Clock] (right) */}
                         <div
                           onClick={(e) => e.stopPropagation()}
-                          className="mt-2 flex min-h-6 items-center justify-between gap-2 border-t border-bea-border/60 pt-1.5"
+                          className="mt-2 flex min-h-7 items-center justify-between gap-2 border-t border-bea-border/60 pt-1.5"
                         >
                           {runEvaluated > 0 ? (
                             <span className="inline-flex items-center gap-2 font-mono text-[11px] font-bold tabular-nums">
@@ -2717,7 +2766,7 @@ export function EvalDashboard({
                           <div className="flex items-center gap-1">
                             {r.status !== "running" &&
                               (isConfirmingDelete ? (
-                                <span className="inline-flex h-6 items-center overflow-hidden rounded-md border border-bea-border bg-bea-card">
+                                <span className="inline-flex h-7 items-center overflow-hidden rounded-md border border-bea-border bg-bea-card">
                                   <button
                                     type="button"
                                     disabled={isMutating}
@@ -2727,9 +2776,9 @@ export function EvalDashboard({
                                     }}
                                     title="Confirm delete run"
                                     aria-label="Confirm delete run"
-                                    className="inline-flex h-6 w-6 items-center justify-center bg-solar-red text-white transition hover:bg-solar-red-orange disabled:opacity-50"
+                                    className="inline-flex h-7 w-7 items-center justify-center bg-solar-red text-white transition hover:bg-solar-red-orange disabled:opacity-50"
                                   >
-                                    <Check className="size-3 shrink-0" />
+                                    <Check className="size-3.5 shrink-0" aria-hidden="true" />
                                   </button>
                                   <button
                                     type="button"
@@ -2737,9 +2786,9 @@ export function EvalDashboard({
                                     onClick={() => setConfirmDeleteJobId(null)}
                                     title="Cancel delete"
                                     aria-label="Cancel delete"
-                                    className="inline-flex h-6 w-6 items-center justify-center border-l border-bea-border bg-bea-card text-bea-text-secondary transition hover:bg-bea-surface-subtle hover:text-bea-text-strong disabled:opacity-50"
+                                    className="inline-flex h-7 w-7 items-center justify-center border-l border-bea-border bg-bea-card text-bea-text-secondary transition hover:bg-bea-surface-subtle hover:text-bea-text-strong disabled:opacity-50"
                                   >
-                                    <X className="size-3 shrink-0" />
+                                    <X className="size-3.5 shrink-0" aria-hidden="true" />
                                   </button>
                                 </span>
                               ) : (
@@ -2749,9 +2798,9 @@ export function EvalDashboard({
                                   onClick={() => setConfirmDeleteJobId(r.job_id)}
                                   title="Delete historical run"
                                   aria-label="Delete run"
-                                  className="btn btn-sm btn-icon btn-ghost h-6 min-h-0 w-6 text-bea-text-secondary opacity-0 transition-opacity hover:text-solar-red group-hover/run-card:opacity-100 group-has-[:focus-visible]/run-card:opacity-100"
+                                  className="btn btn-sm btn-icon btn-ghost h-7 min-h-0 w-7 text-bea-text-secondary opacity-0 transition-opacity hover:text-solar-red group-hover/run-card:opacity-100 group-focus-within/run-card:opacity-100 [@media(hover:none)]:opacity-100"
                                 >
-                                  <Trash2 className="size-3 shrink-0" />
+                                  <Trash2 className="size-3.5 shrink-0" aria-hidden="true" />
                                 </button>
                               ))}
 
@@ -2765,13 +2814,17 @@ export function EvalDashboard({
                                   : "Pin run (exempt from auto-pruning)"
                               }
                               aria-label={r.pinned ? "Unpin run" : "Pin run"}
-                              className={`btn btn-sm btn-icon h-6 min-h-0 w-6 transition-opacity ${
+                              className={`btn btn-sm btn-icon h-7 min-h-0 w-7 transition-opacity ${
                                 r.pinned
                                   ? "btn-primary opacity-100"
-                                  : "btn-ghost text-bea-text-secondary opacity-0 group-hover/run-card:opacity-100 group-has-[:focus-visible]/run-card:opacity-100"
+                                  : "btn-ghost text-bea-text-secondary opacity-0 group-hover/run-card:opacity-100 group-focus-within/run-card:opacity-100 [@media(hover:none)]:opacity-100"
                               }`}
                             >
-                              <Pin className="size-3 shrink-0" />
+                              {r.pinned ? (
+                                <PinOff className="size-3.5 shrink-0" aria-hidden="true" />
+                              ) : (
+                                <Pin className="size-3.5 shrink-0" aria-hidden="true" />
+                              )}
                             </button>
 
                             <button
@@ -2793,13 +2846,13 @@ export function EvalDashboard({
                                   ? `Unload snapshot ${r.job_id}`
                                   : `Load snapshot ${r.job_id}`
                               }
-                              className={`btn btn-sm btn-icon h-6 min-h-0 w-6 transition-opacity ${
+                              className={`btn btn-sm btn-icon h-7 min-h-0 w-7 transition-opacity ${
                                 isViewingSnapshot
                                   ? "btn-primary opacity-100"
-                                  : "btn-ghost text-bea-text-secondary opacity-0 group-hover/run-card:opacity-100 group-has-[:focus-visible]/run-card:opacity-100"
+                                  : "btn-ghost text-bea-text-secondary opacity-0 group-hover/run-card:opacity-100 group-focus-within/run-card:opacity-100 [@media(hover:none)]:opacity-100"
                               }`}
                             >
-                              <History className="size-3 shrink-0" />
+                              <History className="size-3.5 shrink-0" aria-hidden="true" />
                             </button>
                           </div>
                         </div>

@@ -664,7 +664,7 @@ export const TranscriptTurnScroller = React.memo(function TranscriptTurnScroller
                       style={{
                         width: lineIdx === skeletonLines - 1 ? "54%" : "86%",
                       }}
-                      className={`block h-[2.5px] shrink-0 rounded-full bg-bea-text-secondary/25 ${
+                      className={`block h-[2.5px] shrink-0 rounded-xs bg-bea-text-secondary/25 ${
                         entry.role === "user" ? "ml-auto" : ""
                       }`}
                     />
@@ -718,9 +718,9 @@ export const TranscriptTurnScroller = React.memo(function TranscriptTurnScroller
           onClick={toggleMinimapCollapsed}
           title="Expand transcript minimap"
           aria-label="Expand minimap"
-          className="pointer-events-auto absolute top-2.5 right-5 z-20 inline-flex h-6 cursor-pointer items-center gap-1 rounded-md border border-bea-border/80 bg-bea-card/85 px-2 text-[10px] font-semibold text-bea-text-secondary shadow-xs backdrop-blur-xs transition hover:border-bea-text-strong/50 hover:text-bea-text-strong"
+          className="pointer-events-auto absolute top-2.5 right-5 z-20 inline-flex min-h-[28px] cursor-pointer items-center justify-center gap-1.5 rounded-md border border-bea-border/80 bg-bea-card/85 px-2 text-xs font-semibold leading-none text-bea-text-secondary shadow-xs backdrop-blur-xs transition hover:border-bea-text-strong/50 hover:text-bea-text-strong"
         >
-          <PanelLeftOpen className="size-3" aria-hidden="true" />
+          <PanelLeftOpen className="size-3.5 shrink-0" aria-hidden="true" />
           <span>Minimap</span>
         </button>
       )}
@@ -813,7 +813,7 @@ export const TranscriptTurnScroller = React.memo(function TranscriptTurnScroller
             setIsRevealed(true);
           }}
           title="Drag or click to scroll transcript; approach right edge to jump to turns"
-          className={`pointer-events-auto relative w-1.5 shrink-0 cursor-pointer rounded-full border border-bea-border/50 bg-bea-border/30 transition-opacity duration-150 before:absolute before:-inset-x-2 before:inset-y-0 before:content-[''] ${
+          className={`pointer-events-auto relative w-1.5 shrink-0 cursor-pointer rounded-xs border border-bea-border/50 bg-bea-border/30 transition-opacity duration-150 before:absolute before:-inset-x-2 before:inset-y-0 before:content-[''] ${
             isRevealed || isDragging ? "opacity-100" : "opacity-55 hover:opacity-100"
           }`}
         >
@@ -827,7 +827,7 @@ export const TranscriptTurnScroller = React.memo(function TranscriptTurnScroller
                 key={turn.turn}
                 aria-hidden="true"
                 style={{ top: `${ratio * 100}%` }}
-                className={`pointer-events-none absolute right-0 left-0 -translate-y-1/2 rounded-full ${getEvalTickClass(
+                className={`pointer-events-none absolute right-0 left-0 -translate-y-1/2 rounded-xs ${getEvalTickClass(
                   st
                 )}`}
               />
@@ -835,7 +835,7 @@ export const TranscriptTurnScroller = React.memo(function TranscriptTurnScroller
           })}
           <div
             ref={thumbRef}
-            className={`pointer-events-none absolute -right-px -left-px rounded-full transition-colors ${
+            className={`pointer-events-none absolute -right-px -left-px rounded-xs transition-colors ${
               isRevealed || isDragging
                 ? "bg-bea-text-strong/65"
                 : "bg-bea-text-secondary/50"
