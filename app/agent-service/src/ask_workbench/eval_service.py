@@ -13,7 +13,7 @@ from uuid import uuid4
 from pydantic import BaseModel, Field
 
 from . import eval_runner, xlsx_codec
-from .ask_workbench_db import VALID_ENVS, AskWorkbenchDB, EnvName
+from .ask_workbench_db import VALID_ENVS, AskWorkbenchDB, EnvName, slugify_id
 from .config import get_settings
 from .workspaces import ProjectEntry, WorkspaceEntry
 
@@ -600,6 +600,33 @@ class EvalService:
             "case": detail,
         }
 
+    def get_case_history(
+        self,
+        project_or_ws: ProjectEntry | WorkspaceEntry,
+        case_id: str,
+        env: EnvName | str | None = None,
+        *,
+        repo: EnvName | str | None = None,
+        suite_id: str | None = None,
+        limit: int = 50,
+    ) -> dict[str, Any]:
+        proj = _as_project(project_or_ws)
+        target_env = self._resolve_env(proj, env or repo)
+        suite = self._resolve_suite(proj, target_env, suite_id=suite_id)
+        if not suite:
+            raise KeyError(
+                f"No eval suite found in {target_env.upper()} environment of project '{proj.name}'."
+            )
+        history = self._db.get_case_history(suite["id"], case_id, limit=limit)
+        canonical_cid = history[0]["case_id"] if history else case_id.strip()
+        return {
+            "env": target_env,
+            "suite_id": suite["id"],
+            "suite_name": suite["name"],
+            "case_id": canonical_cid,
+            "history": history,
+        }
+
     def upsert_cases(
         self,
         suite_id: str,
@@ -704,6 +731,7 @@ class EvalService:
         suite_id: str | None = None,
         job_id: str | None = None,
         run_index: int | None = None,
+        case_id: str | None = None,
     ) -> Path:
         proj = _as_project(project_or_ws)
         target_env = self._resolve_env(proj, env)
@@ -712,14 +740,18 @@ class EvalService:
             raise FileNotFoundError(f"No eval suite found for {proj.name} ({target_env.upper()}).")
 
         clean_job = job_id.strip() if job_id and job_id.strip() else None
+        clean_case = case_id.strip() if case_id and case_id.strip() else None
         records = self._db.list_full_results_for_export(
             suite["id"],
             job_id=clean_job,
             run_index=run_index,
             all_iterations=bool(clean_job and run_index is None),
+            case_id=clean_case,
         )
         self._exports_dir.mkdir(parents=True, exist_ok=True)
-        suffix = f"_{clean_job}" if clean_job else ""
+        suffix = f"_{slugify_id(clean_case, fallback='case')}" if clean_case else ""
+        if clean_job:
+            suffix += f"_{clean_job}"
         if run_index is not None:
             suffix += f"_r{run_index}"
         out_path = self._exports_dir / f"{suite['id']}{suffix}.csv"

@@ -85,6 +85,11 @@ function TooltipBadge({
     };
   }, [pinned]);
 
+  const toneButtonClass =
+    toneClass === "tag-warning"
+      ? "border-solar-orange/45 bg-solar-orange/12 text-bea-text-strong hover:bg-solar-orange/20"
+      : "btn-secondary";
+
   return (
     <div
       ref={containerRef}
@@ -96,7 +101,7 @@ function TooltipBadge({
         type="button"
         onClick={() => setPinned((prev) => !prev)}
         aria-expanded={isOpen}
-        className={`tag cursor-pointer transition-opacity hover:opacity-90 ${toneClass} ${
+        className={`btn btn-sm h-7 min-h-0 px-2.5 text-xs ${toneButtonClass} ${
           pinned ? "ring-2 ring-solar-red/30" : ""
         }`}
       >

@@ -382,6 +382,37 @@ def test_arbitrary_n_runs_statistics_pinning_pruning_compare_and_history_api(
             assert {"C_FLAKY", "C_ALWAYS_FAIL"}.issubset(improved_ids)
             assert cmp_data["regressions"] == []
 
+            # Case-scoped CSV export (job_7x + C_FLAKY -> 1 header + 7 iterations)
+            csv_case = client.get(
+                f"/projects/{pid}/eval/suites/{sid}/export-csv",
+                params={"job_id": job_7x, "case_id": "C_FLAKY"},
+            )
+            assert csv_case.status_code == 200
+            csv_case_lines = [ln for ln in csv_case.text.strip().splitlines() if ln]
+            assert len(csv_case_lines) == 1 + 7
+            assert all("C_FLAKY" in ln for ln in csv_case_lines[1:])
+
+            # Per-case history endpoint lists both job_2x and job_7x chronologically
+            hist_res = client.get(
+                f"/projects/{pid}/eval/suites/{sid}/cases/C_FLAKY/history",
+                params={"env": "dev"},
+            )
+            assert hist_res.status_code == 200
+            hist_data = hist_res.json()
+            assert hist_data["case_id"] == "C_FLAKY"
+            hist_items = hist_data["history"]
+            assert [h["job_id"] for h in hist_items[:2]] == [job_2x, job_7x]
+            assert hist_items[0]["status"] == "PASS"
+            assert hist_items[0]["runs_count"] == 2
+            assert hist_items[1]["runs_count"] == 7
+
+            # Unknown case history returns 404
+            hist_404 = client.get(
+                f"/projects/{pid}/eval/suites/{sid}/cases/UNKNOWN_CASE/history",
+                params={"env": "dev"},
+            )
+            assert hist_404.status_code == 404
+
             # Pin job_7x, create 35 more runs, verify job_7x survives pruning (keep=30)
             pin_res = client.patch(
                 f"/projects/{pid}/eval/suites/{sid}/runs/{job_7x}",
@@ -405,6 +436,12 @@ def test_arbitrary_n_runs_statistics_pinning_pruning_compare_and_history_api(
             assert db.get_run(job_7x)["pinned"] is True
             runs_list = client.get(f"/projects/{pid}/eval/suites/{sid}/runs", params={"limit": 50}).json()["runs"]
             assert any(r["job_id"] == job_7x for r in runs_list)
+
+            hist_after_prune = client.get(
+                f"/projects/{pid}/eval/suites/{sid}/cases/C_FLAKY/history",
+                params={"env": "dev"},
+            ).json()["history"]
+            assert any(h["job_id"] == job_7x and h["pinned"] is True for h in hist_after_prune)
 
             # Unpin & delete an extra run
             del_res = client.delete(f"/projects/{pid}/eval/suites/{sid}/runs/job_extra_34")
