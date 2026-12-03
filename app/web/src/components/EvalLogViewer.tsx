@@ -91,7 +91,7 @@ export const EvalLogViewer = React.memo(function EvalLogViewer({
 
   if (loadingRunLogs) {
     return (
-      <div className="py-8 text-center text-neutral-400">
+      <div className="log-panel-muted py-8 text-center">
         Loading logs from SQLite DB...
       </div>
     );
@@ -101,7 +101,7 @@ export const EvalLogViewer = React.memo(function EvalLogViewer({
     if (historicalSnapshot.totalCount === 0) {
       return (
         <div className="flex-1 overflow-auto">
-          <div className="text-neutral-400">
+          <div className="log-panel-muted">
             No logs recorded for {selectedHistoricalRun.run.job_id}.
           </div>
         </div>
@@ -111,7 +111,7 @@ export const EvalLogViewer = React.memo(function EvalLogViewer({
     return (
       <div className="flex-1 overflow-auto">
         {historicalSnapshot.truncatedCount > 0 && (
-          <div className="mb-2 rounded border border-neutral-800 bg-neutral-900/90 px-2.5 py-1 text-[10px] text-neutral-400">
+          <div className="log-panel-banner mb-2 rounded px-2.5 py-1 text-[10px]">
             Showing latest {MAX_EVAL_LOG_LINES.toLocaleString()} lines (
             {historicalSnapshot.truncatedCount.toLocaleString()} earlier lines
             omitted)
@@ -133,7 +133,7 @@ export const EvalLogViewer = React.memo(function EvalLogViewer({
     return (
       <div className="flex-1 overflow-auto">
         {liveSnapshot.truncatedCount > 0 && (
-          <div className="mb-2 rounded border border-neutral-800 bg-neutral-900/90 px-2.5 py-1 text-[10px] text-neutral-400">
+          <div className="log-panel-banner mb-2 rounded px-2.5 py-1 text-[10px]">
             Showing latest {MAX_EVAL_LOG_LINES.toLocaleString()} lines (
             {liveSnapshot.truncatedCount.toLocaleString()} earlier lines
             omitted)
@@ -152,7 +152,7 @@ export const EvalLogViewer = React.memo(function EvalLogViewer({
   }
 
   return (
-    <div className="py-8 text-center text-neutral-400">
+    <div className="log-panel-muted py-8 text-center">
       No active eval logs yet. Select a past run on the left or start an Eval
       Run.
     </div>

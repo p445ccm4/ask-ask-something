@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useEffect, useState } from "react";
-import { FileSpreadsheet, Upload, X } from "lucide-react";
+import { AlertTriangle, FileSpreadsheet, Upload, X } from "lucide-react";
 import { apiUrl } from "@/lib/basePath";
 import type { EnvName, InspectXlsxResponse } from "@/lib/types";
 
@@ -60,6 +60,15 @@ export function ImportXlsxModal({
     setColExpectedSource("");
     setColRemarks("");
   }, [open, activeSuiteId]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !importing) onClose();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [open, importing, onClose]);
 
   if (!open) return null;
 
@@ -181,47 +190,54 @@ export function ImportXlsxModal({
       onClick={() => {
         if (!importing) onClose();
       }}
-      className="animate-view-fade-in fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4 backdrop-blur-[2px]"
+      className="modal-backdrop"
     >
       <form
+        role="dialog"
+        aria-modal="true"
+        aria-label={`Import Excel Eval Suite (${env.toUpperCase()})`}
         onClick={(e) => e.stopPropagation()}
         onSubmit={handleImport}
-        className="flex max-h-[92vh] w-full max-w-3xl flex-col gap-3.5 overflow-y-auto rounded-2xl border border-bea-border bg-bea-card p-6 shadow-2xl"
+        className="modal-panel flex max-h-[92vh] max-w-3xl flex-col gap-3.5 overflow-y-auto p-6"
       >
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-2.5">
-            <FileSpreadsheet className="h-5 w-5 text-bea-emerald" />
+            <FileSpreadsheet className="size-5 shrink-0 text-bea-emerald" />
             <div>
-              <h3 className="text-base font-bold text-bea-text-strong">
+              <h3 className="text-section-title leading-tight">
                 Import Excel (.xlsx) Eval Suite ({env.toUpperCase()})
               </h3>
-              <p className="text-xs text-bea-text-secondary">
-                Inspects columns, stores the template securely in workbench data, and imports cases into SQLite DB.
+              <p className="hint-text">
+                Inspects columns, stores the template securely in workbench data,
+                and imports cases into SQLite DB.
               </p>
             </div>
           </div>
           <button
             type="button"
             onClick={onClose}
-            className="rounded-lg p-1.5 text-bea-text-secondary hover:bg-bea-canvas hover:text-bea-text-strong"
+            disabled={importing}
+            aria-label="Close modal"
+            className="btn btn-sm btn-icon btn-ghost"
           >
-            <X className="h-4 w-4" />
+            <X className="size-4 shrink-0" />
           </button>
         </div>
 
         {error && (
-          <div className="rounded-lg border border-solar-red/40 bg-bea-coral/25 p-2.5 text-xs text-bea-burgundy">
-            {error}
+          <div className="alert alert-danger text-xs">
+            <AlertTriangle className="mt-0.5 size-4 shrink-0" />
+            <span>{error}</span>
           </div>
         )}
 
         {/* File Picker */}
         <label className="flex cursor-pointer flex-col items-center justify-center gap-1.5 rounded-xl border-2 border-dashed border-bea-border bg-bea-canvas/55 px-4 py-5 text-center transition hover:border-solar-red">
-          <Upload className="h-5 w-5 text-solar-red" />
+          <Upload className="size-5 shrink-0 text-solar-red" />
           <div className="text-xs font-bold text-bea-text-strong">
             {file ? file.name : "Choose an .xlsx workbook to inspect"}
           </div>
-          <div className="text-[11px] text-bea-text-secondary">
+          <div className="hint-text text-[11px]">
             {inspecting
               ? "Inspecting workbook sheets and columns..."
               : "Original file is stored in workbench .data/templates/ for formatted .xlsx export"}
@@ -247,7 +263,7 @@ export function ImportXlsxModal({
                   onChange={(e) =>
                     setTargetSuiteMode(e.target.value as "new" | "active")
                   }
-                  className="select text-xs"
+                  className="select select-sm"
                 >
                   <option value="new">Create New Eval Suite</option>
                   {activeSuiteId && (
@@ -264,7 +280,7 @@ export function ImportXlsxModal({
                     type="text"
                     value={suiteName}
                     onChange={(e) => setSuiteName(e.target.value)}
-                    className="input text-xs"
+                    className="input input-sm"
                   />
                 </div>
               )}
@@ -278,7 +294,7 @@ export function ImportXlsxModal({
                     setSheet(e.target.value);
                     if (file) void inspectFile(file, e.target.value);
                   }}
-                  className="select text-xs"
+                  className="select select-sm"
                 >
                   {inspectData.sheets.map((s) => (
                     <option key={s} value={s}>
@@ -298,8 +314,10 @@ export function ImportXlsxModal({
                   type="number"
                   min={1}
                   value={headerRow}
-                  onChange={(e) => setHeaderRow(Math.max(1, Number(e.target.value) || 1))}
-                  className="input text-xs"
+                  onChange={(e) =>
+                    setHeaderRow(Math.max(1, Number(e.target.value) || 1))
+                  }
+                  className="input input-sm"
                 />
               </div>
               <div className="flex items-end pb-2 sm:col-span-3">
@@ -350,9 +368,11 @@ export function ImportXlsxModal({
                     required={Boolean(req)}
                     list="xlsx-header-choices"
                     value={val as string}
-                    onChange={(e) => (setter as (v: string) => void)(e.target.value)}
+                    onChange={(e) =>
+                      (setter as (v: string) => void)(e.target.value)
+                    }
                     placeholder="Header name or letter (e.g. B)"
-                    className="input text-xs"
+                    className="input input-sm"
                   />
                 </div>
               ))}
@@ -364,12 +384,12 @@ export function ImportXlsxModal({
                 <div className="mb-1.5 text-[11px] font-bold uppercase text-bea-text-secondary">
                   Preview ({activeSheetDetail.non_empty_rows} non-empty rows)
                 </div>
-                <div className="max-h-36 overflow-auto text-[11px]">
-                  <table className="w-full border-collapse text-left">
+                <div className="max-h-36 overflow-auto">
+                  <table className="data-table text-[11px]">
                     <tbody>
                       {activeSheetDetail.sample_rows.slice(0, 5).map((sr) => (
-                        <tr key={sr.row} className="border-b border-bea-border/60">
-                          <td className="pr-2 font-mono font-bold text-bea-text-secondary">
+                        <tr key={sr.row}>
+                          <td className="py-1.5 pr-2 pl-2 font-mono font-bold text-bea-text-secondary">
                             R{sr.row}
                           </td>
                           {Object.entries(sr.cells)
@@ -377,7 +397,7 @@ export function ImportXlsxModal({
                             .map(([col, text]) => (
                               <td
                                 key={col}
-                                className="max-w-[160px] truncate px-2 py-1 text-bea-text-strong"
+                                className="max-w-[160px] truncate px-2 py-1.5 text-bea-text-strong"
                                 title={text}
                               >
                                 <span className="mr-1 font-mono text-[10px] text-bea-text-secondary">
@@ -401,16 +421,19 @@ export function ImportXlsxModal({
             type="button"
             onClick={onClose}
             disabled={importing}
-            className="btn btn-secondary text-xs"
+            className="btn btn-sm btn-secondary"
           >
             Cancel
           </button>
           <button
             type="submit"
             disabled={importing || inspecting || !file || !inspectData}
-            className="btn btn-solar text-xs"
+            className="btn btn-sm btn-solar"
           >
-            {importing ? "Importing to SQLite..." : "Import Eval Cases"}
+            <Upload className="size-3.5 shrink-0" />
+            <span>
+              {importing ? "Importing to SQLite..." : "Import Eval Cases"}
+            </span>
           </button>
         </div>
       </form>

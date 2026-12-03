@@ -179,3 +179,38 @@ def test_deploy_refuses_non_main_branch_for_dev_uat_prod(tmp_path: Path) -> None
     assert "main" in (prev.blocking_reason or "")
     with pytest.raises(ValueError, match="main"):
         execute_deploy(proj, "dev", "should fail")
+
+
+def test_preview_deploy_includes_source_branch_and_target_only_files(tmp_path: Path) -> None:
+    sbx_repo, _ = _init_monorepo(tmp_path, "sbx_monorepo", "demo-project-sbx")
+    uat_repo, _ = _init_monorepo(tmp_path, "uat_monorepo", "demo-project-uat")
+
+    _git(sbx_repo, "checkout", "-b", "feat/sbx-branch")
+    (uat_repo / "sample-agent-service" / "src" / "uat_legacy_only.py").write_text(
+        "LEGACY = True\n", encoding="utf-8"
+    )
+
+    proj = ProjectEntry(
+        id="sample-agent",
+        name="Sample Agent",
+        active_env="uat",
+        environments={
+            "sbx": str(sbx_repo / "sample-agent-service"),
+            "uat": str(uat_repo / "sample-agent-service"),
+        },
+    )
+
+    # Even when source -> target has no differing files (only target_only_files),
+    # preview_deploy should report source_branch and target_only_files.
+    prev = preview_deploy(proj, "uat", deploy_mode="promote", source_env="sbx")
+    assert prev.source_env == "sbx"
+    assert prev.source_branch == "feat/sbx-branch"
+    assert prev.branch == "main"
+    assert prev.target_only_files == ["src/uat_legacy_only.py"]
+    assert prev.can_deploy is False
+
+    # Direct push mode leaves source_branch empty and target_only_files empty
+    direct_prev = preview_deploy(proj, "sbx", deploy_mode="direct_push")
+    assert direct_prev.source_branch is None
+    assert direct_prev.target_only_files == []
+
