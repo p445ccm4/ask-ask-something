@@ -116,9 +116,11 @@ export interface DeployPreview {
   repo_toplevel: string | null;
   service_subpath: string;
   branch: string | null;
+  source_branch?: string | null;
   remote_url: string | null;
   changed_files: DeployFileItem[];
   protected_files: DeployFileItem[];
+  target_only_files?: string[];
   unpushed_commits: string[];
   diff: string;
   can_deploy: boolean;

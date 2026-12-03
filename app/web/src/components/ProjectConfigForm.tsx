@@ -3,7 +3,9 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import {
+  AlertTriangle,
   ArrowLeft,
+  Check,
   ChevronDown,
   ChevronUp,
   FolderOpen,
@@ -495,8 +497,9 @@ export function ProjectConfigForm({
       </div>
 
       {error && (
-        <div className="alert border-solar-red/40 bg-bea-coral/20 text-xs text-bea-burgundy">
-          {error}
+        <div className="alert alert-danger text-xs">
+          <AlertTriangle className="mt-0.5 size-4 shrink-0" />
+          <span>{error}</span>
         </div>
       )}
 
@@ -669,7 +672,7 @@ export function ProjectConfigForm({
             value={rubricMd}
             onChange={(e) => setRubricMd(e.target.value)}
             placeholder="Domain-specific evaluation criteria for LLM-as-a-Judge..."
-            className="w-full rounded-lg border border-bea-border bg-bea-card p-2.5 font-mono text-xs text-bea-text-strong focus:border-solar-red focus:outline-none"
+            className="textarea font-mono text-xs"
           />
         )}
       </div>
@@ -896,11 +899,14 @@ export function ProjectConfigForm({
             disabled={saving || configuredEnvs.length === 0}
             className="btn btn-solar"
           >
-            {saving
-              ? "Saving..."
-              : mode === "edit"
-              ? "Save Configuration"
-              : "Create Project"}
+            <Check className="size-4 shrink-0" />
+            <span>
+              {saving
+                ? "Saving..."
+                : mode === "edit"
+                ? "Save Configuration"
+                : "Create Project"}
+            </span>
           </button>
         </div>
       </div>

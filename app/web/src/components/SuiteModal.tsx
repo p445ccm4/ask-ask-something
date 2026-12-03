@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useEffect, useMemo, useState } from "react";
-import { Settings2, Trash2, X } from "lucide-react";
+import { AlertTriangle, Check, Settings2, Trash2, X } from "lucide-react";
 import { DEFAULT_MODEL_OPTIONS } from "@ag-workbench/constants";
 import type { ModelOption } from "@ag-workbench/types";
 import { apiUrl } from "@/lib/basePath";
@@ -118,6 +118,15 @@ export function SuiteModal({
     setExtraConfig({});
   }, [open, mode, suiteId, projectId]);
 
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !saving) onClose();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [open, saving, onClose]);
+
   if (!open) return null;
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -210,38 +219,49 @@ export function SuiteModal({
       onClick={() => {
         if (!saving) onClose();
       }}
-      className="animate-view-fade-in fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4 backdrop-blur-[2px]"
+      className="modal-backdrop"
     >
       <form
+        role="dialog"
+        aria-modal="true"
+        aria-label={
+          mode === "edit"
+            ? `Eval Suite Settings (${env.toUpperCase()})`
+            : `Create Eval Suite (${env.toUpperCase()})`
+        }
         onClick={(e) => e.stopPropagation()}
         onSubmit={handleSubmit}
-        className="flex max-h-[92vh] w-full max-w-2xl flex-col gap-3.5 overflow-y-auto rounded-2xl border border-bea-border bg-bea-card p-6 shadow-2xl"
+        className="modal-panel flex max-h-[92vh] max-w-2xl flex-col gap-3.5 overflow-y-auto p-6"
       >
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-2.5">
-            <Settings2 className="h-5 w-5 text-solar-red" />
+            <Settings2 className="size-5 shrink-0 text-solar-red" />
             <div>
-              <h3 className="text-base font-bold text-bea-text-strong">
+              <h3 className="text-section-title leading-tight">
                 {mode === "edit" ? "Eval Suite Settings" : "Create Eval Suite"} (
                 {env.toUpperCase()})
               </h3>
-              <p className="text-xs text-bea-text-secondary">
-                Stored centrally in SQLite DB — zero files written to target repo.
+              <p className="hint-text">
+                Stored centrally in SQLite DB — zero files written to target
+                repo.
               </p>
             </div>
           </div>
           <button
             type="button"
             onClick={onClose}
-            className="rounded-lg p-1.5 text-bea-text-secondary hover:bg-bea-canvas hover:text-bea-text-strong"
+            disabled={saving}
+            aria-label="Close modal"
+            className="btn btn-sm btn-icon btn-ghost"
           >
-            <X className="h-4 w-4" />
+            <X className="size-4 shrink-0" />
           </button>
         </div>
 
         {error && (
-          <div className="rounded-lg border border-solar-red/40 bg-bea-coral/25 p-2.5 text-xs text-bea-burgundy">
-            {error}
+          <div className="alert alert-danger text-xs">
+            <AlertTriangle className="mt-0.5 size-4 shrink-0" />
+            <span>{error}</span>
           </div>
         )}
 
@@ -262,7 +282,7 @@ export function SuiteModal({
                   value={name}
                   onChange={(e) => setName(e.target.value)}
                   placeholder="e.g. Core Policy Regression"
-                  className="input text-xs"
+                  className="input input-sm"
                 />
               </div>
               <div>
@@ -274,7 +294,7 @@ export function SuiteModal({
                   value={description}
                   onChange={(e) => setDescription(e.target.value)}
                   placeholder="Short description of what this suite tests"
-                  className="input text-xs"
+                  className="input input-sm"
                 />
               </div>
             </div>
@@ -288,7 +308,7 @@ export function SuiteModal({
                 value={endpoint}
                 onChange={(e) => setEndpoint(e.target.value)}
                 placeholder="https://service-url.run.app/chat"
-                className="input font-mono text-xs"
+                className="input input-sm font-mono"
               />
             </div>
 
@@ -300,7 +320,7 @@ export function SuiteModal({
                 <select
                   value={authMode}
                   onChange={(e) => setAuthMode(e.target.value)}
-                  className="select text-xs"
+                  className="select select-sm"
                 >
                   <option value="none">None</option>
                   <option value="gcloud-id-token">GCP ID Token</option>
@@ -315,7 +335,7 @@ export function SuiteModal({
                 <select
                   value={responseMode}
                   onChange={(e) => setResponseMode(e.target.value)}
-                  className="select text-xs"
+                  className="select select-sm"
                 >
                   <option value="sse">SSE Stream</option>
                   <option value="json">JSON</option>
@@ -328,7 +348,7 @@ export function SuiteModal({
                 <select
                   value={judgeModel}
                   onChange={(e) => setJudgeModel(e.target.value)}
-                  className="select font-mono text-xs"
+                  className="select select-sm font-mono"
                 >
                   {judgeModelOptions.map((m) => (
                     <option key={m.id} value={m.id}>
@@ -345,7 +365,7 @@ export function SuiteModal({
                   type="text"
                   value={judgeLocation}
                   onChange={(e) => setJudgeLocation(e.target.value)}
-                  className="input font-mono text-xs"
+                  className="input input-sm font-mono"
                 />
               </div>
             </div>
@@ -360,7 +380,7 @@ export function SuiteModal({
                   value={judgeProjectId}
                   onChange={(e) => setJudgeProjectId(e.target.value)}
                   placeholder="Defaults to active gcloud / GOOGLE_CLOUD_PROJECT"
-                  className="input font-mono text-xs"
+                  className="input input-sm font-mono"
                 />
               </div>
               <div className="flex items-end pb-2">
@@ -385,14 +405,16 @@ export function SuiteModal({
                 value={rubricMd}
                 onChange={(e) => setRubricMd(e.target.value)}
                 placeholder="Domain-specific evaluation criteria for LLM-as-a-Judge..."
-                className="w-full rounded-lg border border-bea-border bg-bea-card p-2.5 font-mono text-xs text-bea-text-strong focus:border-solar-red focus:outline-none"
+                className="textarea font-mono text-xs"
               />
             </div>
 
             <div className="flex flex-wrap items-center justify-between gap-2 border-t border-bea-border pt-3">
               <div>
-                {mode === "edit" && suiteId && onDeleted && (
-                  confirmDelete ? (
+                {mode === "edit" &&
+                  suiteId &&
+                  onDeleted &&
+                  (confirmDelete ? (
                     <div className="flex items-center gap-2">
                       <span className="text-xs font-semibold text-bea-burgundy">
                         Delete suite &amp; results?
@@ -419,13 +441,12 @@ export function SuiteModal({
                       type="button"
                       disabled={saving}
                       onClick={() => setConfirmDelete(true)}
-                      className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-solar-red/30 px-2.5 py-1.5 text-xs font-semibold text-bea-burgundy hover:bg-bea-coral/20"
+                      className="btn btn-sm btn-ghost text-bea-burgundy hover:bg-bea-coral/20"
                     >
-                      <Trash2 className="h-3.5 w-3.5" />
-                      Delete Suite
+                      <Trash2 className="size-3.5 shrink-0" />
+                      <span>Delete Suite</span>
                     </button>
-                  )
-                )}
+                  ))}
               </div>
 
               <div className="flex items-center gap-2">
@@ -433,20 +454,23 @@ export function SuiteModal({
                   type="button"
                   onClick={onClose}
                   disabled={saving}
-                  className="btn btn-secondary text-xs"
+                  className="btn btn-sm btn-secondary"
                 >
                   Cancel
                 </button>
                 <button
                   type="submit"
                   disabled={saving}
-                  className="btn btn-solar text-xs"
+                  className="btn btn-sm btn-solar"
                 >
-                  {saving
-                    ? "Saving..."
-                    : mode === "edit"
-                    ? "Save Suite Settings"
-                    : "Create Suite"}
+                  <Check className="size-3.5 shrink-0" />
+                  <span>
+                    {saving
+                      ? "Saving..."
+                      : mode === "edit"
+                      ? "Save Suite Settings"
+                      : "Create Suite"}
+                  </span>
                 </button>
               </div>
             </div>

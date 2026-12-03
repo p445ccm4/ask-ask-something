@@ -166,7 +166,7 @@ export function ProjectHomeView() {
                 <span>2. Run N-Run Evals</span>
               </div>
               <p className="mt-1 text-[11px] leading-relaxed text-bea-text-secondary">
-                Import `.xlsx` suites into SQLite and measure Mean ± StdDev,
+                Import .xlsx suites into SQLite and measure Mean ± StdDev,
                 Pass@N, and Pass^N.
               </p>
             </div>
@@ -237,8 +237,9 @@ export function ProjectHomeView() {
         </div>
 
         {(actionError || projectsError) && (
-          <div className="alert border-solar-red/40 bg-bea-coral/20 text-xs text-bea-burgundy">
-            {actionError || projectsError}
+          <div className="alert alert-danger text-xs">
+            <AlertTriangle className="mt-0.5 size-4 shrink-0" />
+            <span>{actionError || projectsError}</span>
           </div>
         )}
 

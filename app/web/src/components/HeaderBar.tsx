@@ -168,26 +168,23 @@ export function HeaderBar({
                         return (
                           <div
                             key={p.id}
-                            className={`group flex items-center justify-between gap-1 rounded-lg border px-2 py-1.5 transition ${
-                              isActive
-                                ? "border-solar-red/50 bg-bea-coral/15"
-                                : "border-transparent hover:border-bea-border hover:bg-bea-canvas"
-                            }`}
+                            className="group flex items-center gap-1"
                           >
                             <Link
                               href={href}
+                              aria-selected={isActive}
                               onClick={(e) => {
                                 if (isPlainLeftClick(e)) {
                                   onSelectProject?.(p.id);
                                   setSwitcherOpen(false);
                                 }
                               }}
-                              className="flex min-w-0 flex-1 items-center gap-2 rounded-sm focus:outline-none focus-visible:ring-2 focus-visible:ring-solar-red"
+                              className="dropdown-item min-w-0 flex-1 justify-start"
                             >
                               <FolderGit2 className="size-3.5 shrink-0 text-solar-red-orange" />
                               <div className="min-w-0 flex-1">
                                 <div className="flex items-center gap-1.5">
-                                  <span className="truncate text-xs font-semibold text-bea-text-strong">
+                                  <span className="truncate text-xs font-semibold">
                                     {p.name}
                                   </span>
                                   {isActive && (
@@ -197,7 +194,7 @@ export function HeaderBar({
                                     />
                                   )}
                                 </div>
-                                <div className="truncate font-mono text-[10px] text-bea-text-secondary">
+                                <div className="truncate font-mono text-[10px] font-normal text-bea-text-secondary">
                                   {p.configured_envs
                                     .map((e) => e.toUpperCase())
                                     .join(" · ")}
@@ -210,9 +207,9 @@ export function HeaderBar({
                               rel="noopener noreferrer"
                               title={`Open ${p.name} in new tab`}
                               aria-label={`Open ${p.name} in new tab`}
-                              className="inline-flex size-6 shrink-0 items-center justify-center rounded text-bea-text-secondary opacity-70 transition hover:bg-bea-card hover:text-bea-text-strong group-hover:opacity-100"
+                              className="btn btn-sm btn-icon btn-ghost size-7 min-h-0 shrink-0 text-bea-text-secondary opacity-70 group-hover:opacity-100"
                             >
-                              <ExternalLink className="size-3" />
+                              <ExternalLink className="size-3 shrink-0" />
                             </Link>
                           </div>
                         );
@@ -242,7 +239,7 @@ export function HeaderBar({
                         aria-label="Create new project in new tab"
                         className="border-l border-bea-border px-2 py-1.5 text-bea-text-secondary transition hover:bg-bea-canvas hover:text-bea-text-strong"
                       >
-                        <ExternalLink className="size-3" />
+                        <ExternalLink className="size-3 shrink-0" />
                       </Link>
                     </div>
                     <Link
@@ -261,7 +258,7 @@ export function HeaderBar({
 
             {/* Environment Tabs (SBX | DEV | UAT | PROD) */}
             <div
-              className="inline-flex items-center border-b border-bea-border"
+              className="tabs-list w-auto"
               role="tablist"
               aria-label="Environment"
             >

@@ -64,9 +64,11 @@ class DeployPreview(BaseModel):
     repo_toplevel: str | None = None
     service_subpath: str = "."
     branch: str | None = None
+    source_branch: str | None = None
     remote_url: str | None = None
     changed_files: list[DeployFileItem] = Field(default_factory=list)
     protected_files: list[DeployFileItem] = Field(default_factory=list)
+    target_only_files: list[str] = Field(default_factory=list)
     unpushed_commits: list[str] = Field(default_factory=list)
     diff: str = ""
     can_deploy: bool = False
@@ -213,6 +215,48 @@ def _collect_env_promotion_changes(
     return changed, protected, "\n\n".join(diff_chunks)
 
 
+def _collect_target_only_files(
+    src_dir: Path,
+    dst_dir: Path,
+    *,
+    dst_label: str,
+    include_config_py: bool = False,
+    include_diffs: bool = False,
+) -> tuple[list[str], list[str]]:
+    src_resolved = src_dir.resolve()
+    dst_resolved = dst_dir.resolve()
+    target_only_files: list[str] = []
+    target_only_diffs: list[str] = []
+
+    for dst_file in sorted(dst_resolved.rglob("*")):
+        if not dst_file.is_file() or not _is_within_root(dst_file, dst_resolved):
+            continue
+        rel = dst_file.relative_to(dst_resolved).as_posix()
+        if _should_skip_promotion(rel):
+            continue
+        if rel == PROTECTED_CONFIG_RELPATH and not include_config_py:
+            continue
+        if not (src_resolved / rel).is_file():
+            target_only_files.append(rel)
+            if include_diffs:
+                try:
+                    dst_lines = dst_file.read_bytes().decode("utf-8", errors="replace").splitlines(keepends=True)
+                    udiff = "".join(
+                        difflib.unified_diff(
+                            dst_lines,
+                            [],
+                            fromfile=f"{dst_label}/{rel}",
+                            tofile="/dev/null",
+                        )
+                    )
+                    if udiff.strip():
+                        target_only_diffs.append(udiff.rstrip())
+                except OSError:
+                    pass
+
+    return target_only_files, target_only_diffs
+
+
 def compare_envs(
     project_or_ws: ProjectEntry | WorkspaceEntry,
     source_env: TargetEnv = "dev",
@@ -243,32 +287,13 @@ def compare_envs(
         include_config_py=include_config_py,
     )
 
-    target_only_files: list[str] = []
-    target_only_diffs: list[str] = []
-    for dst_file in sorted(dst_root.rglob("*")):
-        if not dst_file.is_file() or not _is_within_root(dst_file, dst_root):
-            continue
-        rel = dst_file.relative_to(dst_root).as_posix()
-        if _should_skip_promotion(rel):
-            continue
-        if rel == PROTECTED_CONFIG_RELPATH and not include_config_py:
-            continue
-        if not (src_root / rel).is_file():
-            target_only_files.append(rel)
-            try:
-                dst_lines = dst_file.read_bytes().decode("utf-8", errors="replace").splitlines(keepends=True)
-                udiff = "".join(
-                    difflib.unified_diff(
-                        dst_lines,
-                        [],
-                        fromfile=f"{target_env}/{rel}",
-                        tofile="/dev/null",
-                    )
-                )
-                if udiff.strip():
-                    target_only_diffs.append(udiff.rstrip())
-            except OSError:
-                pass
+    target_only_files, target_only_diffs = _collect_target_only_files(
+        src_root,
+        dst_root,
+        dst_label=target_env,
+        include_config_py=include_config_py,
+        include_diffs=True,
+    )
 
     combined_diff = "\n\n".join(part for part in [diff_text, *target_only_diffs] if part.strip())
     bounded_chars = max(1000, int(max_diff_chars))
@@ -465,6 +490,14 @@ def preview_deploy(
         dst_label=target_env,
         include_config_py=include_config_py,
     )
+    target_only_files, _ = _collect_target_only_files(
+        src_path,
+        target_path,
+        dst_label=target_env,
+        include_config_py=include_config_py,
+        include_diffs=False,
+    )
+    src_git = inspect_workspace_git(src_path)
     promo_paths = {f.path for f in promo_files}
     overlap_conflict_files = sorted(promo_paths & direct_set)
 
@@ -477,7 +510,7 @@ def preview_deploy(
         blocking = (
             f"Direct uncommitted {target_env.upper()} changes in "
             f"{', '.join(overlap_conflict_files)} overlap with {resolved_source.upper()} -> {target_env.upper()} promotion. "
-            f"Switch to 'Push Direct {target_env.upper()} Changes' or enable overwrite."
+            f"Switch to Local Changes or enable overwrite."
         )
     elif not promo_files and not target_git.unpushed_commits:
         blocking = (
@@ -494,9 +527,11 @@ def preview_deploy(
         repo_toplevel=target_git.git_toplevel,
         service_subpath=target_git.service_subpath,
         branch=target_git.branch,
+        source_branch=src_git.branch,
         remote_url=target_git.remote_url,
         changed_files=promo_files,
         protected_files=protected_files,
+        target_only_files=target_only_files,
         unpushed_commits=target_git.unpushed_commits,
         diff=promo_diff,
         can_deploy=(blocking is None),

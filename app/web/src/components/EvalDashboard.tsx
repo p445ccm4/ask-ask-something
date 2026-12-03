@@ -23,6 +23,7 @@ import {
   FoldVertical,
   GitCompare,
   History,
+  Info,
   MessageSquare,
   PanelLeftClose,
   PanelLeftOpen,
@@ -317,6 +318,15 @@ export function EvalDashboard({
     detailAgyMenuOpen,
     closeAllMenus,
   ]);
+
+  useEffect(() => {
+    if (!logsModalOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setLogsModalOpen(false);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [logsModalOpen]);
 
   // Clear cases when overview clears
   useEffect(() => {
@@ -800,12 +810,12 @@ export function EvalDashboard({
             </span>
             {selectedRunRecord?.runs_requested &&
               selectedRunRecord.runs_requested > 1 && (
-                <span className="rounded bg-bea-card px-1.5 py-0.5 font-mono text-[11px] font-semibold">
+                <span className="tag tag-neutral font-mono">
                   {selectedRunRecord.runs_requested}x
                 </span>
               )}
             {selectedRunRecord?.git_sha && (
-              <span className="rounded bg-bea-card px-1.5 py-0.5 font-mono text-[11px] text-bea-text-secondary">
+              <span className="tag tag-neutral font-mono">
                 git {selectedRunRecord.git_sha}
               </span>
             )}
@@ -818,7 +828,7 @@ export function EvalDashboard({
           <button
             type="button"
             onClick={() => onSelectJobId?.("")}
-            className="btn btn-sm btn-secondary h-6 min-h-0 px-2.5 text-[11px]"
+            className="btn btn-sm btn-secondary"
           >
             Return to Latest
           </button>
@@ -1148,10 +1158,8 @@ export function EvalDashboard({
                         key={n}
                         type="button"
                         onClick={() => setSuiteRunCount(n)}
-                        className={`flex-1 cursor-pointer rounded border px-1.5 py-1 font-mono text-[11px] font-semibold transition ${
-                          suiteRunCount === n
-                            ? "border-solar-red bg-solar-red text-white"
-                            : "border-bea-border bg-bea-card text-bea-text-primary hover:border-solar-orange"
+                        className={`btn btn-sm flex-1 px-1.5 font-mono ${
+                          suiteRunCount === n ? "btn-primary" : "btn-secondary"
                         }`}
                       >
                         {n}x
@@ -1599,12 +1607,12 @@ export function EvalDashboard({
                                 {c.turn_count} {c.turn_count === 1 ? "turn" : "turns"}
                               </span>
                               {(c.runs_count ?? 1) > 1 && (
-                                <span className="inline-flex items-center gap-1 font-mono text-[10px]">
-                                  <span className="rounded bg-bea-surface-subtle px-1 py-0.5 font-semibold text-bea-text-strong">
+                                <span className="inline-flex items-center gap-1">
+                                  <span className="tag tag-neutral px-1.5 py-0 font-mono text-[10px]">
                                     {c.run_pass_count ?? 0}/{c.runs_count}
                                   </span>
                                   {c.is_flaky && (
-                                    <span className="rounded bg-solar-orange/15 px-1 py-0.5 font-semibold text-solar-orange">
+                                    <span className="tag tag-warning px-1.5 py-0 text-[10px]">
                                       Flaky
                                     </span>
                                   )}
@@ -1683,7 +1691,10 @@ export function EvalDashboard({
                 </button>
               </div>
               {legacyMessage && (
-                <div className="alert text-left text-xs">{legacyMessage}</div>
+                <div className="alert alert-info text-left text-xs">
+                  <Info className="mt-0.5 size-4 shrink-0 text-bea-blue" />
+                  <span>{legacyMessage}</span>
+                </div>
               )}
             </div>
           ) : detailLoading && !caseDetail ? (
@@ -1691,8 +1702,9 @@ export function EvalDashboard({
               Loading case detail...
             </div>
           ) : detailError ? (
-            <div className="alert border-solar-red/40 bg-bea-coral/20 text-xs text-bea-burgundy">
-              {detailError}
+            <div className="alert alert-danger text-xs">
+              <AlertTriangle className="mt-0.5 size-4 shrink-0" />
+              <span>{detailError}</span>
             </div>
           ) : !caseDetail ? (
             <div className="py-16 text-center text-xs text-bea-text-secondary">
@@ -1746,16 +1758,17 @@ export function EvalDashboard({
                       </span>
 
                       {activeIterations.length > 1 && (
-                        <span className="inline-flex items-center gap-1.5 rounded-full border border-bea-border bg-bea-surface-subtle px-2 py-0.5 text-[11px] font-semibold">
-                          <Activity className="size-3 shrink-0 text-bea-teal" />
-                          <span className="font-mono text-bea-text-strong">
-                            {caseDetail.run_pass_count ?? 0}/
-                            {caseDetail.runs_count ?? activeIterations.length} passed
+                        <span className="inline-flex items-center gap-1.5">
+                          <span className="tag tag-neutral font-mono">
+                            <Activity className="size-3 shrink-0 text-bea-teal" />
+                            <span>
+                              {caseDetail.run_pass_count ?? 0}/
+                              {caseDetail.runs_count ?? activeIterations.length}{" "}
+                              passed
+                            </span>
                           </span>
                           {caseDetail.is_flaky && (
-                            <span className="rounded bg-solar-orange/15 px-1 text-solar-orange">
-                              Flaky
-                            </span>
+                            <span className="tag tag-warning">Flaky</span>
                           )}
                         </span>
                       )}
@@ -1782,10 +1795,10 @@ export function EvalDashboard({
                                   ? ` (${it.eval_review.score})`
                                   : ""
                               }`}
-                              className={`inline-flex cursor-pointer items-center gap-1.5 rounded-md border px-2 py-1 font-mono text-[11px] font-semibold transition ${
+                              className={`btn btn-sm px-2 font-mono ${
                                 isCurrent
-                                  ? "border-solar-red bg-solar-red/10 text-bea-text-strong shadow-2xs"
-                                  : "border-bea-border bg-bea-surface-subtle text-bea-text-secondary hover:border-solar-orange hover:text-bea-text-strong"
+                                  ? "btn-secondary border-solar-red text-bea-text-strong"
+                                  : "btn-secondary text-bea-text-secondary"
                               }`}
                             >
                               <span
@@ -1914,10 +1927,10 @@ export function EvalDashboard({
                                     key={n}
                                     type="button"
                                     onClick={() => setCaseRunCount(n)}
-                                    className={`flex-1 cursor-pointer rounded border px-1.5 py-1 font-mono text-[11px] font-semibold transition ${
+                                    className={`btn btn-sm flex-1 px-1.5 font-mono ${
                                       caseRunCount === n
-                                        ? "border-solar-red bg-solar-red text-white"
-                                        : "border-bea-border bg-bea-card text-bea-text-primary hover:border-solar-orange"
+                                        ? "btn-primary"
+                                        : "btn-secondary"
                                     }`}
                                   >
                                     {n}x
@@ -2201,7 +2214,7 @@ export function EvalDashboard({
                                       {turn.raw_response.sources.map((src, i) => (
                                         <span
                                           key={i}
-                                          className="rounded border border-bea-border bg-bea-surface-subtle px-2 py-0.5 font-mono text-[11px] text-bea-text-primary select-text"
+                                          className="tag tag-neutral font-mono font-normal select-text"
                                         >
                                           {src}
                                         </span>
@@ -2314,45 +2327,49 @@ export function EvalDashboard({
           className="modal-backdrop"
         >
           <div
+            role="dialog"
+            aria-modal="true"
+            aria-label={`Eval History — ${activeSuite?.name || projectName}`}
             onClick={(e) => e.stopPropagation()}
             className="modal-panel flex max-h-[85vh] max-w-5xl flex-col overflow-hidden p-0"
           >
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-bea-border px-5 py-3.5">
               <div className="flex items-center gap-2.5">
                 <FileText className="size-4 shrink-0 text-bea-blue" />
-                <h3 className="text-section-title text-sm">
+                <h3 className="text-section-title">
                   Eval History — {activeSuite?.name || projectName} (
                   {activeEnv.toUpperCase()})
                 </h3>
                 {isEvalRunning && (
-                  <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-solar-orange">
-                    <span className="size-2 animate-pulse rounded-full bg-solar-orange" />
+                  <span className="tag tag-warning">
+                    <span className="size-1.5 animate-pulse rounded-full bg-solar-orange" />
                     <span>Live</span>
                   </span>
                 )}
               </div>
 
               <div className="flex items-center gap-2">
-                <div className="inline-flex rounded-lg border border-bea-border bg-bea-surface-subtle p-0.5 text-xs">
+                <div
+                  className="tabs-list w-auto border-b-0"
+                  role="tablist"
+                  aria-label="Eval history views"
+                >
                   <button
                     type="button"
+                    role="tab"
+                    aria-selected={historyTab === "logs"}
                     onClick={() => setHistoryTab("logs")}
-                    className={`cursor-pointer rounded-md px-2.5 py-1 font-semibold transition ${
-                      historyTab === "logs"
-                        ? "bg-bea-card text-bea-text-strong shadow-2xs"
-                        : "text-bea-text-secondary hover:text-bea-text-strong"
-                    }`}
+                    className="tab-item px-3 py-1.5 text-xs"
                   >
-                    Logs &amp; Runs
+                    <FileText className="size-3.5 shrink-0" />
+                    <span>Logs &amp; Runs</span>
                   </button>
                   <button
                     type="button"
+                    role="tab"
+                    aria-selected={historyTab === "compare"}
                     onClick={() => setHistoryTab("compare")}
-                    className={`inline-flex cursor-pointer items-center gap-1.5 rounded-md px-2.5 py-1 font-semibold transition ${
-                      historyTab === "compare"
-                        ? "bg-bea-card text-bea-text-strong shadow-2xs"
-                        : "text-bea-text-secondary hover:text-bea-text-strong"
-                    }`}
+                    className="tab-item px-3 py-1.5 text-xs"
                   >
                     <GitCompare className="size-3.5 shrink-0" />
                     <span>Compare Runs</span>
@@ -2391,7 +2408,7 @@ export function EvalDashboard({
                       <button
                         type="button"
                         onClick={() => onSelectJobId?.("")}
-                        className="cursor-pointer font-semibold text-bea-blue hover:underline"
+                        className="link text-[11px]"
                       >
                         Reset to Latest
                       </button>
@@ -2445,7 +2462,7 @@ export function EvalDashboard({
                             <span>{formatRelativeTime(r.started_at)}</span>
                             <div className="flex items-center gap-1.5">
                               {r.runs_requested && r.runs_requested > 1 && (
-                                <span className="rounded bg-bea-surface-subtle px-1 py-0.5 font-mono text-[10px] font-semibold text-bea-text-strong">
+                                <span className="tag tag-neutral px-1.5 py-0 font-mono text-[10px]">
                                   {r.runs_requested}x
                                 </span>
                               )}
@@ -2458,14 +2475,14 @@ export function EvalDashboard({
                           </div>
 
                           {(r.git_sha || r.case_ids_filter) && (
-                            <div className="mt-1 flex flex-wrap items-center gap-1 text-[10px] text-bea-text-secondary">
+                            <div className="mt-1 flex flex-wrap items-center gap-1">
                               {r.git_sha && (
-                                <span className="rounded bg-bea-surface-subtle px-1 py-0.5 font-mono">
+                                <span className="tag tag-neutral px-1.5 py-0 font-mono text-[10px]">
                                   {r.git_sha}
                                 </span>
                               )}
                               {r.case_ids_filter && (
-                                <span className="max-w-[140px] truncate rounded bg-bea-surface-subtle px-1 py-0.5 font-mono">
+                                <span className="tag tag-neutral max-w-[140px] truncate px-1.5 py-0 font-mono text-[10px]">
                                   {r.case_ids_filter}
                                 </span>
                               )}
@@ -2483,10 +2500,10 @@ export function EvalDashboard({
                               );
                               setLogsModalOpen(false);
                             }}
-                            className={`inline-flex cursor-pointer items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-semibold transition disabled:cursor-not-allowed disabled:opacity-40 ${
+                            className={`btn btn-sm h-6 min-h-0 px-2 text-[11px] ${
                               isViewingSnapshot
-                                ? "bg-bea-blue text-white"
-                                : "text-bea-blue hover:bg-bea-blue/10"
+                                ? "btn-primary"
+                                : "btn-ghost text-bea-blue"
                             }`}
                           >
                             <History className="size-3 shrink-0" />
@@ -2534,7 +2551,7 @@ export function EvalDashboard({
                 </div>
 
                 {/* Log Output */}
-                <div className="col-span-2 flex min-h-0 flex-col bg-neutral-950 p-4 font-mono text-[11px] leading-5 text-neutral-100">
+                <div className="log-panel col-span-2 flex min-h-0 flex-col p-4 font-mono text-[11px] leading-5">
                   <EvalLogViewer
                     evalLogStore={evalLogStore}
                     selectedHistoricalRun={selectedHistoricalRun}
@@ -2554,7 +2571,7 @@ export function EvalDashboard({
                       aria-label="Base run"
                       value={compareBaseJobId}
                       onChange={(e) => setCompareBaseJobId(e.target.value)}
-                      className="input input-sm w-48 font-mono text-xs"
+                      className="select select-sm w-48 font-mono"
                     >
                       <option value="">Select base run...</option>
                       {(overview?.runs || [])
@@ -2576,7 +2593,7 @@ export function EvalDashboard({
                       aria-label="Target run"
                       value={compareTargetJobId}
                       onChange={(e) => setCompareTargetJobId(e.target.value)}
-                      className="input input-sm w-48 font-mono text-xs"
+                      className="select select-sm w-48 font-mono"
                     >
                       <option value="">Select target run...</option>
                       {(overview?.runs || [])
@@ -2613,8 +2630,9 @@ export function EvalDashboard({
 
                 <div className="flex-1 space-y-4 overflow-y-auto p-5">
                   {compareError && (
-                    <div className="alert border-solar-red/40 bg-bea-coral/20 text-xs text-bea-burgundy">
-                      {compareError}
+                    <div className="alert alert-danger text-xs">
+                      <AlertTriangle className="mt-0.5 size-4 shrink-0" />
+                      <span>{compareError}</span>
                     </div>
                   )}
 
