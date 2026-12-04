@@ -74,14 +74,15 @@ export function buildCaseTranscriptMarkdown(
       }
       lines.push("");
     }
-    if (t.expected_answer || t.expected_behavior) {
-      lines.push("### Expectations");
-      if (t.expected_answer) {
-        lines.push(`- **Expected Answer**: ${t.expected_answer}`);
-      }
-      if (t.expected_behavior) {
-        lines.push(`- **Expected Behavior**: ${t.expected_behavior}`);
-      }
+    const mergedExpectation =
+      t.expected !== undefined
+        ? t.expected.trim()
+        : [t.expected_answer?.trim(), t.expected_behavior?.trim()]
+            .filter(Boolean)
+            .join("\n\n");
+    if (mergedExpectation) {
+      lines.push("### Expectation");
+      lines.push(mergedExpectation);
       lines.push("");
     }
     if (trRev.behavior_check || trRev.answer_check || trRev.comment) {
