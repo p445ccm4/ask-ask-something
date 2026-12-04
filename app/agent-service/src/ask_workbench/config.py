@@ -42,6 +42,14 @@ class Settings(WorkbenchSettings):
     def exports_dir(self) -> Path:
         return self.data_dir / "exports"
 
+    @property
+    def eval_fixtures_dir(self) -> Path:
+        return self.data_dir / "eval_fixtures"
+
+    @property
+    def eval_artifacts_dir(self) -> Path:
+        return self.data_dir / "eval_artifacts"
+
 
 def get_settings() -> Settings:
     kwargs: dict[str, object] = {}

@@ -59,6 +59,16 @@ export function buildCaseTranscriptMarkdown(
     lines.push("");
     lines.push("### User");
     lines.push(t.question || "_(empty)_");
+    if (t.attachments && t.attachments.length > 0) {
+      lines.push("");
+      lines.push("**Attachments:**");
+      for (const att of t.attachments) {
+        const uri = att.gcs_uri || att.url || att.fixture_id || att.path || "";
+        lines.push(
+          `- \`${att.name}\` (${att.mime_type || "file"})${uri ? ` — ${uri}` : ""}`
+        );
+      }
+    }
     lines.push("");
     lines.push("### Assistant");
     if (t.raw_response?.error) {
@@ -67,6 +77,52 @@ export function buildCaseTranscriptMarkdown(
     }
     lines.push(t.raw_response?.text || "_Not evaluated yet_");
     lines.push("");
+    if (t.raw_response?.tool_calls && t.raw_response.tool_calls.length > 0) {
+      lines.push(`**Tool Calls (${t.raw_response.tool_calls.length}):**`);
+      for (const tc of t.raw_response.tool_calls) {
+        lines.push(`- \`${tc.name}\`${tc.author ? ` (${tc.author})` : ""}`);
+      }
+      lines.push("");
+    }
+    if (t.raw_response?.assertion_results?.checks?.length) {
+      const ar = t.raw_response.assertion_results;
+      const passedCount =
+        ar.passed_count ?? ar.checks.filter((chk) => chk.passed).length;
+      const totalCount = ar.total_count ?? ar.checks.length;
+      lines.push(
+        `**Deterministic Assertions (${passedCount}/${totalCount} passed):**`
+      );
+      for (const chk of ar.checks) {
+        lines.push(
+          `- [${chk.passed ? "PASS" : "FAIL"}] \`${chk.name}\`: ${chk.detail}`
+        );
+      }
+      lines.push("");
+    }
+    if (t.raw_response?.artifacts && t.raw_response.artifacts.length > 0) {
+      lines.push(`**Output Artifacts (${t.raw_response.artifacts.length}):**`);
+      for (const art of t.raw_response.artifacts) {
+        const refUrl = art.url || art.source_url || "";
+        const pptx = art.pptx_inspection;
+        if (pptx) {
+          lines.push(
+            `- \`${art.filename}\` (${art.kind}, ${pptx.slide_count} slides, ${pptx.aspect_ratio}, warnings: ${pptx.qa_warnings.length})${refUrl ? ` — ${refUrl}` : ""}`
+          );
+          if (pptx.qa_warnings.length > 0) {
+            for (const w of pptx.qa_warnings.slice(0, 5)) {
+              lines.push(`  - Warning: ${w}`);
+            }
+          }
+        } else if (art.error) {
+          lines.push(`- \`${art.filename}\` (${art.kind}) — Error: ${art.error}`);
+        } else {
+          lines.push(
+            `- \`${art.filename}\` (${art.kind})${refUrl ? ` — ${refUrl}` : ""}`
+          );
+        }
+      }
+      lines.push("");
+    }
     if (t.raw_response?.sources && t.raw_response.sources.length > 0) {
       lines.push("**Retrieved Sources:**");
       for (const s of t.raw_response.sources) {

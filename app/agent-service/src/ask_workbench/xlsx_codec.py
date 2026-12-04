@@ -228,6 +228,7 @@ def auto_detect_mapping(
     col_beh = _find_header("expected behavior", "behavior", "behaviour", "rubric")
     col_src = _find_header("expected source", "expected sources", "source", "reference")
     col_rem = _find_header("remarks", "notes", "comment")
+    col_att = _find_header("attachments", "attachment", "input files", "files")
 
     out_ans = _find_header("actual answer", "actual answers", "response", "actual output")
     out_src = _find_header("actual source", "retrieved source", "retrieved sources")
@@ -245,6 +246,7 @@ def auto_detect_mapping(
             "expected_behavior": col_beh,
             "expected_source": col_src,
             "remarks": col_rem,
+            **({"attachments": col_att} if col_att else {}),
         },
         "output_columns": {
             "actual_answer": out_ans,
@@ -271,6 +273,7 @@ def parse_xlsx_cases(
     col_beh_spec = cols_cfg.get("expected_behavior")
     col_src_spec = cols_cfg.get("expected_source")
     col_rem_spec = cols_cfg.get("remarks")
+    col_att_spec = cols_cfg.get("attachments")
     group_blank_id = bool(cfg.get("group_blank_id", False))
 
     if not col_q_spec:
@@ -285,6 +288,7 @@ def parse_xlsx_cases(
     col_beh = _resolve_col(col_beh_spec, hmap)
     col_src = _resolve_col(col_src_spec, hmap)
     col_rem = _resolve_col(col_rem_spec, hmap)
+    col_att = _resolve_col(col_att_spec, hmap)
 
     cases_by_id: dict[str, dict[str, Any]] = {}
     ordered_ids: list[str] = []
@@ -296,7 +300,8 @@ def parse_xlsx_cases(
         if rnum <= header_row:
             continue
         question = cells.get(col_q or "", "").strip()
-        if not question:
+        raw_atts = cells.get(col_att or "", "").strip() if col_att else ""
+        if not question and not raw_atts:
             skipped_empty_q += 1
             continue
 
@@ -321,11 +326,15 @@ def parse_xlsx_cases(
             beh_parts.append(f"Remarks: {cells[col_rem].strip()}")
         expected_behavior = " | ".join(beh_parts)
 
-        turn_obj = {
+        turn_obj: dict[str, Any] = {
             "question": question,
             "expected_answer": expected_answer,
             "expected_behavior": expected_behavior,
         }
+        if raw_atts:
+            att_tokens = [tok.strip() for tok in re.split(r"[,;\n]+", raw_atts) if tok.strip()]
+            if att_tokens:
+                turn_obj["attachments"] = att_tokens
         if case_id not in cases_by_id:
             cases_by_id[case_id] = {"id": case_id, "turns": []}
             ordered_ids.append(case_id)

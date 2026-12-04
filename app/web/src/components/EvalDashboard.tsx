@@ -29,6 +29,8 @@ import {
   MessageSquare,
   PanelLeftClose,
   PanelLeftOpen,
+  Paperclip,
+  Pencil,
   Pin,
   Play,
   Plus,
@@ -44,7 +46,12 @@ import {
   Wrench,
   X,
 } from "lucide-react";
+import { CaseEditorModal } from "@/components/CaseEditorModal";
 import { CaseEvalHistoryModal } from "@/components/CaseEvalHistoryModal";
+import {
+  EvalArtifactPreview,
+  resolveArtifactWebUrl,
+} from "@/components/EvalArtifactPreview";
 import {
   CurrentSessionStreamButton,
   EvalLogViewer,
@@ -66,6 +73,7 @@ import {
 } from "@/lib/evalFormat";
 import type {
   EnvName,
+  EvalAttachment,
   EvalCaseDetail,
   EvalCaseSummary,
   EvalOverview,
@@ -163,6 +171,15 @@ function getBubbleToneClass(status?: string): string {
   return "border-bea-border bg-bea-card";
 }
 
+function isImageEvalAttachment(att: EvalAttachment): boolean {
+  const mt = (att.mime_type || "").toLowerCase();
+  const nm = (att.name || "").toLowerCase();
+  return (
+    mt.startsWith("image/") ||
+    /\.(png|jpg|jpeg|webp|gif|bmp|svg)$/i.test(nm)
+  );
+}
+
 export function EvalDashboard({
   projectId,
   projectName,
@@ -244,6 +261,11 @@ export function EvalDashboard({
 
   // Case Eval History modal
   const [caseHistoryModalOpen, setCaseHistoryModalOpen] = useState(false);
+
+  // Case Editor modal (create/edit multimodal cases & assertions)
+  const [caseEditorOpen, setCaseEditorOpen] = useState(false);
+  const [caseEditorMode, setCaseEditorMode] = useState<"create" | "edit">("create");
+  const [caseDetailVersion, setCaseDetailVersion] = useState(0);
 
   // Logs, History & Compare modal
   const [logsModalOpen, setLogsModalOpen] = useState(false);
@@ -500,7 +522,7 @@ export function EvalDashboard({
 
   useEffect(() => {
     void fetchCasesPage(0, false);
-  }, [fetchCasesPage, overviewVersion]);
+  }, [fetchCasesPage, overviewVersion, caseDetailVersion]);
 
   // Fetch full case detail
   useEffect(() => {
@@ -553,7 +575,15 @@ export function EvalDashboard({
     return () => {
       active = false;
     };
-  }, [projectId, resolvedSuiteId, selectedCaseId, activeEnv, selectedJobId, overviewVersion]);
+  }, [
+    projectId,
+    resolvedSuiteId,
+    selectedCaseId,
+    activeEnv,
+    selectedJobId,
+    overviewVersion,
+    caseDetailVersion,
+  ]);
 
   const buildPromptForCase = (detail: EvalCaseDetail, shouldFix: boolean) => {
     const status = detail.eval_review?.status || "PENDING";
@@ -1439,19 +1469,36 @@ export function EvalDashboard({
                 </span>
               </div>
             )}
-            <button
-              type="button"
-              onClick={() => setSidebarCollapsed((v) => !v)}
-              title={sidebarCollapsed ? "Expand cases sidebar" : "Collapse sidebar"}
-              aria-label={sidebarCollapsed ? "Expand cases sidebar" : "Collapse sidebar"}
-              className="btn btn-sm btn-icon btn-ghost"
-            >
-              {sidebarCollapsed ? (
-                <PanelLeftOpen className="size-4 shrink-0" />
-              ) : (
-                <PanelLeftClose className="size-4 shrink-0" />
+            <div className="flex items-center gap-1">
+              {!sidebarCollapsed && resolvedSuiteId && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    closeAllMenus();
+                    setCaseEditorMode("create");
+                    setCaseEditorOpen(true);
+                  }}
+                  title="Add Eval Case (with optional multimodal attachments)"
+                  aria-label="Add Eval Case"
+                  className="btn btn-sm btn-icon btn-secondary"
+                >
+                  <Plus className="size-3.5 shrink-0 text-solar-red" aria-hidden="true" />
+                </button>
               )}
-            </button>
+              <button
+                type="button"
+                onClick={() => setSidebarCollapsed((v) => !v)}
+                title={sidebarCollapsed ? "Expand cases sidebar" : "Collapse sidebar"}
+                aria-label={sidebarCollapsed ? "Expand cases sidebar" : "Collapse sidebar"}
+                className="btn btn-sm btn-icon btn-ghost"
+              >
+                {sidebarCollapsed ? (
+                  <PanelLeftOpen className="size-4 shrink-0" />
+                ) : (
+                  <PanelLeftClose className="size-4 shrink-0" />
+                )}
+              </button>
+            </div>
           </div>
 
           {sidebarCollapsed ? (
@@ -1774,10 +1821,23 @@ export function EvalDashboard({
                 All Eval Suites, Cases, Judge Rubrics, and Results are stored in SQLite DB (never polluting target repositories).
               </p>
               <div className="flex flex-wrap justify-center gap-2">
+                {resolvedSuiteId && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCaseEditorMode("create");
+                      setCaseEditorOpen(true);
+                    }}
+                    className="btn btn-sm btn-solar"
+                  >
+                    <Plus className="size-3.5 shrink-0" aria-hidden="true" />
+                    <span>Add Eval Case</span>
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={onOpenImportXlsx}
-                  className="btn btn-sm btn-solar"
+                  className={resolvedSuiteId ? "btn btn-sm btn-secondary" : "btn btn-sm btn-solar"}
                 >
                   <FileSpreadsheet className="size-3.5 shrink-0" />
                   <span>Import .xlsx Workbook</span>
@@ -1980,6 +2040,20 @@ export function EvalDashboard({
                       ) : (
                         <UnfoldVertical className="size-3.5 shrink-0 text-bea-text-secondary" />
                       )}
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        closeAllMenus();
+                        setCaseEditorMode("edit");
+                        setCaseEditorOpen(true);
+                      }}
+                      title={`Edit ${caseDetail.id} (prompts, attachments, assertions)`}
+                      aria-label="Edit Case"
+                      className="btn btn-sm btn-icon btn-secondary"
+                    >
+                      <Pencil className="size-3.5 shrink-0 text-bea-text-secondary" aria-hidden="true" />
                     </button>
 
                     <button
@@ -2298,6 +2372,63 @@ export function EvalDashboard({
                               <div className="text-sm leading-relaxed whitespace-pre-wrap text-bea-text-strong">
                                 {turn.question}
                               </div>
+                              {turn.attachments && turn.attachments.length > 0 && (
+                                <div className="mt-2.5 flex flex-wrap gap-2 border-t border-bea-border pt-2">
+                                  {turn.attachments.map((att, ai) => {
+                                    const attUrl = resolveArtifactWebUrl(
+                                      att.url ||
+                                        (att.fixture_id
+                                          ? `/api/eval/fixtures/${att.fixture_id}`
+                                          : "")
+                                    );
+                                    const isImg = isImageEvalAttachment(att);
+                                    return (
+                                      <div
+                                        key={`${att.name}-${ai}`}
+                                        className="flex items-center gap-2 rounded border border-bea-border bg-bea-surface-subtle px-2 py-1 text-xs"
+                                      >
+                                        {isImg && attUrl ? (
+                                          <a
+                                            href={attUrl}
+                                            target="_blank"
+                                            rel="noopener noreferrer"
+                                            className="shrink-0"
+                                          >
+                                            <img
+                                              src={attUrl}
+                                              alt={att.name}
+                                              className="size-8 rounded object-cover"
+                                            />
+                                          </a>
+                                        ) : (
+                                          <Paperclip
+                                            className="size-3.5 shrink-0 text-solar-red"
+                                            aria-hidden="true"
+                                          />
+                                        )}
+                                        {attUrl ? (
+                                          <a
+                                            href={attUrl}
+                                            target="_blank"
+                                            rel="noopener noreferrer"
+                                            title={att.gcs_uri || att.name}
+                                            className="link max-w-[220px] truncate font-mono text-xs"
+                                          >
+                                            {att.name}
+                                          </a>
+                                        ) : (
+                                          <span
+                                            title={att.gcs_uri || att.path || att.name}
+                                            className="max-w-[220px] truncate font-mono text-xs text-bea-text-strong"
+                                          >
+                                            {att.name}
+                                          </span>
+                                        )}
+                                      </div>
+                                    );
+                                  })}
+                                </div>
+                              )}
                             </div>
                           </div>
 
@@ -2310,13 +2441,27 @@ export function EvalDashboard({
                               aria-expanded={isTurnExpanded}
                               onClick={(e) => {
                                 const target = e.target as HTMLElement;
-                                if (target.closest("a, button")) return;
+                                if (
+                                  target.closest(
+                                    "a, button, iframe, details, summary, [data-no-turn-toggle]"
+                                  )
+                                ) {
+                                  return;
+                                }
                                 if (window.getSelection()?.toString().trim()) {
                                   return;
                                 }
                                 toggleTurnExpectation(turn.turn);
                               }}
                               onKeyDown={(e) => {
+                                const target = e.target as HTMLElement;
+                                if (
+                                  target.closest(
+                                    "a, button, iframe, details, summary, [data-no-turn-toggle]"
+                                  )
+                                ) {
+                                  return;
+                                }
                                 if (e.key === "Enter" || e.key === " ") {
                                   e.preventDefault();
                                   toggleTurnExpectation(turn.turn);
@@ -2406,6 +2551,8 @@ export function EvalDashboard({
                                     </div>
                                   </div>
                                 )}
+
+                              <EvalArtifactPreview rawResponse={turn.raw_response} />
                             </div>
 
                             {isTurnExpanded && (
@@ -3137,6 +3284,21 @@ export function EvalDashboard({
           if (caseDetail?.id) {
             jumpToCaseSnapshot(caseDetail.id, jobId);
           }
+        }}
+      />
+
+      <CaseEditorModal
+        open={caseEditorOpen}
+        mode={caseEditorMode}
+        projectId={projectId}
+        suiteId={resolvedSuiteId}
+        env={activeEnv}
+        initialCase={caseEditorMode === "edit" ? caseDetail : null}
+        onClose={() => setCaseEditorOpen(false)}
+        onSaved={(savedId) => {
+          setSelectedCaseId(savedId);
+          setCaseDetailVersion((v) => v + 1);
+          onRefresh();
         }}
       />
     </section>

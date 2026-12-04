@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 from pathlib import Path
+import re
 import subprocess
 import time
 from collections.abc import AsyncIterator
@@ -13,7 +14,7 @@ from uuid import uuid4
 from pydantic import BaseModel, Field
 
 from . import eval_runner, xlsx_codec
-from .ask_workbench_db import VALID_ENVS, AskWorkbenchDB, EnvName, slugify_id
+from .ask_workbench_db import VALID_ENVS, AskWorkbenchDB, EnvName, infer_mime_type, slugify_id
 from .config import get_settings
 from .workspaces import ProjectEntry, WorkspaceEntry
 
@@ -155,12 +156,16 @@ class EvalService:
         scripts_dir: Path | None = None,  # Deprecated, kept for backward compatibility
         templates_dir: Path | None = None,
         exports_dir: Path | None = None,
+        fixtures_dir: Path | None = None,
+        artifacts_dir: Path | None = None,
     ) -> None:
         cfg = get_settings()
         self._db = db or AskWorkbenchDB(cfg.workbench_db_file)
         self._scripts_dir = scripts_dir
         self._templates_dir = Path(templates_dir or cfg.templates_dir)
         self._exports_dir = Path(exports_dir or cfg.exports_dir)
+        self._fixtures_dir = Path(fixtures_dir or cfg.eval_fixtures_dir)
+        self._artifacts_dir = Path(artifacts_dir or cfg.eval_artifacts_dir)
         self._jobs: dict[str, EvalJob] = {}
 
     @property
@@ -640,6 +645,117 @@ class EvalService:
         return self._db.delete_case(suite_id, case_id)
 
     # ------------------------------------------------------------------
+    # Multimodal Fixtures (Uploaded Input Files for Eval Cases)
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _validate_fixture_id(fixture_id: str) -> str:
+        fid = (fixture_id or "").strip()
+        if not fid or not re.fullmatch(r"[a-zA-Z0-9_-]+", fid):
+            raise ValueError(f"Invalid fixture_id: {fixture_id!r}")
+        return fid
+
+    def save_fixture(
+        self,
+        *,
+        content: bytes,
+        filename: str,
+        project_id: str,
+        suite_id: str | None = None,
+        mime_type: str | None = None,
+    ) -> dict[str, Any]:
+        if not content:
+            raise ValueError("Uploaded fixture file is empty.")
+        self._fixtures_dir.mkdir(parents=True, exist_ok=True)
+        raw_name = Path(filename or "attachment").name
+        safe_name = re.sub(r"[^a-zA-Z0-9._-]+", "_", raw_name).strip("._-") or "attachment"
+        fixture_id = f"fx_{uuid4().hex[:12]}"
+        eff_mime = (mime_type or "").split(";", 1)[0].strip() or infer_mime_type(safe_name)
+        data_path = self._fixtures_dir / f"{fixture_id}__{safe_name}"
+        meta_path = self._fixtures_dir / f"{fixture_id}.meta.json"
+        meta: dict[str, Any] = {
+            "fixture_id": fixture_id,
+            "name": safe_name,
+            "mime_type": eff_mime,
+            "size_bytes": len(content),
+            "project_id": project_id,
+            "suite_id": suite_id or "",
+            "url": f"/api/eval/fixtures/{fixture_id}",
+            "created_at": time.time(),
+        }
+        data_path.write_bytes(content)
+        meta_path.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+        return meta
+
+    def list_fixtures(
+        self,
+        *,
+        project_id: str | None = None,
+        suite_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        if not self._fixtures_dir.is_dir():
+            return []
+        items: list[dict[str, Any]] = []
+        for meta_file in self._fixtures_dir.glob("*.meta.json"):
+            try:
+                meta = json.loads(meta_file.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            if not isinstance(meta, dict):
+                continue
+            if project_id and meta.get("project_id") != project_id:
+                continue
+            if suite_id and meta.get("suite_id") != suite_id:
+                continue
+            items.append(meta)
+        items.sort(key=lambda x: float(x.get("created_at") or 0.0), reverse=True)
+        return items
+
+    def get_fixture_file(self, fixture_id: str) -> tuple[Path, dict[str, Any]]:
+        fid = self._validate_fixture_id(fixture_id)
+        if not self._fixtures_dir.is_dir():
+            raise FileNotFoundError(f"Fixture not found: {fid}")
+        base_resolved = self._fixtures_dir.resolve()
+        matches = [
+            p
+            for p in sorted(self._fixtures_dir.glob(f"{fid}__*"))
+            if p.is_file() and not p.name.endswith(".meta.json") and p.resolve().is_relative_to(base_resolved)
+        ]
+        if not matches:
+            raise FileNotFoundError(f"Fixture not found: {fid}")
+        data_path = matches[0]
+        meta_path = self._fixtures_dir / f"{fid}.meta.json"
+        meta: dict[str, Any] = {}
+        if meta_path.is_file():
+            try:
+                loaded = json.loads(meta_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    meta = loaded
+            except Exception:
+                pass
+        if not meta:
+            orig_name = data_path.name.split("__", 1)[1] if "__" in data_path.name else data_path.name
+            meta = {
+                "fixture_id": fid,
+                "name": orig_name,
+                "mime_type": infer_mime_type(orig_name),
+                "size_bytes": data_path.stat().st_size,
+                "url": f"/api/eval/fixtures/{fid}",
+            }
+        return data_path, meta
+
+    def delete_fixture(self, fixture_id: str) -> bool:
+        fid = self._validate_fixture_id(fixture_id)
+        if not self._fixtures_dir.is_dir():
+            return False
+        base_resolved = self._fixtures_dir.resolve()
+        removed = False
+        for p in list(self._fixtures_dir.glob(f"{fid}__*")) + [self._fixtures_dir / f"{fid}.meta.json"]:
+            if p.is_file() and p.resolve().is_relative_to(base_resolved):
+                p.unlink(missing_ok=True)
+                removed = True
+        return removed
+
+    # ------------------------------------------------------------------
     # Excel (.xlsx) Inspection, Import & Export (In-Memory, Zero Temp Files)
     # ------------------------------------------------------------------
     def inspect_xlsx_bytes(
@@ -1001,6 +1117,8 @@ class EvalService:
                 db=self._db,
                 suite_id=job.suite_id,
                 job_id=job.job_id,
+                fixtures_dir=self._fixtures_dir,
+                artifacts_dir=self._artifacts_dir,
                 log_callback=_append_log,
             )
 
@@ -1223,6 +1341,8 @@ class EvalService:
                 db=self._db,
                 suite_id=suite["id"],
                 job_id=job_id,
+                fixtures_dir=self._fixtures_dir,
+                artifacts_dir=self._artifacts_dir,
                 log_callback=_collect_log,
             )
             status = "completed"

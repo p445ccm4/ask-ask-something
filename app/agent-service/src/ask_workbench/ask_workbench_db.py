@@ -22,35 +22,134 @@ def slugify_id(text: str, fallback: str = "item") -> str:
     return slug or fallback
 
 
-def normalize_turns(raw_item: dict[str, Any]) -> list[dict[str, str]]:
+_MIME_BY_EXT: dict[str, str] = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+    ".svg": "image/svg+xml",
+    ".pdf": "application/pdf",
+    ".txt": "text/plain",
+    ".md": "text/markdown",
+    ".csv": "text/csv",
+    ".json": "application/json",
+    ".html": "text/html",
+    ".htm": "text/html",
+    ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+}
+
+
+def infer_mime_type(filename: str | None, fallback: str = "application/octet-stream") -> str:
+    if filename:
+        ext = Path(filename).suffix.lower()
+        if ext in _MIME_BY_EXT:
+            return _MIME_BY_EXT[ext]
+    return fallback
+
+
+def normalize_attachments(raw_atts: Any) -> list[dict[str, Any]]:
+    """Normalize per-turn multimodal attachment descriptors into canonical dicts."""
+    if not isinstance(raw_atts, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for item in raw_atts:
+        if isinstance(item, str):
+            val = item.strip()
+            if not val:
+                continue
+            name = Path(val.split("?", 1)[0]).name or "attachment"
+            att: dict[str, Any] = {
+                "name": name,
+                "mime_type": infer_mime_type(name),
+            }
+            if val.startswith("gs://") or val.startswith("http://") or val.startswith("https://"):
+                att["gcs_uri"] = val
+            else:
+                att["fixture_id"] = val
+            out.append(att)
+            continue
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("name") or item.get("display_name") or "").strip()
+        gcs_uri = str(item.get("gcs_uri") or "").strip()
+        fixture_id = str(item.get("fixture_id") or "").strip()
+        path_val = str(item.get("path") or "").strip()
+        relpath = str(item.get("relpath") or "").strip()
+        data_b64 = str(item.get("data_b64") or "").strip()
+        url = str(item.get("url") or "").strip()
+        if not name:
+            cand = gcs_uri or path_val or relpath or fixture_id or url
+            name = Path(cand.split("?", 1)[0]).name if cand else "attachment"
+        mime_type = str(item.get("mime_type") or "").strip() or infer_mime_type(name)
+        entry: dict[str, Any] = {
+            "name": name,
+            "mime_type": mime_type,
+        }
+        if fixture_id:
+            entry["fixture_id"] = fixture_id
+            if not url:
+                url = f"/api/eval/fixtures/{fixture_id}"
+        if url:
+            entry["url"] = url
+        if gcs_uri:
+            entry["gcs_uri"] = gcs_uri
+        if path_val:
+            entry["path"] = path_val
+        if relpath:
+            entry["relpath"] = relpath
+        if data_b64:
+            entry["data_b64"] = data_b64
+        if isinstance(item.get("size_bytes"), int) and item["size_bytes"] >= 0:
+            entry["size_bytes"] = int(item["size_bytes"])
+        if any(k in entry for k in ("fixture_id", "gcs_uri", "path", "relpath", "data_b64", "url")):
+            out.append(entry)
+    return out
+
+
+def normalize_turns(raw_item: dict[str, Any]) -> list[dict[str, Any]]:
     """Normalize single-turn or multi-turn question payload into canonical turns list."""
     raw_turns = raw_item.get("turns")
-    out: list[dict[str, str]] = []
+    out: list[dict[str, Any]] = []
     if isinstance(raw_turns, list):
         for t in raw_turns:
             if not isinstance(t, dict):
                 continue
             q = str(t.get("question") or "").strip()
-            if not q:
+            atts = normalize_attachments(t.get("attachments"))
+            if not q and not atts:
                 continue
-            out.append(
-                {
-                    "question": q,
-                    "expected_answer": str(t.get("expected_answer") or ""),
-                    "expected_behavior": str(t.get("expected_behavior") or ""),
-                }
-            )
+            if not q and atts:
+                q = f"[Attached {', '.join(a['name'] for a in atts)}]"
+            turn_obj: dict[str, Any] = {
+                "question": q,
+                "expected_answer": str(t.get("expected_answer") or ""),
+                "expected_behavior": str(t.get("expected_behavior") or ""),
+            }
+            if atts:
+                turn_obj["attachments"] = atts
+            if isinstance(t.get("assertions"), dict) and t["assertions"]:
+                turn_obj["assertions"] = dict(t["assertions"])
+            out.append(turn_obj)
         return out
 
     q = str(raw_item.get("question") or "").strip()
-    if q:
-        out.append(
-            {
-                "question": q,
-                "expected_answer": str(raw_item.get("expected_answer") or ""),
-                "expected_behavior": str(raw_item.get("expected_behavior") or ""),
-            }
-        )
+    atts = normalize_attachments(raw_item.get("attachments"))
+    if q or atts:
+        if not q and atts:
+            q = f"[Attached {', '.join(a['name'] for a in atts)}]"
+        turn_obj = {
+            "question": q,
+            "expected_answer": str(raw_item.get("expected_answer") or ""),
+            "expected_behavior": str(raw_item.get("expected_behavior") or ""),
+        }
+        if atts:
+            turn_obj["attachments"] = atts
+        if isinstance(raw_item.get("assertions"), dict) and raw_item["assertions"]:
+            turn_obj["assertions"] = dict(raw_item["assertions"])
+        out.append(turn_obj)
     return out
 
 
@@ -2214,15 +2313,20 @@ class AskWorkbenchDB:
         for idx, ct in enumerate(case_turns, 1):
             rt = res_turns_by_num.get(idx) or {}
             rev = rt.get("eval_review") or rt.get("uat_review") or {"status": "PENDING"}
-            merged.append(
-                {
-                    "turn": idx,
-                    "question": ct.get("question") or rt.get("question") or "",
-                    "expected_answer": ct.get("expected_answer") or rt.get("expected_answer") or "",
-                    "expected_behavior": ct.get("expected_behavior") or rt.get("expected_behavior") or "",
-                    "raw_response": rt.get("raw_response"),
-                    "eval_review": rev,
-                    "uat_review": rev,
-                }
-            )
+            atts = ct.get("attachments") or rt.get("attachments")
+            assertions = ct.get("assertions") or rt.get("assertions")
+            item: dict[str, Any] = {
+                "turn": idx,
+                "question": ct.get("question") or rt.get("question") or "",
+                "expected_answer": ct.get("expected_answer") or rt.get("expected_answer") or "",
+                "expected_behavior": ct.get("expected_behavior") or rt.get("expected_behavior") or "",
+                "raw_response": rt.get("raw_response"),
+                "eval_review": rev,
+                "uat_review": rev,
+            }
+            if atts:
+                item["attachments"] = atts
+            if assertions:
+                item["assertions"] = assertions
+            merged.append(item)
         return merged
