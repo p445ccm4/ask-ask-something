@@ -2455,6 +2455,7 @@ async def stream_playground_turn(
     explicit_token: str | None = None,
     session_id: str | None = None,
     user_id: str | None = None,
+    attachments: list[dict[str, Any]] | None = None,
 ) -> AsyncIterator[dict[str, Any]]:
     """Stream a single interactive Playground turn against the active suite's target agent."""
     resolved_cfg = await _resolve_config_async(config, explicit_token=explicit_token)
@@ -2516,6 +2517,7 @@ async def stream_playground_turn(
                 max_retries=2,
                 session_id=active_session_id,
                 user_id=eff_user_id if req_format == "adk-reasoning-engine" else None,
+                attachments=attachments,
             )
             raw_response = exec_data["raw_response"]
             for tev in raw_response.get("tool_events") or []:
@@ -2539,6 +2541,7 @@ async def stream_playground_turn(
             req_cfg,
             session_id=active_session_id,
             user_id=eff_user_id if req_format == "adk-reasoning-engine" else None,
+            attachments=attachments,
         )
 
         answer_parts: list[str] = []
@@ -2720,6 +2723,7 @@ async def judge_conversation_turns(
     judge_cfg: dict[str, Any],
     domain_rubric: str = "",
     case_id: str = "PLAYGROUND",
+    fixtures_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Run LLM-as-a-Judge across pre-captured turns without re-calling the target agent."""
     if not turns:
@@ -2741,16 +2745,24 @@ async def judge_conversation_turns(
         raw_resp = t.get("raw_response")
         if not isinstance(raw_resp, dict):
             raise ValueError(f"Turn {idx} does not have an assistant response to judge yet.")
-        normalized_records.append(
-            {
-                "turn": int(t.get("turn") or idx),
-                "question": question,
-                "expected": expected,
-                "expected_answer": str(t.get("expected_answer") or ""),
-                "expected_behavior": str(t.get("expected_behavior") or ""),
-                "raw_response": raw_resp,
-            }
+        rec: dict[str, Any] = {
+            "turn": int(t.get("turn") or idx),
+            "question": question,
+            "expected": expected,
+            "expected_answer": str(t.get("expected_answer") or ""),
+            "expected_behavior": str(t.get("expected_behavior") or ""),
+            "raw_response": raw_resp,
+        }
+        persisted_atts, runtime_atts = await asyncio.to_thread(
+            _resolve_turn_attachments,
+            t.get("attachments"),
+            fixtures_dir,
         )
+        if persisted_atts:
+            rec["attachments"] = persisted_atts
+        if runtime_atts:
+            rec["_runtime_attachments"] = runtime_atts
+        normalized_records.append(rec)
 
     await _get_judge_client_async(judge_cfg)
     judge_rps = float(judge_cfg.get("rps") or 0.0)
@@ -2770,7 +2782,7 @@ async def judge_conversation_turns(
             judge_semaphore=judge_semaphore,
             judge_rate_limiter=judge_limiter,
         )
-        out = dict(rec)
+        out = {k: v for k, v in rec.items() if k != "_runtime_attachments"}
         out["eval_review"] = review
         out["uat_review"] = review
         return out

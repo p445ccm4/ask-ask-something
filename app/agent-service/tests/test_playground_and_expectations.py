@@ -555,3 +555,286 @@ def test_playground_stream_session_judge_and_promote_flow(
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_playground_attachments_preserved_through_chat_judge_and_promote(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    observed_bodies: list[dict[str, Any]] = []
+
+    class MockAttachmentAgent(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length") or 0)
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            observed_bodies.append(body)
+            payload = (
+                "data: "
+                + json.dumps({"text": "Read brief.png."})
+                + "\n\n"
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), MockAttachmentAgent)
+    port = server.server_address[1]
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+
+    try:
+        client, pid, sid, _ = _seed_project_and_suite(
+            tmp_path,
+            endpoint=f"http://127.0.0.1:{port}/chat",
+            req_format="gemini-contents",
+            resp_mode="sse",
+        )
+
+        # Upload a PNG fixture
+        png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"
+        up_resp = client.post(
+            f"/projects/{pid}/eval/fixtures",
+            files={"file": ("brief.png", png_bytes, "image/png")},
+            data={"suite_id": sid},
+        )
+        assert up_resp.status_code == 200
+        fx = up_resp.json()["fixture"]
+        att = {
+            "name": fx["name"],
+            "mime_type": fx["mime_type"],
+            "fixture_id": fx["fixture_id"],
+            "url": fx["url"],
+            "size_bytes": fx["size_bytes"],
+        }
+
+        # Stream attachment-only turn via playground/chat
+        sse_events: list[dict[str, Any]] = []
+        with client.stream(
+            "POST",
+            f"/projects/{pid}/eval/suites/{sid}/playground/chat",
+            json={"env": "dev", "question": "", "attachments": [att], "history": []},
+        ) as resp:
+            assert resp.status_code == 200
+            for raw_line in resp.iter_lines():
+                line = raw_line.strip()
+                if line.startswith("data:"):
+                    sse_events.append(json.loads(line[len("data:") :].strip()))
+
+        assert sse_events[-1]["type"] == "done"
+        raw_resp = sse_events[-1]["raw_response"]
+        assert raw_resp["text"] == "Read brief.png."
+
+        # Verify inline_data part was forwarded to the target agent
+        assert len(observed_bodies) == 1
+        user_parts = observed_bodies[0]["contents"][-1]["parts"]
+        assert any(
+            isinstance(p, dict) and "inline_data" in p and p["inline_data"]["mime_type"] == "image/png"
+            for p in user_parts
+        )
+
+        # Judge sees _runtime_attachments and returns clean attachments metadata
+        seen_runtime_atts: list[Any] = []
+
+        async def _fake_get_judge_client(_judge_cfg: dict[str, Any]) -> object:
+            return object()
+
+        async def _fake_eval_turn(record: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+            seen_runtime_atts.append(record.get("_runtime_attachments"))
+            return {
+                "status": "PASS",
+                "score": 1.0,
+                "behavior_check": "Inspected image.",
+                "answer_check": "Confirmed brief.png.",
+                "comment": "PASS",
+            }
+
+        monkeypatch.setattr(eval_runner, "_get_judge_client_async", _fake_get_judge_client)
+        monkeypatch.setattr(eval_runner, "evaluate_turn_result", _fake_eval_turn)
+
+        judge_resp = client.post(
+            f"/projects/{pid}/eval/suites/{sid}/playground/judge",
+            json={
+                "env": "dev",
+                "case_id": "PG-ATT-1",
+                "turns": [
+                    {
+                        "turn": 1,
+                        "question": "[Attached brief.png]",
+                        "expected": "Confirm brief.png contents.",
+                        "attachments": [att],
+                        "raw_response": raw_resp,
+                    }
+                ],
+            },
+        )
+        assert judge_resp.status_code == 200
+        assert len(seen_runtime_atts) == 1
+        assert seen_runtime_atts[0][0]["data_b64"]
+        judged = judge_resp.json()
+        assert "_runtime_attachments" not in judged["turns"][0]
+        assert judged["turns"][0]["attachments"][0]["fixture_id"] == fx["fixture_id"]
+
+        # Promote preserves attachments on saved case
+        promote_resp = client.post(
+            f"/projects/{pid}/eval/suites/{sid}/playground/promote",
+            json={
+                "env": "dev",
+                "case_id": "PG-ATT-1",
+                "eval_review": judged["eval_review"],
+                "turns": judged["turns"],
+            },
+        )
+        assert promote_resp.status_code == 200
+        saved_case = promote_resp.json()["case"]
+        assert saved_case["turns"][0]["attachments"][0]["fixture_id"] == fx["fixture_id"]
+
+        # GET /projects/{id}/eval/fixtures returns uploaded fixtures
+        fx_list_resp = client.get(f"/projects/{pid}/eval/fixtures")
+        assert fx_list_resp.status_code == 200
+        assert any(
+            item["fixture_id"] == fx["fixture_id"]
+            for item in fx_list_resp.json()["fixtures"]
+        )
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_patch_case_tags_attachments_assertions_and_promote_sort_order(
+    tmp_path: Path,
+) -> None:
+    client, pid, sid, _ = _seed_project_and_suite(tmp_path)
+
+    # Seed two cases so sort_order matters
+    post_resp = client.post(
+        f"/projects/{pid}/eval/suites/{sid}/cases",
+        json={
+            "cases": [
+                {
+                    "id": "C-FIRST",
+                    "sort_order": 0,
+                    "tags": ["smoke"],
+                    "turns": [
+                        {
+                            "question": "Check brief.png",
+                            "expected": "Summarize brief.png",
+                            "attachments": [{"name": "brief.png", "fixture_id": "fx_1"}],
+                            "assertions": {
+                                "required_tools": ["inspect_brief"],
+                                "require_html_preview": True,
+                            },
+                        },
+                        {
+                            "question": "Export deck",
+                            "expected": "Export .pptx",
+                            "assertions": {"require_pptx": True, "min_slides": 4},
+                        },
+                    ],
+                },
+                {
+                    "id": "C-SECOND",
+                    "sort_order": 1,
+                    "tags": ["regression"],
+                    "turns": [{"question": "Second Q", "expected": "Second Exp"}],
+                },
+            ]
+        },
+    )
+    assert post_resp.status_code == 200
+
+    # 1. Tag-only PATCH leaves turns, attachments, and assertions intact
+    tag_patch = client.patch(
+        f"/projects/{pid}/eval/suites/{sid}/cases/C-FIRST",
+        json={"tags": ["smoke", "multimodal"]},
+    )
+    assert tag_patch.status_code == 200
+    c1 = tag_patch.json()["case"]
+    assert c1["tags"] == ["smoke", "multimodal"]
+    assert len(c1["turns"]) == 2
+    assert c1["turns"][0]["attachments"][0]["fixture_id"] == "fx_1"
+    assert c1["turns"][0]["assertions"]["required_tools"] == ["inspect_brief"]
+    assert c1["turns"][1]["assertions"]["min_slides"] == 4
+
+    # 2. Updating expected on Turn 1 without sending attachments/assertions preserves them;
+    # sending explicit assertions={} clears assertions on Turn 2
+    turn_patch = client.patch(
+        f"/projects/{pid}/eval/suites/{sid}/cases/C-FIRST",
+        json={
+            "turns": [
+                {"turn": 1, "question": "Check brief.png v2", "expected": "New Exp 1"},
+                {
+                    "turn": 2,
+                    "question": "Export deck",
+                    "expected": "Export .pptx",
+                    "assertions": {},
+                },
+            ]
+        },
+    )
+    assert turn_patch.status_code == 200
+    c1_after = turn_patch.json()["case"]
+    assert c1_after["turns"][0]["question"] == "Check brief.png v2"
+    assert c1_after["turns"][0]["expected"] == "New Exp 1"
+    assert c1_after["turns"][0]["attachments"][0]["fixture_id"] == "fx_1"
+    assert c1_after["turns"][0]["assertions"]["require_html_preview"] is True
+    assert not c1_after["turns"][1].get("assertions")
+
+    # 3. Updating assertions explicitly updates them
+    assert_patch = client.patch(
+        f"/projects/{pid}/eval/suites/{sid}/cases/C-FIRST",
+        json={
+            "turns": [
+                {
+                    "turn": 1,
+                    "question": "Check brief.png v2",
+                    "expected": "New Exp 1",
+                    "attachments": [{"name": "brief.png", "fixture_id": "fx_1"}],
+                    "assertions": {
+                        "forbidden_tools": ["delete_slide"],
+                        "max_overlaps": 0,
+                    },
+                }
+            ]
+        },
+    )
+    assert assert_patch.status_code == 200
+    c1_asserted = assert_patch.json()["case"]
+    assert len(c1_asserted["turns"]) == 1
+    assert c1_asserted["turns"][0]["assertions"] == {
+        "forbidden_tools": ["delete_slide"],
+        "max_overlaps": 0,
+    }
+
+    # 4. Promote with overwrite=True preserves C-FIRST's original sort_order (0)
+    overwrite_resp = client.post(
+        f"/projects/{pid}/eval/suites/{sid}/playground/promote",
+        json={
+            "env": "dev",
+            "case_id": "C-FIRST",
+            "overwrite": True,
+            "tags": ["smoke", "multimodal"],
+            "turns": [
+                {
+                    "turn": 1,
+                    "question": "Check brief.png v2",
+                    "expected": "New Exp 1",
+                    "attachments": [{"name": "brief.png", "fixture_id": "fx_1"}],
+                },
+                {
+                    "turn": 2,
+                    "question": "Follow up turn",
+                    "expected": "Follow up exp",
+                },
+            ],
+        },
+    )
+    assert overwrite_resp.status_code == 200
+    promoted = overwrite_resp.json()["case"]
+    assert promoted["sort_order"] == 0
+    assert len(promoted["turns"]) == 2
+
+

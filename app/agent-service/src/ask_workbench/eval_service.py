@@ -20,6 +20,7 @@ from .ask_workbench_db import (
     EnvName,
     infer_mime_type,
     merge_expected_fields,
+    normalize_attachments,
     slugify_id,
 )
 from .config import get_settings
@@ -65,13 +66,14 @@ UatRunRequest = EvalRunRequest
 
 
 class UpdateCaseTurnsRequest(BaseModel):
-    turns: list[dict[str, Any]] = Field(default_factory=list)
+    turns: list[dict[str, Any]] | None = None
     tags: list[str] | None = None
 
 
 class PlaygroundChatRequest(BaseModel):
-    question: str
+    question: str = ""
     history: list[dict[str, str]] = Field(default_factory=list)
+    attachments: list[dict[str, Any]] = Field(default_factory=list)
     session_id: str | None = None
     user_id: str | None = None
     env: EnvName | None = None
@@ -694,7 +696,7 @@ class EvalService:
         suite_id: str,
         case_id: str,
         *,
-        turns: list[dict[str, Any]],
+        turns: list[dict[str, Any]] | None = None,
         tags: list[str] | None = None,
     ) -> dict[str, Any]:
         proj = _as_project(project_or_ws)
@@ -705,23 +707,67 @@ class EvalService:
         canonical_id = str(existing["id"])
         existing_turns = existing.get("turns") or []
 
-        if not turns:
-            raise ValueError(f"Case '{canonical_id}' must contain at least one turn.")
+        if turns is None:
+            merged_case_turns = list(existing_turns)
+            if not merged_case_turns:
+                raise ValueError(f"Case '{canonical_id}' must contain at least one turn.")
+        else:
+            if not turns:
+                raise ValueError(f"Case '{canonical_id}' must contain at least one turn.")
+            prev_by_turn: dict[int, dict[str, Any]] = {}
+            for p_idx, pt in enumerate(existing_turns, 1):
+                if isinstance(pt, dict):
+                    t_num = int(pt.get("turn") or p_idx)
+                    prev_by_turn[t_num] = pt
 
-        merged_case_turns: list[dict[str, Any]] = []
-        for idx, t in enumerate(turns, 1):
-            if not isinstance(t, dict):
-                raise ValueError(f"Turn {idx} must be an object.")
-            prev_t = existing_turns[idx - 1] if idx - 1 < len(existing_turns) else {}
-            q = str(t.get("question") or prev_t.get("question") or "").strip()
-            if not q:
-                raise ValueError(f"Case '{canonical_id}' Turn {idx} is missing a question.")
-            merged_case_turns.append(
-                {
+            merged_case_turns = []
+            for idx, t in enumerate(turns, 1):
+                if not isinstance(t, dict):
+                    raise ValueError(f"Turn {idx} must be an object.")
+                raw_turn_num = t.get("turn")
+                prev_t = (
+                    prev_by_turn.get(int(raw_turn_num))
+                    if isinstance(raw_turn_num, (int, float))
+                    else None
+                )
+                if prev_t is None and idx - 1 < len(existing_turns):
+                    prev_t = existing_turns[idx - 1]
+                prev_t = prev_t or {}
+
+                if "attachments" in t:
+                    atts = normalize_attachments(t.get("attachments"))
+                else:
+                    atts = normalize_attachments(prev_t.get("attachments"))
+
+                if "question" in t:
+                    q = str(t.get("question") or "").strip()
+                    if not q and atts:
+                        q = f"[Attached {', '.join(a['name'] for a in atts)}]"
+                else:
+                    q = str(prev_t.get("question") or "").strip()
+                if not q:
+                    raise ValueError(f"Case '{canonical_id}' Turn {idx} is missing a question.")
+
+                if "expected" in t or "expected_answer" in t or "expected_behavior" in t:
+                    exp = merge_expected_fields(t)
+                else:
+                    exp = merge_expected_fields(prev_t)
+
+                turn_obj: dict[str, Any] = {
                     "question": q,
-                    "expected": merge_expected_fields(t),
+                    "expected": exp,
                 }
-            )
+                if atts:
+                    turn_obj["attachments"] = atts
+
+                if "assertions" in t:
+                    raw_assertions = t.get("assertions")
+                    if isinstance(raw_assertions, dict) and raw_assertions:
+                        turn_obj["assertions"] = dict(raw_assertions)
+                elif isinstance(prev_t.get("assertions"), dict) and prev_t["assertions"]:
+                    turn_obj["assertions"] = dict(prev_t["assertions"])
+
+                merged_case_turns.append(turn_obj)
 
         self._db.upsert_cases(
             suite_id,
@@ -771,20 +817,33 @@ class EvalService:
         req: PlaygroundChatRequest,
     ) -> AsyncIterator[dict[str, Any]]:
         question = (req.question or "").strip()
+        raw_atts = normalize_attachments(req.attachments)
         if not question:
-            raise ValueError("Question must not be empty.")
+            if not raw_atts:
+                raise ValueError("Question must not be empty.")
+            question = f"[Attached {', '.join(str(a.get('name') or 'file') for a in raw_atts)}]"
         suite = await asyncio.to_thread(
             self._load_playground_suite, project_or_ws, suite_id, req.env
         )
         runner_cfg, _ = eval_runner.load_suite_eval_config(
             self._db, suite_id=suite["id"]
         )
+        runtime_atts: list[dict[str, Any]] = []
+        if raw_atts:
+            max_att_bytes = int(getattr(get_settings(), "max_attachment_bytes", 20 * 1024 * 1024))
+            _, runtime_atts = await asyncio.to_thread(
+                eval_runner._resolve_turn_attachments,
+                raw_atts,
+                self._fixtures_dir,
+                max_bytes=max_att_bytes,
+            )
         async for ev in eval_runner.stream_playground_turn(
             history_turns=list(req.history),
             question=question,
             config=runner_cfg,
             session_id=req.session_id,
             user_id=req.user_id,
+            attachments=runtime_atts or None,
         ):
             yield ev
 
@@ -828,6 +887,7 @@ class EvalService:
             judge_cfg=judge_cfg,
             domain_rubric=domain_rubric,
             case_id=(req.case_id or "PLAYGROUND").strip() or "PLAYGROUND",
+            fixtures_dir=self._fixtures_dir,
         )
 
     def promote_playground_case(
@@ -841,15 +901,17 @@ class EvalService:
         if not cid:
             raise ValueError("Case ID is required.")
 
-        if not req.overwrite:
-            try:
-                self._db.get_case_detail(suite["id"], cid)
+        existing_sort_order: Any = None
+        try:
+            existing_case = self._db.get_case_detail(suite["id"], cid)
+            if not req.overwrite:
                 raise FileExistsError(
                     f"Eval case '{cid}' already exists in this suite. "
                     "Choose a different Case ID or enable overwrite."
                 )
-            except KeyError:
-                pass
+            existing_sort_order = existing_case.get("sort_order")
+        except KeyError:
+            pass
 
         if not req.turns:
             raise ValueError("At least one turn is required to save an eval case.")
@@ -862,39 +924,53 @@ class EvalService:
             if not isinstance(t, dict):
                 raise ValueError(f"Turn {idx} must be an object.")
             q = str(t.get("question") or "").strip()
+            atts = normalize_attachments(t.get("attachments"))
             if not q:
-                raise ValueError(f"Case '{cid}' Turn {idx} is missing a question.")
+                if not atts:
+                    raise ValueError(f"Case '{cid}' Turn {idx} is missing a question.")
+                q = f"[Attached {', '.join(str(a.get('name') or 'file') for a in atts)}]"
             exp = merge_expected_fields(t)
             if not exp:
                 raise ValueError(
                     f"Case '{cid}' Turn {idx} is missing an Expectation. "
                     "Enter an expected answer or behavior before saving."
                 )
-            case_turns.append({"question": q, "expected": exp})
+            case_turn: dict[str, Any] = {"question": q, "expected": exp}
+            if atts:
+                case_turn["attachments"] = atts
+            if isinstance(t.get("assertions"), dict) and t["assertions"]:
+                case_turn["assertions"] = dict(t["assertions"])
+            case_turns.append(case_turn)
+
             raw_resp = t.get("raw_response")
             if isinstance(raw_resp, dict):
                 has_any_response = True
             rev = t.get("eval_review") or t.get("uat_review") or {"status": "PENDING_REVIEW"}
-            result_turns.append(
-                {
-                    "turn": int(t.get("turn") or idx),
-                    "question": q,
-                    "expected": exp,
-                    "raw_response": raw_resp,
-                    "eval_review": rev,
-                    "uat_review": rev,
-                }
-            )
+            res_turn: dict[str, Any] = {
+                "turn": int(t.get("turn") or idx),
+                "question": q,
+                "expected": exp,
+                "raw_response": raw_resp,
+                "eval_review": rev,
+                "uat_review": rev,
+            }
+            if atts:
+                res_turn["attachments"] = atts
+            if isinstance(t.get("assertions"), dict) and t["assertions"]:
+                res_turn["assertions"] = dict(t["assertions"])
+            result_turns.append(res_turn)
+
+        upsert_payload: dict[str, Any] = {
+            "id": cid,
+            "tags": list(req.tags or []),
+            "turns": case_turns,
+        }
+        if existing_sort_order is not None:
+            upsert_payload["sort_order"] = existing_sort_order
 
         self._db.upsert_cases(
             suite["id"],
-            [
-                {
-                    "id": cid,
-                    "tags": list(req.tags or []),
-                    "turns": case_turns,
-                }
-            ],
+            [upsert_payload],
             replace_all=False,
             validate_expectations=True,
         )

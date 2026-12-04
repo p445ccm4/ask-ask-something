@@ -806,8 +806,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             from . import eval_runner as _er
 
             await asyncio.to_thread(_er.load_suite_eval_config, db, suite_id=suite_id)
-            if not (req.question or "").strip():
-                raise ValueError("Question must not be empty.")
+            if not (req.question or "").strip() and not req.attachments:
+                raise ValueError("Question or attachment is required.")
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except (ValueError, FileNotFoundError) as exc:
@@ -1222,6 +1222,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             return {"ok": True, "fixture": meta}
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/projects/{project_id}/eval/fixtures")
+    async def list_project_eval_fixtures(
+        project_id: str,
+        suite_id: str | None = Query(default=None),
+    ) -> dict[str, Any]:
+        await asyncio.to_thread(_get_project_or_404, project_id)
+        items = await asyncio.to_thread(
+            eval_service.list_fixtures,
+            project_id=project_id,
+            suite_id=suite_id,
+        )
+        return {"fixtures": items}
 
     @app.get("/eval/fixtures")
     async def list_eval_fixtures(
