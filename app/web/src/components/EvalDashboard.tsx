@@ -49,7 +49,6 @@ import {
   Trash2,
   UnfoldVertical,
   User,
-  Wrench,
   X,
 } from "lucide-react";
 import { MessageList } from "@ag-workbench/components/MessageList";
@@ -124,7 +123,13 @@ interface EvalDashboardProps {
     runs?: number;
   }) => void;
   onCancelRun?: (jobId?: string) => void;
-  onDiagnoseCase: (prompt: string, shouldFix: boolean) => void;
+  onAskReference: (token: string) => void;
+  onCasesLoaded?: (cases: EvalCaseSummary[]) => void;
+  jumpToCaseRequest?: {
+    caseId: string;
+    jobId?: string;
+    nonce: number;
+  } | null;
   onOpenCreateSuite: () => void;
   onOpenImportXlsx: () => void;
 }
@@ -212,7 +217,9 @@ export function EvalDashboard({
   onRefresh,
   onStartRun,
   onCancelRun,
-  onDiagnoseCase,
+  onAskReference,
+  onCasesLoaded,
+  jumpToCaseRequest,
   onOpenCreateSuite,
   onOpenImportXlsx,
 }: EvalDashboardProps) {
@@ -225,7 +232,6 @@ export function EvalDashboard({
   const [sidebarFilterOpen, setSidebarFilterOpen] = useState(false);
   const [detailRunMenuOpen, setDetailRunMenuOpen] = useState(false);
   const [detailExportMenuOpen, setDetailExportMenuOpen] = useState(false);
-  const [detailAgyMenuOpen, setDetailAgyMenuOpen] = useState(false);
 
   // Arbitrary N-run controls (never hardcoded to 5x)
   const [suiteRunCount, setSuiteRunCount] = useState<number>(1);
@@ -236,7 +242,6 @@ export function EvalDashboard({
   const sidebarFilterRef = useRef<HTMLDivElement | null>(null);
   const detailRunMenuRef = useRef<HTMLDivElement | null>(null);
   const detailExportMenuRef = useRef<HTMLDivElement | null>(null);
-  const detailAgyMenuRef = useRef<HTMLDivElement | null>(null);
 
   // Eval Workspace Mode: Saved Cases vs Interactive Playground
   const [evalMode, setEvalMode] = useState<"cases" | "playground">("cases");
@@ -358,7 +363,6 @@ export function EvalDashboard({
     setSidebarFilterOpen(false);
     setDetailRunMenuOpen(false);
     setDetailExportMenuOpen(false);
-    setDetailAgyMenuOpen(false);
   }, []);
 
   // Outside-click & Escape dismissal for all dropdowns/popovers
@@ -368,8 +372,7 @@ export function EvalDashboard({
       runMenuOpen ||
       sidebarFilterOpen ||
       detailRunMenuOpen ||
-      detailExportMenuOpen ||
-      detailAgyMenuOpen;
+      detailExportMenuOpen;
     if (!anyOpen) return;
 
     const refs = [
@@ -378,7 +381,6 @@ export function EvalDashboard({
       sidebarFilterRef,
       detailRunMenuRef,
       detailExportMenuRef,
-      detailAgyMenuRef,
     ];
 
     const onDocMouseDown = (e: MouseEvent) => {
@@ -401,7 +403,6 @@ export function EvalDashboard({
     sidebarFilterOpen,
     detailRunMenuOpen,
     detailExportMenuOpen,
-    detailAgyMenuOpen,
     closeAllMenus,
   ]);
 
@@ -547,6 +548,10 @@ export function EvalDashboard({
     void fetchCasesPage(0, false);
   }, [fetchCasesPage, overviewVersion, caseDetailVersion]);
 
+  useEffect(() => {
+    onCasesLoaded?.(cases);
+  }, [cases, onCasesLoaded]);
+
   // Fetch full case detail
   useEffect(() => {
     if (!projectId || !resolvedSuiteId || !selectedCaseId) {
@@ -607,32 +612,6 @@ export function EvalDashboard({
     overviewVersion,
     caseDetailVersion,
   ]);
-
-  const buildPromptForCase = (detail: EvalCaseDetail, shouldFix: boolean) => {
-    const status = detail.eval_review?.status || "PENDING";
-    const comment = detail.eval_review?.comment || "";
-    const firstQ = detail.turns[0]?.question || "";
-    const jobClause = selectedJobId ? `, job_id="${selectedJobId}"` : "";
-    if (shouldFix) {
-      return (
-        `Fix failing Eval case ${detail.id} in project '${projectName}' (${activeEnv.toUpperCase()} environment, suite '${
-          activeSuite?.name || resolvedSuiteId
-        }'). ` +
-        `Current status: ${status}. Judge note: "${comment}". Question: "${firstQ}". ` +
-        `Use \`get_eval_case_detail(case_id="${detail.id}", env="${activeEnv}", suite_id="${resolvedSuiteId}"${jobClause})\` ` +
-        `to inspect retrieved sources, expected answer/behavior, and actual answer; inspect the relevant code in the ${activeEnv.toUpperCase()} repo; apply a targeted fix; ` +
-        `then run \`run_eval_check(case_ids="${detail.id}", env="${activeEnv}", suite_id="${resolvedSuiteId}")\` to verify. Do NOT write to scripts/uat/.`
-      );
-    }
-    return (
-      `Diagnose Eval case ${detail.id} in project '${projectName}' (${activeEnv.toUpperCase()} environment, suite '${
-        activeSuite?.name || resolvedSuiteId
-      }') in read-only mode. ` +
-      `Current status: ${status}. Judge note: "${comment}". ` +
-      `Call \`get_eval_case_detail(case_id="${detail.id}", env="${activeEnv}", suite_id="${resolvedSuiteId}"${jobClause})\` ` +
-      `and inspect the ${activeEnv.toUpperCase()} codebase to identify root causes and propose concrete edits without modifying files.`
-    );
-  };
 
   const handleLoadHistoricalRun = async (run: EvalRunRecord) => {
     setLoadingRunLogs(true);
@@ -808,6 +787,19 @@ export function EvalDashboard({
     },
     [onSelectJobId, selectedJobId]
   );
+
+  const lastHandledJumpNonceRef = useRef(0);
+  useEffect(() => {
+    if (!jumpToCaseRequest || jumpToCaseRequest.nonce <= 0) return;
+    if (jumpToCaseRequest.nonce === lastHandledJumpNonceRef.current) return;
+    lastHandledJumpNonceRef.current = jumpToCaseRequest.nonce;
+    jumpToCaseSnapshot(
+      jumpToCaseRequest.caseId,
+      jumpToCaseRequest.jobId !== undefined
+        ? jumpToCaseRequest.jobId
+        : selectedJobId
+    );
+  }, [jumpToCaseRequest, jumpToCaseSnapshot, selectedJobId]);
 
   const handleImportLegacy = async () => {
     if (!projectId) return;
@@ -2607,6 +2599,26 @@ export function EvalDashboard({
                     </div>
                   )}
                 </div>
+
+                <button
+                  type="button"
+                  disabled={!projectId || !resolvedSuiteId}
+                  onClick={() => {
+                    closeAllMenus();
+                    onAskReference(
+                      resolvedSuiteId ? `@suite:${resolvedSuiteId}` : ""
+                    );
+                  }}
+                  title={
+                    resolvedSuiteId
+                      ? `Add @suite:${resolvedSuiteId} to Ask${projectName} chat`
+                      : `Open Ask${projectName} chat`
+                  }
+                  aria-label={`Ask${projectName} about suite ${activeSuite?.name || resolvedSuiteId}`}
+                  className="btn btn-sm btn-icon btn-solar"
+                >
+                  <Sparkles className="size-3.5 shrink-0" aria-hidden="true" />
+                </button>
               </div>
             </>
           ) : (
@@ -3027,68 +3039,22 @@ export function EvalDashboard({
                   </div>
                 )}
 
-                {/* Consolidated Ask[Project] Dropdown (icon-only + chevron) */}
-                <div className="relative" ref={detailAgyMenuRef}>
-                  <button
-                    type="button"
-                    disabled={!displayCaseDetail}
-                    aria-haspopup="menu"
-                    aria-expanded={detailAgyMenuOpen}
-                    onClick={() => {
-                      const next = !detailAgyMenuOpen;
-                      closeAllMenus();
-                      setDetailAgyMenuOpen(next);
-                    }}
-                    title={`Ask${projectName} — Diagnose or Fix ${selectedCaseId}`}
-                    aria-label={`Ask${projectName}`}
-                    className="btn btn-sm btn-solar gap-1 px-2"
-                  >
-                    <Sparkles className="size-3.5 shrink-0" aria-hidden="true" />
-                    <ChevronDown
-                      className={`size-3 shrink-0 transition-transform ${
-                        detailAgyMenuOpen ? "rotate-180" : ""
-                      }`}
-                      aria-hidden="true"
-                    />
-                  </button>
-
-                  {detailAgyMenuOpen && displayCaseDetail && (
-                    <div className="dropdown-menu absolute right-0 z-30 mt-1.5 w-60 p-1.5">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setDetailAgyMenuOpen(false);
-                          onDiagnoseCase(
-                            buildPromptForCase(displayCaseDetail, false),
-                            false
-                          );
-                        }}
-                        className="dropdown-item text-xs"
-                      >
-                        <span className="inline-flex items-center gap-2">
-                          <Sparkles className="size-3.5 shrink-0 text-bea-blue" />
-                          <span>Diagnose (Read-only)</span>
-                        </span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setDetailAgyMenuOpen(false);
-                          onDiagnoseCase(
-                            buildPromptForCase(displayCaseDetail, true),
-                            true
-                          );
-                        }}
-                        className="dropdown-item text-xs"
-                      >
-                        <span className="inline-flex items-center gap-2">
-                          <Wrench className="size-3.5 shrink-0 text-solar-red" />
-                          <span>Fix with Ask{projectName}</span>
-                        </span>
-                      </button>
-                    </div>
-                  )}
-                </div>
+                {/* Ask[Project] button: opens AgentWidget and injects @case:<CASE_ID> into composer */}
+                <button
+                  type="button"
+                  disabled={!displayCaseDetail && !selectedCaseId}
+                  onClick={() => {
+                    const targetCaseId = displayCaseDetail?.id || selectedCaseId;
+                    if (!targetCaseId) return;
+                    closeAllMenus();
+                    onAskReference(`@case:${targetCaseId}`);
+                  }}
+                  title={`Add @case:${displayCaseDetail?.id || selectedCaseId} to Ask${projectName} chat`}
+                  aria-label={`Ask${projectName} about ${displayCaseDetail?.id || selectedCaseId}`}
+                  className="btn btn-sm btn-icon btn-solar"
+                >
+                  <Sparkles className="size-3.5 shrink-0" aria-hidden="true" />
+                </button>
               </div>
             </>
           )}
@@ -3737,7 +3703,7 @@ export function EvalDashboard({
               </div>
             </div>
           ) : !selectedCaseId ? (
-            <div className="flex-1 overflow-y-auto p-6">
+            <div className="flex-1 overflow-y-auto p-6 pb-16">
               <div className="mx-auto max-w-4xl space-y-5">
                 {/* Triage Header & Quick Actions */}
                 <div className="flex flex-wrap items-start justify-between gap-4">
@@ -3865,6 +3831,24 @@ export function EvalDashboard({
                           aria-hidden="true"
                         />
                         <span>Compare Runs</span>
+                      </button>
+                    )}
+
+                    {resolvedSuiteId && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onAskReference(`@suite:${resolvedSuiteId}`)
+                        }
+                        title={`Add @suite:${resolvedSuiteId} to Ask${projectName} chat`}
+                        aria-label={`Ask${projectName} about suite ${activeSuite?.name || resolvedSuiteId}`}
+                        className="btn btn-sm btn-solar"
+                      >
+                        <Sparkles
+                          className="size-3.5 shrink-0"
+                          aria-hidden="true"
+                        />
+                        <span>Ask{projectName}</span>
                       </button>
                     )}
                   </div>
@@ -4352,7 +4336,7 @@ export function EvalDashboard({
                 initialScrollPosition="top"
                 showAvatars={false}
                 parseUserTokens={false}
-                scrollContainerClassName="bg-transparent"
+                scrollContainerClassName="bg-transparent pb-16"
                 renderAssistantLeftAside={renderCaseLeftAside}
                 renderAssistantFloatingActions={renderCaseFloatingActions}
                 renderMessageHeaderStart={renderCaseHeaderStart}

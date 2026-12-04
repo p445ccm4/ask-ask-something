@@ -12,7 +12,13 @@ import {
 } from "lucide-react";
 import { AuthLoginModal } from "@ag-workbench/components/AuthLoginModal";
 import { useAgentWorkbench } from "@ag-workbench/hooks/useAgentWorkbench";
-import type { ToolSummarizer, WorkbenchTheme } from "@ag-workbench/types";
+import type {
+  ComposerInsertRequest,
+  SearchMentionsHandler,
+  ToolSummarizer,
+  WorkbenchTheme,
+} from "@ag-workbench/types";
+import type { ComposerMentionToken } from "@ag-workbench/utils/composerTokens";
 import {
   deriveBrowserIconStatus,
   type BrowserIconStatus,
@@ -25,6 +31,13 @@ import type { ProjectConfigSavePayload } from "@/components/ProjectConfigForm";
 import { useProjects } from "@/components/ProjectsProvider";
 import { apiUrl } from "@/lib/basePath";
 import { createEvalLogStore } from "@/lib/evalLogStore";
+import {
+  EVAL_MENTION_PREFIXES,
+  buildKnownEvalMentions,
+  enrichEvalMessageWithContext,
+  searchEvalMentions,
+  stripEvalContextBlock,
+} from "@/lib/evalMentions";
 import {
   deleteProjectById,
   saveProjectAndSyncSuites,
@@ -41,6 +54,7 @@ import {
 } from "@/lib/projectSelection";
 import type {
   EnvName,
+  EvalCaseSummary,
   EvalOverview,
   WorkspaceGitInfo,
 } from "@/lib/types";
@@ -256,6 +270,16 @@ export function ProjectWorkbenchView({
   const [widgetOpen, setWidgetOpen] = useState(false);
   const [widgetMounted, setWidgetMounted] = useState(false);
   const [widgetSize, setWidgetSize] = useState<WidgetSize>("compact");
+  const [loadedCases, setLoadedCases] = useState<EvalCaseSummary[]>([]);
+  const [composerInsertRequest, setComposerInsertRequest] =
+    useState<ComposerInsertRequest | null>(null);
+  const insertNonceRef = useRef(0);
+  const [jumpToCaseRequest, setJumpToCaseRequest] = useState<{
+    caseId: string;
+    jobId?: string;
+    nonce: number;
+  } | null>(null);
+  const jumpNonceRef = useRef(0);
 
   useEffect(() => {
     try {
@@ -657,24 +681,71 @@ export function ProjectWorkbenchView({
     }
   };
 
-  const handleDiagnoseCase = (prompt: string, shouldFix: boolean) => {
-    let nextMode = wb.mode;
-    if (shouldFix && wb.mode === "read_only") {
-      nextMode = "ask_before_fix";
-      wb.setMode("ask_before_fix");
-    } else if (!shouldFix && wb.mode !== "read_only") {
-      nextMode = "read_only";
-      wb.setMode("read_only");
-    }
-    if (!widgetMounted) {
+  const handleAskReference = useCallback(
+    (token: string) => {
       setWidgetMounted(true);
-    }
-    if (!widgetOpen) {
       setWidgetOpen(true);
-    }
-    wb.markActiveSessionRead();
-    void wb.sendMessage(prompt, nextMode);
-  };
+      wb.markActiveSessionRead();
+      setComposerInsertRequest({
+        text: token,
+        nonce: ++insertNonceRef.current,
+      });
+    },
+    [wb]
+  );
+
+  const knownEvalMentions = useMemo(
+    () => buildKnownEvalMentions(overview, loadedCases),
+    [overview, loadedCases]
+  );
+
+  const handleSearchMentions = useCallback<SearchMentionsHandler>(
+    (query, signal) =>
+      searchEvalMentions({
+        projectId: activeProjectId,
+        env: activeEnv,
+        activeSuiteId,
+        selectedJobId,
+        overview,
+        knownMentions: knownEvalMentions,
+        query,
+        signal,
+      }),
+    [
+      activeProjectId,
+      activeEnv,
+      activeSuiteId,
+      selectedJobId,
+      overview,
+      knownEvalMentions,
+    ]
+  );
+
+  const handleOpenMention = useCallback(
+    (mention: ComposerMentionToken) => {
+      const cat = (mention.category || mention.prefix || "").toLowerCase();
+      if (cat === "case" && mention.identifier) {
+        setJumpToCaseRequest({
+          caseId: mention.identifier,
+          jobId: selectedJobIdRef.current || "",
+          nonce: ++jumpNonceRef.current,
+        });
+      } else if (
+        cat === "suite" &&
+        mention.identifier &&
+        activeProjectIdRef.current
+      ) {
+        router.replace(
+          getProjectHref(activeProjectIdRef.current, {
+            env: activeEnvRef.current,
+            suiteId: mention.identifier,
+          }),
+          { scroll: false }
+        );
+      }
+    },
+    [router]
+  );
 
   const launcherIconStatus = useMemo<BrowserIconStatus>(() => {
     if (widgetMounted || widgetOpen) return "idle";
@@ -817,7 +888,9 @@ export function ProjectWorkbenchView({
             }}
             onStartRun={handleStartEvalRun}
             onCancelRun={(jid) => void handleCancelEvalRun(jid)}
-            onDiagnoseCase={handleDiagnoseCase}
+            onAskReference={handleAskReference}
+            onCasesLoaded={setLoadedCases}
+            jumpToCaseRequest={jumpToCaseRequest}
             onOpenCreateSuite={() =>
               setSuiteModalState({ open: true, mode: "create" })
             }
@@ -857,6 +930,12 @@ export function ProjectWorkbenchView({
                 vertexLocation: wb.health?.vertex_location,
                 slashCommands: wb.slashCommands,
                 onSearchFiles: wb.searchWorkspaceFiles,
+                onSearchMentions: handleSearchMentions,
+                knownMentions: knownEvalMentions,
+                mentionPrefixes: EVAL_MENTION_PREFIXES,
+                onOpenMention: handleOpenMention,
+                composerInsertRequest,
+                formatUserMessageContent: stripEvalContextBlock,
                 conversations: wb.conversations,
                 totalConversations: wb.totalConversations,
                 hasMoreConversations: wb.hasMoreConversations,
@@ -873,7 +952,17 @@ export function ProjectWorkbenchView({
                 onSearchConversations: wb.searchConversations,
                 onRenameConversation: wb.renameConversation,
                 onSendMessage: (txt, files) =>
-                  wb.sendMessage(txt, undefined, files),
+                  wb.sendMessage(
+                    enrichEvalMessageWithContext(txt, {
+                      env: activeEnv,
+                      activeSuiteId,
+                      activeSuiteName: overview?.active_suite?.name,
+                      selectedJobId,
+                      overview,
+                    }),
+                    undefined,
+                    files
+                  ),
                 onStopStreaming: () => wb.stopStreaming(),
                 onDecideApproval: wb.decideApproval,
                 emptyTitle: `Maintainer ready for ${activeProject.name}`,
