@@ -60,6 +60,7 @@ import {
 } from "@/lib/caseExport";
 import { detectEndpointTarget } from "@/lib/endpointTarget";
 import type { EvalLogStore } from "@/lib/evalLogStore";
+import { prepareEvalMarkdown } from "@/lib/evalMarkdown";
 import {
   formatRelativeTime,
   formatRunDateTime,
@@ -1411,27 +1412,6 @@ export function EvalDashboard({
                     </button>
                   </>
                 )}
-
-                <div className="my-1 border-t border-bea-border" />
-
-                <button
-                  type="button"
-                  onClick={() => {
-                    setRunMenuOpen(false);
-                    setSelectedHistoricalRun(null);
-                    setHistoryTab("logs");
-                    setLogsModalOpen(true);
-                  }}
-                  className="dropdown-item text-xs"
-                >
-                  <span className="inline-flex items-center gap-2">
-                    <FileText className="size-3.5 shrink-0 text-bea-blue" />
-                    <span>View Eval Logs &amp; History</span>
-                  </span>
-                  {isEvalRunning && (
-                    <span className="size-2 shrink-0 animate-pulse rounded-full bg-solar-orange" />
-                  )}
-                </button>
               </div>
             )}
           </div>
@@ -1847,137 +1827,53 @@ export function EvalDashboard({
               Select an eval case from the left sidebar to inspect the conversation.
             </div>
           ) : (
-            <div className="mx-auto max-w-5xl space-y-4">
-              {/* 1. Case Summary Card (Prominent Case Score + Color Indicator + Quiet Metadata + Icon Actions) */}
-              <div className="card p-5">
-                <div className="flex flex-wrap items-start justify-between gap-4">
-                  {/* Left: Score Hero + Metadata */}
-                  <div className="min-w-0 flex-1 space-y-2">
-                    <div className="flex flex-wrap items-center gap-3">
-                      <div className="flex items-center gap-2">
+            <div className="mx-auto max-w-6xl space-y-4">
+              {/* 1. Case Summary Card: Row 1 (Score/Metadata | Actions) + Row 2 (Full-width Round Summary) */}
+              <div className="card space-y-3 p-5">
+                <div className="flex flex-wrap items-center justify-between gap-4">
+                  {/* Row 1 Left: Score Hero + Metadata */}
+                  <div className="flex min-w-0 flex-1 flex-wrap items-center gap-3">
+                    <div className="flex items-center gap-2">
+                      <span
+                        title={`Status: ${caseDetail.eval_review?.status || "PENDING"}`}
+                        className={`size-2.5 shrink-0 rounded-full ${getStatusDotClass(
+                          caseDetail.eval_review?.status
+                        )}`}
+                      />
+                      <div className="flex items-baseline gap-2">
                         <span
-                          title={`Status: ${caseDetail.eval_review?.status || "PENDING"}`}
-                          className={`size-2.5 shrink-0 rounded-full ${getStatusDotClass(
+                          className={`text-2xl leading-none font-extrabold tabular-nums ${getCaseScoreToneClass(
+                            caseScoreRaw,
                             caseDetail.eval_review?.status
                           )}`}
-                        />
-                        <div className="flex items-baseline gap-2">
-                          <span
-                            className={`text-2xl leading-none font-extrabold tabular-nums ${getCaseScoreToneClass(
-                              caseScoreRaw,
-                              caseDetail.eval_review?.status
-                            )}`}
-                          >
-                            {caseScorePct !== null ? `${caseScorePct}%` : "—"}
+                        >
+                          {caseScorePct !== null ? `${caseScorePct}%` : "—"}
+                        </span>
+                        {typeof caseScoreRaw === "number" && (
+                          <span className="font-mono text-xs font-semibold text-bea-text-secondary tabular-nums">
+                            ({caseScoreRaw} / 1.0)
                           </span>
-                          {typeof caseScoreRaw === "number" && (
-                            <span className="font-mono text-xs font-semibold text-bea-text-secondary tabular-nums">
-                              ({caseScoreRaw} / 1.0)
-                            </span>
-                          )}
-                        </div>
+                        )}
                       </div>
-
-                      <div className="h-4 w-px bg-bea-border" />
-
-                      <span className="font-mono text-sm font-bold text-bea-text-strong">
-                        {caseDetail.id}
-                      </span>
-                      <span className="text-xs text-bea-text-secondary">
-                        <span className="font-mono uppercase">{activeEnv}</span>
-                        {" · "}
-                        {caseDetail.turn_count}{" "}
-                        {caseDetail.turn_count === 1 ? "turn" : "turns"}
-                        {caseDetail.updated_at
-                          ? ` · Updated ${formatRelativeTime(caseDetail.updated_at)}`
-                          : ""}
-                      </span>
                     </div>
 
-                    {activeIterations.length > 1 && (
-                      <div className="pt-1">
-                        <div
-                          role="tablist"
-                          aria-label="Case iterations"
-                          className="tabs-list gap-1"
-                        >
-                          {activeIterations.map((it) => {
-                            const itStatus = (
-                              it.eval_review?.status || "PENDING"
-                            ).toUpperCase();
-                            const isCurrent =
-                              (activeIteration?.run_index ?? 1) === it.run_index;
-                            return (
-                              <button
-                                key={it.run_index}
-                                type="button"
-                                role="tab"
-                                aria-selected={isCurrent}
-                                onClick={() => setSelectedIterRun(it.run_index)}
-                                title={`Run #${it.run_index}: ${itStatus}${
-                                  typeof it.eval_review?.score === "number"
-                                    ? ` (${it.eval_review.score})`
-                                    : ""
-                                }`}
-                                className="tab-item px-2.5 py-1.5 font-mono text-xs"
-                              >
-                                <span
-                                  className={`size-1.5 shrink-0 rounded-full ${getStatusDotClass(
-                                    itStatus
-                                  )}`}
-                                />
-                                <span>R{it.run_index}</span>
-                                {typeof it.eval_review?.score === "number" && (
-                                  <span className="text-[11px] opacity-75">
-                                    {it.eval_review.score}
-                                  </span>
-                                )}
-                              </button>
-                            );
-                          })}
-                        </div>
-                      </div>
-                    )}
+                    <div className="h-4 w-px bg-bea-border" />
 
-                    {activeIterations.length > 1 && activeIteration ? (
-                      <div className="space-y-1 text-xs leading-relaxed text-bea-text-primary">
-                        {activeIteration.eval_review?.comment && (
-                          <p>
-                            <span className="font-semibold text-bea-text-strong">
-                              Run #{activeIteration.run_index} Judge (
-                              {activeIteration.eval_review.status || "PENDING"}
-                              {typeof activeIteration.eval_review.score === "number"
-                                ? ` · ${activeIteration.eval_review.score}`
-                                : ""}
-                              ):{" "}
-                            </span>
-                            {activeIteration.eval_review.comment}
-                          </p>
-                        )}
-                        {caseDetail.eval_review?.comment &&
-                          caseDetail.eval_review.comment !==
-                            activeIteration.eval_review?.comment && (
-                            <p className="text-bea-text-secondary">
-                              <span className="font-semibold text-bea-text-strong">
-                                Overall Summary:{" "}
-                              </span>
-                              {caseDetail.eval_review.comment}
-                            </p>
-                          )}
-                      </div>
-                    ) : (
-                      caseDetail.eval_review?.comment && (
-                        <p className="text-xs leading-relaxed text-bea-text-primary">
-                          <span className="font-semibold text-bea-text-strong">
-                            Judge Summary:{" "}
-                          </span>
-                          {caseDetail.eval_review.comment}
-                        </p>
-                      )
-                    )}
+                    <span className="font-mono text-sm font-bold text-bea-text-strong">
+                      {caseDetail.id}
+                    </span>
+                    <span className="text-xs text-bea-text-secondary">
+                      <span className="font-mono uppercase">{activeEnv}</span>
+                      {" · "}
+                      {caseDetail.turn_count}{" "}
+                      {caseDetail.turn_count === 1 ? "turn" : "turns"}
+                      {caseDetail.updated_at
+                        ? ` · Updated ${formatRelativeTime(caseDetail.updated_at)}`
+                        : ""}
+                    </span>
                   </div>
 
-                  {/* Right: Icon-only Expectations Toggle + Case History + Case Export + Run Case + Ask */}
+                  {/* Row 1 Right: Icon-only Expectations Toggle + Case History + Case Export + Run Case + Ask */}
                   <div className="flex shrink-0 flex-wrap items-center gap-2">
                     <button
                       type="button"
@@ -2272,6 +2168,95 @@ export function EvalDashboard({
                     </div>
                   </div>
                 </div>
+
+                {/* Row 2: Full-width Round Tabs & Judge Summary */}
+                {(activeIterations.length > 1 ||
+                  caseDetail.eval_review?.comment ||
+                  activeIteration?.eval_review?.comment) && (
+                  <div className="space-y-2 border-t border-bea-border/70 pt-3">
+                    {activeIterations.length > 1 && (
+                      <div>
+                        <div
+                          role="tablist"
+                          aria-label="Case iterations"
+                          className="tabs-list gap-1"
+                        >
+                          {activeIterations.map((it) => {
+                            const itStatus = (
+                              it.eval_review?.status || "PENDING"
+                            ).toUpperCase();
+                            const isCurrent =
+                              (activeIteration?.run_index ?? 1) === it.run_index;
+                            return (
+                              <button
+                                key={it.run_index}
+                                type="button"
+                                role="tab"
+                                aria-selected={isCurrent}
+                                onClick={() => setSelectedIterRun(it.run_index)}
+                                title={`Run #${it.run_index}: ${itStatus}${
+                                  typeof it.eval_review?.score === "number"
+                                    ? ` (${it.eval_review.score})`
+                                    : ""
+                                }`}
+                                className="tab-item px-2.5 py-1.5 font-mono text-xs"
+                              >
+                                <span
+                                  className={`size-1.5 shrink-0 rounded-full ${getStatusDotClass(
+                                    itStatus
+                                  )}`}
+                                />
+                                <span>R{it.run_index}</span>
+                                {typeof it.eval_review?.score === "number" && (
+                                  <span className="text-[11px] opacity-75">
+                                    {it.eval_review.score}
+                                  </span>
+                                )}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+
+                    {activeIterations.length > 1 && activeIteration ? (
+                      <div className="space-y-1 text-xs leading-relaxed text-bea-text-primary">
+                        {activeIteration.eval_review?.comment && (
+                          <p>
+                            <span className="font-semibold text-bea-text-strong">
+                              Run #{activeIteration.run_index} Judge (
+                              {activeIteration.eval_review.status || "PENDING"}
+                              {typeof activeIteration.eval_review.score === "number"
+                                ? ` · ${activeIteration.eval_review.score}`
+                                : ""}
+                              ):{" "}
+                            </span>
+                            {activeIteration.eval_review.comment}
+                          </p>
+                        )}
+                        {caseDetail.eval_review?.comment &&
+                          caseDetail.eval_review.comment !==
+                            activeIteration.eval_review?.comment && (
+                            <p className="text-bea-text-secondary">
+                              <span className="font-semibold text-bea-text-strong">
+                                Overall Summary:{" "}
+                              </span>
+                              {caseDetail.eval_review.comment}
+                            </p>
+                          )}
+                      </div>
+                    ) : (
+                      caseDetail.eval_review?.comment && (
+                        <p className="text-xs leading-relaxed text-bea-text-primary">
+                          <span className="font-semibold text-bea-text-strong">
+                            Judge Summary:{" "}
+                          </span>
+                          {caseDetail.eval_review.comment}
+                        </p>
+                      )
+                    )}
+                  </div>
+                )}
               </div>
 
               {/* 2. Read-Only Chatbox Interface + Labeled Turn Navigation Scrollbar */}
@@ -2353,8 +2338,110 @@ export function EvalDashboard({
                             </div>
                           </div>
 
-                          {/* Assistant Answer Bubble (Left-aligned, status hinted via color, clickable to open expectations) */}
-                          <div className="flex flex-col items-start gap-2">
+                          {/* Assistant Answer Bubble + Left-Side Office-Style Expectations & Check Comment */}
+                          <div
+                            className={
+                              isTurnExpanded
+                                ? "flex flex-col gap-3 md:flex-row md:items-start"
+                                : "flex flex-col items-start gap-2"
+                            }
+                          >
+                            {isTurnExpanded && (
+                              <aside
+                                aria-label={`Turn ${turn.turn} Expectations & Check`}
+                                className="relative w-full shrink-0 space-y-2.5 rounded-xl border border-bea-border bg-bea-card p-3.5 shadow-xs md:w-[300px] lg:w-[340px]"
+                              >
+                                <span
+                                  aria-hidden="true"
+                                  className="absolute top-5 -right-3 hidden h-px w-3 bg-bea-border-strong md:block"
+                                />
+                                <div className="flex items-center justify-between gap-2 border-b border-bea-border/70 pb-2">
+                                  <span className="inline-flex min-w-0 items-center gap-1.5 text-xs font-semibold text-bea-text-strong">
+                                    <span
+                                      title={`Status: ${turnStatus}`}
+                                      className={`size-2 shrink-0 rounded-full ${getStatusDotClass(
+                                        turnStatus
+                                      )}`}
+                                    />
+                                    <span className="truncate">
+                                      Turn {turn.turn} Expectations
+                                    </span>
+                                  </span>
+                                  <div className="flex shrink-0 items-center gap-1.5">
+                                    {typeof turnReview?.score === "number" && (
+                                      <span
+                                        className={`font-mono text-xs font-bold tabular-nums ${getCaseScoreToneClass(
+                                          turnReview.score,
+                                          turnStatus
+                                        )}`}
+                                      >
+                                        {turnReview.score}
+                                      </span>
+                                    )}
+                                    <button
+                                      type="button"
+                                      onClick={() => toggleTurnExpectation(turn.turn)}
+                                      title={`Hide Turn ${turn.turn} expectations`}
+                                      aria-label={`Hide Turn ${turn.turn} expectations`}
+                                      className="btn btn-sm btn-icon btn-ghost size-6 min-h-0 text-bea-text-secondary"
+                                    >
+                                      <X className="size-3.5 shrink-0" aria-hidden="true" />
+                                    </button>
+                                  </div>
+                                </div>
+
+                                <div className="space-y-2.5">
+                                  <div className="rounded-lg border border-bea-border bg-bea-surface-subtle p-2.5">
+                                    <div className="mb-1 text-[11px] font-bold tracking-wide text-bea-text-secondary uppercase">
+                                      Expected Answer
+                                    </div>
+                                    <div className="text-xs leading-relaxed whitespace-pre-wrap break-words text-bea-text-strong">
+                                      {turn.expected_answer || (
+                                        <span className="italic text-bea-text-secondary">
+                                          None specified
+                                        </span>
+                                      )}
+                                    </div>
+                                  </div>
+
+                                  <div className="rounded-lg border border-bea-border bg-bea-surface-subtle p-2.5">
+                                    <div className="mb-1 text-[11px] font-bold tracking-wide text-bea-text-secondary uppercase">
+                                      Expected Behavior
+                                    </div>
+                                    <div className="text-xs leading-relaxed whitespace-pre-wrap break-words text-bea-text-strong">
+                                      {turn.expected_behavior || (
+                                        <span className="italic text-bea-text-secondary">
+                                          None specified
+                                        </span>
+                                      )}
+                                    </div>
+                                  </div>
+
+                                  {(turnReview?.behavior_check ||
+                                    turnReview?.answer_check) && (
+                                    <div className="space-y-1.5 rounded-lg border border-bea-border bg-bea-canvas/50 p-2.5 text-xs leading-relaxed break-words text-bea-text-primary">
+                                      {turnReview.behavior_check && (
+                                        <div>
+                                          <span className="font-semibold text-bea-text-strong">
+                                            Behavior Check:{" "}
+                                          </span>
+                                          {turnReview.behavior_check}
+                                        </div>
+                                      )}
+                                      {turnReview.answer_check && (
+                                        <div>
+                                          <span className="font-semibold text-bea-text-strong">
+                                            Answer Check:{" "}
+                                          </span>
+                                          {turnReview.answer_check}
+                                        </div>
+                                      )}
+                                    </div>
+                                  )}
+                                </div>
+                              </aside>
+                            )}
+
                             <div
                               data-transcript-msg={`${turn.turn}-a`}
                               role="button"
@@ -2377,9 +2464,11 @@ export function EvalDashboard({
                               title={`Turn ${turn.turn} (${turnStatus}) — Click to ${
                                 isTurnExpanded ? "hide" : "view"
                               } expectations`}
-                              className={`w-full max-w-[92%] cursor-pointer space-y-2.5 rounded-2xl rounded-tl-xs border px-4 py-3 shadow-xs transition hover:shadow-sm ${getBubbleToneClass(
-                                turnStatus
-                              )} ${
+                              className={`min-w-0 cursor-pointer space-y-2.5 rounded-2xl rounded-tl-xs border px-4 py-3 shadow-xs transition hover:shadow-sm ${
+                                isTurnExpanded
+                                  ? "w-full flex-1"
+                                  : "w-full max-w-[92%]"
+                              } ${getBubbleToneClass(turnStatus)} ${
                                 highlightedMsgKey === `${turn.turn}-a`
                                   ? "bea-turn-jump-flash"
                                   : ""
@@ -2419,7 +2508,7 @@ export function EvalDashboard({
                                 </div>
                               )}
 
-                              <div className="prose-bea text-sm">
+                              <div className="prose-bea min-w-0 text-sm">
                                 {turn.raw_response?.text ? (
                                   <Suspense
                                     fallback={
@@ -2429,7 +2518,9 @@ export function EvalDashboard({
                                     }
                                   >
                                     <MarkdownContent
-                                      content={turn.raw_response.text}
+                                      content={prepareEvalMarkdown(
+                                        turn.raw_response.text
+                                      )}
                                     />
                                   </Suspense>
                                 ) : (
@@ -2441,100 +2532,27 @@ export function EvalDashboard({
 
                               {turn.raw_response?.sources &&
                                 turn.raw_response.sources.length > 0 && (
-                                  <div className="border-t border-bea-border pt-2">
+                                  <div className="min-w-0 border-t border-bea-border pt-2">
                                     <div className="mb-1.5 text-[11px] font-semibold tracking-wide text-bea-text-secondary uppercase">
                                       Retrieved Sources (
                                       {turn.raw_response.sources.length})
                                     </div>
-                                    <div className="flex flex-wrap gap-1.5">
+                                    <div className="flex min-w-0 flex-wrap gap-1.5">
                                       {turn.raw_response.sources.map((src, i) => (
                                         <span
                                           key={i}
-                                          className="tag tag-neutral font-mono font-normal select-text"
+                                          title={src}
+                                          className="tag tag-neutral max-w-full min-w-0 justify-start font-mono font-normal select-text"
                                         >
-                                          {src}
+                                          <span className="min-w-0 truncate">
+                                            {src}
+                                          </span>
                                         </span>
                                       ))}
                                     </div>
                                   </div>
                                 )}
                             </div>
-
-                            {isTurnExpanded && (
-                              <div className="w-full max-w-[92%] space-y-2.5 rounded-xl border border-bea-border bg-bea-card p-3.5 shadow-2xs">
-                                <div className="flex items-center justify-between gap-2">
-                                  <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-bea-text-strong">
-                                    <span
-                                      title={`Status: ${turnStatus}`}
-                                      className={`size-2 shrink-0 rounded-full ${getStatusDotClass(
-                                        turnStatus
-                                      )}`}
-                                    />
-                                    <span>Turn {turn.turn} Expectations</span>
-                                  </span>
-                                  {typeof turnReview?.score === "number" && (
-                                    <span
-                                      className={`font-mono text-xs font-bold tabular-nums ${getCaseScoreToneClass(
-                                        turnReview.score,
-                                        turnStatus
-                                      )}`}
-                                    >
-                                      {turnReview.score}
-                                    </span>
-                                  )}
-                                </div>
-
-                                <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2">
-                                  <div className="rounded-lg border border-bea-border bg-bea-surface-subtle p-2.5">
-                                    <div className="mb-1 text-[11px] font-bold tracking-wide text-bea-text-secondary uppercase">
-                                      Expected Answer
-                                    </div>
-                                    <div className="text-xs leading-relaxed whitespace-pre-wrap text-bea-text-strong">
-                                      {turn.expected_answer || (
-                                        <span className="italic text-bea-text-secondary">
-                                          None specified
-                                        </span>
-                                      )}
-                                    </div>
-                                  </div>
-
-                                  <div className="rounded-lg border border-bea-border bg-bea-surface-subtle p-2.5">
-                                    <div className="mb-1 text-[11px] font-bold tracking-wide text-bea-text-secondary uppercase">
-                                      Expected Behavior
-                                    </div>
-                                    <div className="text-xs leading-relaxed whitespace-pre-wrap text-bea-text-strong">
-                                      {turn.expected_behavior || (
-                                        <span className="italic text-bea-text-secondary">
-                                          None specified
-                                        </span>
-                                      )}
-                                    </div>
-                                  </div>
-                                </div>
-
-                                {(turnReview?.behavior_check ||
-                                  turnReview?.answer_check) && (
-                                  <div className="space-y-1 rounded-lg border border-bea-border bg-bea-canvas/50 p-2.5 text-xs text-bea-text-primary">
-                                    {turnReview.behavior_check && (
-                                      <div>
-                                        <span className="font-semibold text-bea-text-strong">
-                                          Behavior Check:{" "}
-                                        </span>
-                                        {turnReview.behavior_check}
-                                      </div>
-                                    )}
-                                    {turnReview.answer_check && (
-                                      <div>
-                                        <span className="font-semibold text-bea-text-strong">
-                                          Answer Check:{" "}
-                                        </span>
-                                        {turnReview.answer_check}
-                                      </div>
-                                    )}
-                                  </div>
-                                )}
-                              </div>
-                            )}
                           </div>
                         </div>
                       );
