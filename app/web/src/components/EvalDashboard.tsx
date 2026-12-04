@@ -982,62 +982,65 @@ export function EvalDashboard({
       )}
 
       {/* WORKSPACE HERO & COMMAND BAR */}
-      <div className="flex flex-wrap items-center justify-between gap-4 border-b border-bea-border bg-bea-surface-subtle px-5 py-3">
-        {/* Left: Prominent Overall Eval Score + Color Counts */}
-        <div className="flex min-w-0 flex-wrap items-center gap-4">
+      <div className="flex flex-wrap items-center justify-between gap-4 border-b border-bea-border bg-bea-surface-subtle px-5 py-3 lg:flex-nowrap">
+        {/* Left: Mean Score + Combined Stats & Metadata Column */}
+        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-4 sm:flex-nowrap">
           {/* Overall Eval Score Hero */}
-          <div className="flex items-center gap-4">
-            <div>
-              <div className="flex items-center gap-1.5 text-[11px] font-semibold tracking-wide text-bea-text-secondary uppercase">
-                <span>
-                  {isMultiRunSummary
-                    ? `Mean Score (${runsRequested}x)`
-                    : "Overall Eval Score"}
-                </span>
-              </div>
-              <div className="mt-0.5 flex items-baseline gap-2">
+          <div className="shrink-0">
+            <div className="flex items-center gap-1.5 text-[11px] font-semibold tracking-wide text-bea-text-secondary uppercase">
+              <span>
+                {isMultiRunSummary
+                  ? `Mean Score (${runsRequested}x)`
+                  : "Overall Eval Score"}
+              </span>
+            </div>
+            <div className="mt-0.5 flex items-baseline gap-2">
+              <span
+                className={`text-2xl leading-none font-extrabold tabular-nums ${getScoreToneClass(
+                  scorePct,
+                  evaluatedCases
+                )}`}
+              >
+                {evaluatedCases > 0 ? `${scorePct}%` : "—"}
+              </span>
+              {isMultiRunSummary &&
+              typeof summary?.stddev_score_pct === "number" ? (
                 <span
-                  className={`text-2xl leading-none font-extrabold tabular-nums ${getScoreToneClass(
-                    scorePct,
-                    evaluatedCases
-                  )}`}
+                  title="Standard deviation across runs"
+                  className="font-mono text-xs font-medium text-bea-text-secondary tabular-nums"
                 >
-                  {evaluatedCases > 0 ? `${scorePct}%` : "—"}
+                  ±{summary.stddev_score_pct}%
                 </span>
-                {isMultiRunSummary &&
-                typeof summary?.stddev_score_pct === "number" ? (
-                  <span
-                    title="Standard deviation across runs"
-                    className="font-mono text-xs font-medium text-bea-text-secondary tabular-nums"
-                  >
-                    ±{summary.stddev_score_pct}%
-                  </span>
-                ) : (
-                  <span className="font-mono text-xs font-medium text-bea-text-secondary tabular-nums">
-                    {evaluatedCases > 0
-                      ? `${summary?.total_score ?? 0}/${evaluatedCases} pts`
-                      : `${totalCases} cases`}
-                  </span>
-                )}
-              </div>
-              {evaluatedCases > 0 && (
-                <div className="mt-1.5 h-1.5 w-32 overflow-hidden rounded bg-bea-border">
-                  <div
-                    className={`h-full rounded transition-all ${
-                      scorePct >= 80
-                        ? "bg-bea-emerald"
-                        : scorePct >= 50
-                        ? "bg-solar-orange"
-                        : "bg-solar-red"
-                    }`}
-                    style={{ width: `${Math.min(100, Math.max(0, scorePct))}%` }}
-                  />
-                </div>
+              ) : (
+                <span className="font-mono text-xs font-medium text-bea-text-secondary tabular-nums">
+                  {evaluatedCases > 0
+                    ? `${summary?.total_score ?? 0}/${evaluatedCases} pts`
+                    : `${totalCases} cases`}
+                </span>
               )}
             </div>
+            {evaluatedCases > 0 && (
+              <div className="mt-1.5 h-1.5 w-32 overflow-hidden rounded bg-bea-border">
+                <div
+                  className={`h-full rounded transition-all ${
+                    scorePct >= 80
+                      ? "bg-bea-emerald"
+                      : scorePct >= 50
+                      ? "bg-solar-orange"
+                      : "bg-solar-red"
+                  }`}
+                  style={{ width: `${Math.min(100, Math.max(0, scorePct))}%` }}
+                />
+              </div>
+            )}
+          </div>
 
+          <div className="hidden h-10 w-px shrink-0 bg-bea-border sm:block" />
+
+          {/* Combined Stats (PASS/PARTIAL/FAIL) & Suite/Endpoint Metadata Column */}
+          <div className="min-w-0 flex-1 space-y-1">
             {/* Direct Color-Coded PASS / PARTIAL / FAIL Counters */}
-            <div className="flex flex-wrap items-center gap-3">
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5">
               <span
                 title={`Pass: ${passCount}`}
                 className="inline-flex items-center gap-1.5 font-mono text-xs font-bold text-bea-teal tabular-nums"
@@ -1070,24 +1073,24 @@ export function EvalDashboard({
                 · {evaluatedCases}/{totalCases} eval
               </span>
             </div>
-          </div>
 
-          <div className="hidden h-8 w-px bg-bea-border lg:block" />
-
-          {/* Quiet Suite & Environment Metadata */}
-          <div className="min-w-0 space-y-0.5">
-            <div className="flex flex-wrap items-center gap-2 text-xs">
-              <span className="font-semibold text-bea-text-strong">
+            {/* Quiet Suite & Environment Metadata */}
+            <div className="flex min-w-0 items-center gap-1.5 text-xs">
+              <span
+                title={activeSuite?.name || "No Eval Suite"}
+                className="truncate font-semibold text-bea-text-strong"
+              >
                 {activeSuite?.name || "No Eval Suite"}
               </span>
-              <span className="text-bea-text-secondary">
+              <span className="shrink-0 text-bea-text-secondary">
                 ·{" "}
                 {isEvalRunning
                   ? "Running eval..."
                   : `Last eval ${formatRelativeTime(overview?.results_updated_at)}`}
               </span>
             </div>
-            <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] text-bea-text-secondary">
+
+            <div className="flex min-w-0 items-center gap-x-2.5 text-[11px] text-bea-text-secondary">
               {activeSuite?.endpoint ? (() => {
                 const epInfo = detectEndpointTarget(activeSuite.endpoint);
                 const suiteCfg = (overview?.config || {}) as Record<string, unknown>;
@@ -1107,7 +1110,7 @@ export function EvalDashboard({
                     ]
                       .filter(Boolean)
                       .join(" · ")}
-                    className="max-w-[340px] truncate font-mono"
+                    className="min-w-0 truncate font-mono"
                   >
                     {displayText}
                   </span>
@@ -1118,7 +1121,7 @@ export function EvalDashboard({
               {activeRepoPath && (
                 <span
                   title={activeRepoPath}
-                  className="hidden max-w-[240px] truncate font-mono xl:inline"
+                  className="hidden max-w-[220px] shrink-0 truncate font-mono 2xl:inline"
                 >
                   {activeBranch ? `${activeBranch}` : "no-git"} · {activeRepoPath}
                 </span>
@@ -1128,7 +1131,7 @@ export function EvalDashboard({
         </div>
 
         {/* Right: Toolbar (Refresh + History + Export Dropdown + Run Test Dropdown) */}
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex shrink-0 flex-wrap items-center gap-2 lg:flex-nowrap">
           <button
             type="button"
             onClick={onRefresh}
@@ -2117,12 +2120,12 @@ export function EvalDashboard({
                           }}
                           title={`Run ${caseDetail.id} (1x, 5x, 10x, or custom N)`}
                           aria-label="Run Case"
-                          className="btn btn-sm btn-secondary"
+                          className="btn btn-sm btn-primary"
                         >
-                          <Play className="size-3.5 shrink-0 text-solar-red" aria-hidden="true" />
+                          <Play className="size-3.5 shrink-0" aria-hidden="true" />
                           <span>Run Case</span>
                           <ChevronDown
-                            className={`size-3.5 shrink-0 text-bea-text-secondary transition-transform ${
+                            className={`size-3.5 shrink-0 transition-transform ${
                               detailRunMenuOpen ? "rotate-180" : ""
                             }`}
                             aria-hidden="true"
@@ -2736,10 +2739,7 @@ export function EvalDashboard({
                         </button>
 
                         {/* Row 3: Footer — Colored outcomes (left) + Icon actions [Trash | Pin | Clock] (right) */}
-                        <div
-                          onClick={(e) => e.stopPropagation()}
-                          className="mt-2 flex min-h-7 items-center justify-between gap-2 border-t border-bea-border/60 pt-1.5"
-                        >
+                        <div className="mt-2 flex min-h-7 items-center justify-between gap-2 border-t border-bea-border/60 pt-1.5">
                           {runEvaluated > 0 ? (
                             <span className="inline-flex items-center gap-2 font-mono text-[11px] font-bold tabular-nums">
                               <span className="inline-flex items-center gap-1 text-bea-teal">
@@ -2763,7 +2763,10 @@ export function EvalDashboard({
                             </span>
                           )}
 
-                          <div className="flex items-center gap-1">
+                          <div
+                            onClick={(e) => e.stopPropagation()}
+                            className="flex items-center gap-1"
+                          >
                             {r.status !== "running" &&
                               (isConfirmingDelete ? (
                                 <span className="inline-flex h-7 items-center overflow-hidden rounded-md border border-bea-border bg-bea-card">
