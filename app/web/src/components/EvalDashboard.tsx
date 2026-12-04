@@ -9,11 +9,13 @@ import React, {
 } from "react";
 import {
   AlertTriangle,
+  ArrowLeft,
   BookmarkPlus,
   Bot,
   Check,
   CheckCircle2,
   ChevronDown,
+  ChevronRight,
   Database,
   Download,
   FileCode2,
@@ -521,7 +523,7 @@ export function EvalDashboard({
           } else {
             setSelectedCaseId((curr) => {
               if (curr && incoming.some((c) => c.id === curr)) return curr;
-              return incoming[0]?.id || "";
+              return "";
             });
           }
         }
@@ -862,9 +864,59 @@ export function EvalDashboard({
     (turnFilter !== "ALL" ? 1 : 0) +
     (sortBy !== "ORDER" ? 1 : 0);
 
+  const activeCaseSummary = useMemo(
+    () =>
+      selectedCaseId
+        ? cases.find((c) => c.id === selectedCaseId) ||
+          overview?.cases?.find((c) => c.id === selectedCaseId) ||
+          null
+        : null,
+    [selectedCaseId, cases, overview?.cases]
+  );
+
+  const displayCaseDetail = useMemo(
+    () =>
+      selectedCaseId && caseDetail?.id === selectedCaseId ? caseDetail : null,
+    [selectedCaseId, caseDetail]
+  );
+
+  const isCaseHeroActive = evalMode === "cases" && Boolean(selectedCaseId);
+
+  const completedRunsCount = useMemo(
+    () => (overview?.runs || []).filter((r) => r.status !== "running").length,
+    [overview?.runs]
+  );
+
+  const triageCasesSource = useMemo(() => {
+    const ovCases = overview?.cases;
+    if (ovCases && ovCases.length > 0) return ovCases;
+    return cases;
+  }, [overview?.cases, cases]);
+
+  const needsAttentionCases = useMemo(() => {
+    const filtered = triageCasesSource.filter((c) => {
+      const st = (c.status || "PENDING").toUpperCase();
+      return st === "FAIL" || st === "PARTIAL";
+    });
+    return [...filtered].sort((a, b) => {
+      const rank = (st?: string) => {
+        const s = (st || "").toUpperCase();
+        if (s === "FAIL") return 0;
+        if (s === "PARTIAL") return 1;
+        return 2;
+      };
+      const rDiff = rank(a.status) - rank(b.status);
+      if (rDiff !== 0) return rDiff;
+      const sA = typeof a.score === "number" ? a.score : 1;
+      const sB = typeof b.score === "number" ? b.score : 1;
+      if (sA !== sB) return sA - sB;
+      return (a.sort_order ?? 0) - (b.sort_order ?? 0);
+    });
+  }, [triageCasesSource]);
+
   const activeIterations = useMemo(
-    () => caseDetail?.iterations ?? [],
-    [caseDetail]
+    () => displayCaseDetail?.iterations ?? [],
+    [displayCaseDetail]
   );
 
   const activeIteration = useMemo(() => {
@@ -879,8 +931,8 @@ export function EvalDashboard({
   }, [activeIterations, selectedIterRun]);
 
   const visibleTurns = useMemo(
-    () => activeIteration?.turns ?? caseDetail?.turns ?? [],
-    [activeIteration, caseDetail]
+    () => activeIteration?.turns ?? displayCaseDetail?.turns ?? [],
+    [activeIteration, displayCaseDetail]
   );
 
   const anyExpectationExpanded = useMemo(
@@ -904,8 +956,8 @@ export function EvalDashboard({
 
   const handleSaveCaseTurnExpectation = useCallback(
     async (turnNum: number) => {
-      if (!projectId || !resolvedSuiteId || !caseDetail || selectedJobId) return;
-      const baseTurns = caseDetail.turns || [];
+      if (!projectId || !resolvedSuiteId || !displayCaseDetail || selectedJobId) return;
+      const baseTurns = displayCaseDetail.turns || [];
       const targetTurn = baseTurns.find((t) => t.turn === turnNum);
       if (!targetTurn) return;
 
@@ -940,7 +992,7 @@ export function EvalDashboard({
               projectId
             )}/eval/suites/${encodeURIComponent(
               resolvedSuiteId
-            )}/cases/${encodeURIComponent(caseDetail.id)}`
+            )}/cases/${encodeURIComponent(displayCaseDetail.id)}`
           ),
           {
             method: "PATCH",
@@ -974,7 +1026,7 @@ export function EvalDashboard({
     [
       projectId,
       resolvedSuiteId,
-      caseDetail,
+      displayCaseDetail,
       selectedJobId,
       caseDraftExpectations,
       onRefresh,
@@ -1142,7 +1194,7 @@ export function EvalDashboard({
     (msg: ChatMessage, idx: number) => {
       if (msg.role !== "user") return null;
       const meta = caseTranscript.metaByMsgIndex[idx];
-      if (!meta || !caseDetail || !overview?.has_config) return null;
+      if (!meta || !displayCaseDetail || !overview?.has_config) return null;
       const { turnNumber } = meta;
       return (
         <button
@@ -1152,7 +1204,7 @@ export function EvalDashboard({
             setLogsModalOpen(true);
             onStartRun({
               suite_id: resolvedSuiteId,
-              case_ids: caseDetail.id,
+              case_ids: displayCaseDetail.id,
               turn: turnNumber,
             });
           }}
@@ -1167,7 +1219,7 @@ export function EvalDashboard({
     },
     [
       caseTranscript,
-      caseDetail,
+      displayCaseDetail,
       overview?.has_config,
       isEvalRunning,
       onStartRun,
@@ -1948,9 +2000,29 @@ export function EvalDashboard({
     [activeSuite?.name, activeEnv]
   );
 
-  const caseScoreRaw = caseDetail?.eval_review?.score;
+  const caseStatus = (
+    displayCaseDetail?.eval_review?.status ||
+    activeCaseSummary?.status ||
+    "PENDING"
+  ).toUpperCase();
+  const caseScoreRaw =
+    typeof displayCaseDetail?.eval_review?.score === "number"
+      ? displayCaseDetail.eval_review.score
+      : typeof activeCaseSummary?.score === "number"
+      ? activeCaseSummary.score
+      : undefined;
   const caseScorePct =
     typeof caseScoreRaw === "number" ? Math.round(caseScoreRaw * 100) : null;
+  const caseTurnCount =
+    displayCaseDetail?.turn_count ?? activeCaseSummary?.turn_count ?? 0;
+  const caseUpdatedAt =
+    displayCaseDetail?.updated_at ?? activeCaseSummary?.updated_at ?? null;
+  const caseRunsCount =
+    displayCaseDetail?.runs_count ?? activeCaseSummary?.runs_count ?? 0;
+  const caseRunPassCount =
+    displayCaseDetail?.run_pass_count ?? activeCaseSummary?.run_pass_count ?? 0;
+  const caseIsFlaky =
+    displayCaseDetail?.is_flaky ?? activeCaseSummary?.is_flaky ?? false;
 
   const triggerExportDownload = (type: "csv" | "xlsx") => {
     if (!projectId || !resolvedSuiteId) return;
@@ -1976,11 +2048,11 @@ export function EvalDashboard({
   };
 
   const triggerCaseExport = (format: "csv" | "md" | "json") => {
-    if (!caseDetail || !projectId || !resolvedSuiteId) return;
+    if (!displayCaseDetail || !projectId || !resolvedSuiteId) return;
     const effectiveJob =
-      selectedJobId || caseDetail.job_id || summary?.job_id || "";
+      selectedJobId || displayCaseDetail.job_id || summary?.job_id || "";
     const suiteSlug = sanitizeFilenamePart(resolvedSuiteId, "suite");
-    const caseSlug = sanitizeFilenamePart(caseDetail.id, "case");
+    const caseSlug = sanitizeFilenamePart(displayCaseDetail.id, "case");
     const iterSuffix =
       activeIteration && activeIterations.length > 1
         ? `_R${activeIteration.run_index}`
@@ -1989,7 +2061,7 @@ export function EvalDashboard({
     if (format === "csv") {
       const params = new URLSearchParams({
         env: activeEnv,
-        case_id: caseDetail.id,
+        case_id: displayCaseDetail.id,
       });
       if (effectiveJob) params.set("job_id", effectiveJob);
       const url = apiUrl(
@@ -2017,11 +2089,11 @@ export function EvalDashboard({
           ? activeIteration?.run_index ?? null
           : null,
       turns: visibleTurns,
-      evalReview: activeIteration?.eval_review ?? caseDetail.eval_review,
+      evalReview: activeIteration?.eval_review ?? displayCaseDetail.eval_review,
     };
 
     if (format === "md") {
-      const md = buildCaseTranscriptMarkdown(caseDetail, exportOptions);
+      const md = buildCaseTranscriptMarkdown(displayCaseDetail, exportOptions);
       triggerTextFileDownload(
         md,
         `${suiteSlug}_${caseSlug}${iterSuffix}_transcript.md`,
@@ -2030,7 +2102,7 @@ export function EvalDashboard({
       return;
     }
 
-    const json = buildCaseExportJson(caseDetail, exportOptions);
+    const json = buildCaseExportJson(displayCaseDetail, exportOptions);
     triggerTextFileDownload(
       json,
       `${suiteSlug}_${caseSlug}${iterSuffix}.json`,
@@ -2079,436 +2151,1069 @@ export function EvalDashboard({
       )}
 
       {/* WORKSPACE HERO & COMMAND BAR */}
-      <div className="flex flex-wrap items-center justify-between gap-4 border-b border-bea-border bg-bea-surface-subtle px-5 py-2 lg:flex-nowrap">
-        {/* Left: Mean Score + Combined Stats & Metadata Column */}
-        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-3.5 sm:flex-nowrap">
-          {/* Overall Eval Score Hero */}
-          <div className="shrink-0">
-            <div className="flex items-center gap-1.5 text-[10px] font-semibold tracking-wide text-bea-text-secondary uppercase">
-              <span>
-                {isMultiRunSummary
-                  ? `Mean Score (${runsRequested}x)`
-                  : "Overall Eval Score"}
-              </span>
-            </div>
-            <div className="mt-0.5 flex items-baseline gap-2">
-              <span
-                className={`text-xl leading-none font-extrabold tabular-nums ${getScoreToneClass(
-                  scorePct,
-                  evaluatedCases
-                )}`}
-              >
-                {evaluatedCases > 0 ? `${scorePct}%` : "—"}
-              </span>
-              {isMultiRunSummary &&
-              typeof summary?.stddev_score_pct === "number" ? (
-                <span
-                  title="Standard deviation across runs"
-                  className="font-mono text-xs font-medium text-bea-text-secondary tabular-nums"
-                >
-                  ±{summary.stddev_score_pct}%
-                </span>
-              ) : (
-                <span className="font-mono text-xs font-medium text-bea-text-secondary tabular-nums">
-                  {evaluatedCases > 0
-                    ? `${summary?.total_score ?? 0}/${evaluatedCases} pts`
-                    : `${totalCases} cases`}
-                </span>
-              )}
-            </div>
-            {evaluatedCases > 0 && (
-              <div className="mt-1 h-1 w-28 overflow-hidden rounded bg-bea-border">
-                <div
-                  className={`h-full rounded transition-all ${
-                    scorePct >= 80
-                      ? "bg-bea-emerald"
-                      : scorePct >= 50
-                      ? "bg-solar-orange"
-                      : "bg-solar-red"
-                  }`}
-                  style={{ width: `${Math.min(100, Math.max(0, scorePct))}%` }}
-                />
-              </div>
-            )}
-          </div>
-
-          <div className="hidden h-8 w-px shrink-0 bg-bea-border sm:block" />
-
-          {/* Combined Stats (PASS/PARTIAL/FAIL) & Suite/Endpoint Metadata Column */}
-          <div className="min-w-0 flex-1 space-y-0.5">
-            {/* Direct Color-Coded PASS / PARTIAL / FAIL Counters */}
-            <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5">
-              <span
-                title={`Pass: ${passCount}`}
-                className="inline-flex items-center gap-1.5 font-mono text-xs font-bold text-bea-teal tabular-nums"
-              >
-                <span className="size-2 shrink-0 rounded-full bg-bea-emerald" />
-                <span>{passCount} PASS</span>
-              </span>
-              <span
-                title={`Partial: ${partialCount}`}
-                className="inline-flex items-center gap-1.5 font-mono text-xs font-bold text-solar-orange tabular-nums"
-              >
-                <span className="size-2 shrink-0 rounded-full bg-solar-orange" />
-                <span>{partialCount} PARTIAL</span>
-              </span>
-              <span
-                title={`Fail: ${failCount}`}
-                className="inline-flex items-center gap-1.5 font-mono text-xs font-bold text-solar-red tabular-nums"
-              >
-                <span className="size-2 shrink-0 rounded-full bg-solar-red" />
-                <span>{failCount} FAIL</span>
-              </span>
-              <span
-                title={
-                  pendingCount > 0
-                    ? `${evaluatedCases} evaluated out of ${totalCases} total cases (${pendingCount} pending)`
-                    : `${evaluatedCases} of ${totalCases} cases evaluated`
-                }
-                className="font-mono text-xs text-bea-text-secondary tabular-nums"
-              >
-                · {evaluatedCases}/{totalCases} eval
-              </span>
-            </div>
-
-            {/* Quiet Suite, Timing & Endpoint Metadata (single compact line) */}
-            <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-bea-text-secondary">
-              <span
-                title={activeSuite?.name || "No Eval Suite"}
-                className="max-w-[260px] truncate text-xs font-semibold text-bea-text-strong"
-              >
-                {activeSuite?.name || "No Eval Suite"}
-              </span>
-              <span className="shrink-0">
-                ·{" "}
-                {isEvalRunning
-                  ? "Running eval..."
-                  : `Last eval ${formatRelativeTime(overview?.results_updated_at)}`}
-              </span>
-              {activeSuite?.endpoint ? (() => {
-                const epInfo = detectEndpointTarget(activeSuite.endpoint);
-                const suiteCfg = (overview?.config || {}) as Record<string, unknown>;
-                const epDisplayName = String(suiteCfg.display_name || "").trim();
-                const displayText = epDisplayName
-                  ? `${epInfo.label} · ${epDisplayName}`
-                  : epInfo.targetKind === "vertex_agent_engine" ||
-                      epInfo.targetKind === "gemini_enterprise"
-                    ? epInfo.label
-                    : activeSuite.endpoint;
-                return (
-                  <span
-                    title={[
-                      epInfo.label,
-                      epDisplayName || undefined,
-                      activeSuite.endpoint,
-                    ]
-                      .filter(Boolean)
-                      .join(" · ")}
-                    className="min-w-0 truncate font-mono"
-                  >
-                    · {displayText}
-                  </span>
-                );
-              })() : (
-                <span className="italic">· No endpoint configured</span>
-              )}
-              {activeRepoPath && (
-                <span
-                  title={activeRepoPath}
-                  className="hidden max-w-[220px] shrink-0 truncate font-mono 2xl:inline"
-                >
-                  · {activeBranch ? `${activeBranch}` : "no-git"} · {activeRepoPath}
-                </span>
-              )}
-            </div>
-          </div>
-        </div>
-
-        {/* Right: Toolbar (Refresh + History + Export Dropdown + Run Test Dropdown) */}
-        <div className="flex shrink-0 flex-wrap items-center gap-2 lg:flex-nowrap">
-          <button
-            type="button"
-            onClick={onRefresh}
-            disabled={loading}
-            title="Refresh eval overview & git status"
-            aria-label="Refresh"
-            className="btn btn-sm btn-icon btn-secondary"
-          >
-            <RefreshCw
-              className={`size-3.5 shrink-0 text-bea-text-secondary ${
-                loading ? "animate-spin" : ""
-              }`}
-              aria-hidden="true"
-            />
-          </button>
-
-          <button
-            type="button"
-            disabled={!projectId}
-            onClick={() => {
-              setSelectedHistoricalRun(null);
-              setHistoryTab("logs");
-              setLogsModalOpen(true);
-            }}
-            title="View Eval Logs, Run History & Compare Runs"
-            aria-label="Run History"
-            className="btn btn-sm btn-secondary"
-          >
-            <History className="size-3.5 shrink-0 text-bea-text-secondary" aria-hidden="true" />
-            <span>History</span>
-          </button>
-
-          {/* Consolidated Export / Import Dropdown */}
-          <div className="relative" ref={exportMenuRef}>
-            <button
-              type="button"
-              disabled={!projectId}
-              aria-haspopup="menu"
-              aria-expanded={exportMenuOpen}
-              onClick={() => {
-                const next = !exportMenuOpen;
-                closeAllMenus();
-                setExportMenuOpen(next);
-              }}
-              title="Export or import Excel / CSV"
-              aria-label="Export or import"
-              className={`btn btn-sm ${
-                exportMenuOpen ? "btn-primary" : "btn-secondary"
-              }`}
-            >
-              <Download
-                className={`size-3.5 shrink-0 ${
-                  exportMenuOpen ? "" : "text-bea-text-secondary"
-                }`}
-                aria-hidden="true"
-              />
-              <span>Export / Import</span>
-              <ChevronDown
-                className={`size-3.5 shrink-0 transition-transform ${
-                  exportMenuOpen ? "rotate-180" : "text-bea-text-secondary"
-                }`}
-                aria-hidden="true"
-              />
-            </button>
-
-            {exportMenuOpen && (
-              <div className="dropdown-menu absolute right-0 z-30 mt-1.5 w-64 p-1.5">
-                <button
-                  type="button"
-                  disabled={!resolvedSuiteId || !overview?.has_template_xlsx}
-                  onClick={() => {
-                    setExportMenuOpen(false);
-                    triggerExportDownload("xlsx");
-                  }}
-                  className="dropdown-item text-xs disabled:cursor-not-allowed disabled:opacity-45"
-                >
-                  <span className="inline-flex items-center gap-2">
-                    <FileSpreadsheet className="size-3.5 shrink-0 text-bea-teal" />
+      <div className="shrink-0 border-b border-bea-border bg-bea-surface-subtle px-5 py-2">
+        <div className="flex flex-wrap items-center justify-between gap-4 lg:flex-nowrap">
+          {!isCaseHeroActive ? (
+            <>
+              {/* Left: Suite Mean/Overall Score + Combined Stats & Metadata Column */}
+              <div className="flex min-w-0 flex-1 flex-wrap items-center gap-3.5 sm:flex-nowrap">
+                {/* Overall Eval Score Hero */}
+                <div className="shrink-0">
+                  <div className="flex items-center gap-1.5 text-[10px] font-semibold tracking-wide text-bea-text-secondary uppercase">
                     <span>
-                      Export as Excel (.xlsx)
-                      {selectedIterRun && isMultiRunSummary
-                        ? ` · R${selectedIterRun}`
-                        : ""}
-                    </span>
-                  </span>
-                </button>
-                <button
-                  type="button"
-                  disabled={!resolvedSuiteId}
-                  onClick={() => {
-                    setExportMenuOpen(false);
-                    triggerExportDownload("csv");
-                  }}
-                  className="dropdown-item text-xs disabled:cursor-not-allowed disabled:opacity-45"
-                >
-                  <span className="inline-flex items-center gap-2">
-                    <Download className="size-3.5 shrink-0 text-bea-text-secondary" />
-                    <span>
-                      Export as CSV (.csv)
-                      {selectedJobId || isMultiRunSummary ? " (All Runs)" : ""}
-                    </span>
-                  </span>
-                </button>
-                <div className="my-1 border-t border-bea-border" />
-                <button
-                  type="button"
-                  onClick={() => {
-                    setExportMenuOpen(false);
-                    onOpenImportXlsx();
-                  }}
-                  className="dropdown-item text-xs"
-                >
-                  <span className="inline-flex items-center gap-2">
-                    <FileSpreadsheet className="size-3.5 shrink-0 text-bea-emerald" />
-                    <span>Import Excel (.xlsx)...</span>
-                  </span>
-                </button>
-              </div>
-            )}
-          </div>
-
-          {/* Consolidated Run Test Dropdown (Arbitrary N Runs) */}
-          <div className="relative" ref={runMenuRef}>
-            <button
-              type="button"
-              disabled={!projectId}
-              aria-haspopup="menu"
-              aria-expanded={runMenuOpen}
-              onClick={() => {
-                const next = !runMenuOpen;
-                closeAllMenus();
-                setRunMenuOpen(next);
-              }}
-              title={
-                isEvalRunning
-                  ? "Eval running — view logs or cancel"
-                  : "Run Eval Tests (1x, 5x, 10x, or custom N)"
-              }
-              aria-label="Run Eval Tests"
-              className="btn btn-sm btn-primary"
-            >
-              <Play className="size-3.5 shrink-0" aria-hidden="true" />
-              <span>Run Evals</span>
-              {isEvalRunning && (
-                <span aria-hidden="true" className="size-1.5 shrink-0 animate-pulse rounded-full bg-white" />
-              )}
-              <ChevronDown
-                className={`size-3.5 shrink-0 transition-transform ${
-                  runMenuOpen ? "rotate-180" : ""
-                }`}
-                aria-hidden="true"
-              />
-            </button>
-
-            {runMenuOpen && (
-              <div
-                onClick={(e) => e.stopPropagation()}
-                className="dropdown-menu absolute right-0 z-30 mt-1.5 w-72 p-2"
-              >
-                {/* Arbitrary N-Run Selector */}
-                <div className="mb-2 space-y-1.5 rounded-lg border border-bea-border bg-bea-surface-subtle p-2">
-                  <div className="flex items-center justify-between text-[11px] font-semibold text-bea-text-secondary">
-                    <span className="inline-flex items-center gap-1.5">
-                      <FlaskConical className="size-3.5 shrink-0 text-bea-teal" aria-hidden="true" />
-                      <span>Repeat Runs (N)</span>
-                    </span>
-                    <span className="font-mono text-bea-text-strong">
-                      {suiteRunCount}x
+                      {isMultiRunSummary
+                        ? `Mean Score (${runsRequested}x)`
+                        : "Overall Eval Score"}
                     </span>
                   </div>
-                  <div className="flex items-center gap-1">
-                    {RUN_PRESETS.map((n) => (
-                      <button
-                        key={n}
-                        type="button"
-                        onClick={() => setSuiteRunCount(n)}
-                        className={`btn btn-sm flex-1 px-1.5 font-mono ${
-                          suiteRunCount === n ? "btn-primary" : "btn-secondary"
-                        }`}
+                  <div className="mt-0.5 flex items-baseline gap-2">
+                    <span
+                      className={`text-xl leading-none font-extrabold tabular-nums ${getScoreToneClass(
+                        scorePct,
+                        evaluatedCases
+                      )}`}
+                    >
+                      {evaluatedCases > 0 ? `${scorePct}%` : "—"}
+                    </span>
+                    {isMultiRunSummary &&
+                    typeof summary?.stddev_score_pct === "number" ? (
+                      <span
+                        title="Standard deviation across runs"
+                        className="font-mono text-xs font-medium text-bea-text-secondary tabular-nums"
                       >
-                        {n}x
-                      </button>
-                    ))}
-                    <input
-                      type="number"
-                      min={1}
-                      max={1000}
-                      value={suiteRunCount}
-                      aria-label="Custom run count"
-                      onChange={(e) => {
-                        const v = parseInt(e.target.value, 10);
-                        setSuiteRunCount(Number.isNaN(v) ? 1 : clampRunCount(v));
-                      }}
-                      className="input input-sm w-16 px-1.5 py-0.5 text-center font-mono text-[11px]"
-                    />
+                        ±{summary.stddev_score_pct}%
+                      </span>
+                    ) : (
+                      <span className="font-mono text-xs font-medium text-bea-text-secondary tabular-nums">
+                        {evaluatedCases > 0
+                          ? `${summary?.total_score ?? 0}/${evaluatedCases} pts`
+                          : `${totalCases} cases`}
+                      </span>
+                    )}
                   </div>
+                  {evaluatedCases > 0 && (
+                    <div className="mt-1 h-1 w-28 overflow-hidden rounded bg-bea-border">
+                      <div
+                        className={`h-full rounded transition-all ${
+                          scorePct >= 80
+                            ? "bg-bea-emerald"
+                            : scorePct >= 50
+                            ? "bg-solar-orange"
+                            : "bg-solar-red"
+                        }`}
+                        style={{
+                          width: `${Math.min(100, Math.max(0, scorePct))}%`,
+                        }}
+                      />
+                    </div>
+                  )}
                 </div>
 
+                <div className="hidden h-8 w-px shrink-0 bg-bea-border sm:block" />
+
+                {/* Combined Stats (PASS/PARTIAL/FAIL) & Suite/Endpoint Metadata Column */}
+                <div className="min-w-0 flex-1 space-y-0.5">
+                  {/* Direct Color-Coded PASS / PARTIAL / FAIL Counters */}
+                  <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5">
+                    <span
+                      title={`Pass: ${passCount}`}
+                      className="inline-flex items-center gap-1.5 font-mono text-xs font-bold text-bea-teal tabular-nums"
+                    >
+                      <span className="size-2 shrink-0 rounded-full bg-bea-emerald" />
+                      <span>{passCount} PASS</span>
+                    </span>
+                    <span
+                      title={`Partial: ${partialCount}`}
+                      className="inline-flex items-center gap-1.5 font-mono text-xs font-bold text-solar-orange tabular-nums"
+                    >
+                      <span className="size-2 shrink-0 rounded-full bg-solar-orange" />
+                      <span>{partialCount} PARTIAL</span>
+                    </span>
+                    <span
+                      title={`Fail: ${failCount}`}
+                      className="inline-flex items-center gap-1.5 font-mono text-xs font-bold text-solar-red tabular-nums"
+                    >
+                      <span className="size-2 shrink-0 rounded-full bg-solar-red" />
+                      <span>{failCount} FAIL</span>
+                    </span>
+                    <span
+                      title={
+                        pendingCount > 0
+                          ? `${evaluatedCases} evaluated out of ${totalCases} total cases (${pendingCount} pending)`
+                          : `${evaluatedCases} of ${totalCases} cases evaluated`
+                      }
+                      className="font-mono text-xs text-bea-text-secondary tabular-nums"
+                    >
+                      · {evaluatedCases}/{totalCases} eval
+                    </span>
+                  </div>
+
+                  {/* Quiet Suite, Timing & Endpoint Metadata (single compact line) */}
+                  <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-bea-text-secondary">
+                    <span
+                      title={activeSuite?.name || "No Eval Suite"}
+                      className="max-w-[260px] truncate text-xs font-semibold text-bea-text-strong"
+                    >
+                      {activeSuite?.name || "No Eval Suite"}
+                    </span>
+                    <span className="shrink-0">
+                      ·{" "}
+                      {isEvalRunning
+                        ? "Running eval..."
+                        : `Last eval ${formatRelativeTime(
+                            overview?.results_updated_at
+                          )}`}
+                    </span>
+                    {activeSuite?.endpoint ? (() => {
+                      const epInfo = detectEndpointTarget(activeSuite.endpoint);
+                      const suiteCfg = (overview?.config || {}) as Record<
+                        string,
+                        unknown
+                      >;
+                      const epDisplayName = String(
+                        suiteCfg.display_name || ""
+                      ).trim();
+                      const displayText = epDisplayName
+                        ? `${epInfo.label} · ${epDisplayName}`
+                        : epInfo.targetKind === "vertex_agent_engine" ||
+                            epInfo.targetKind === "gemini_enterprise"
+                          ? epInfo.label
+                          : activeSuite.endpoint;
+                      return (
+                        <span
+                          title={[
+                            epInfo.label,
+                            epDisplayName || undefined,
+                            activeSuite.endpoint,
+                          ]
+                            .filter(Boolean)
+                            .join(" · ")}
+                          className="min-w-0 truncate font-mono"
+                        >
+                          · {displayText}
+                        </span>
+                      );
+                    })() : (
+                      <span className="italic">· No endpoint configured</span>
+                    )}
+                    {activeRepoPath && (
+                      <span
+                        title={activeRepoPath}
+                        className="hidden max-w-[220px] shrink-0 truncate font-mono 2xl:inline"
+                      >
+                        · {activeBranch ? `${activeBranch}` : "no-git"} ·{" "}
+                        {activeRepoPath}
+                      </span>
+                    )}
+                  </div>
+                </div>
+              </div>
+
+              {/* Right: Suite Icon-Only Toolbar (Refresh + History + Export/Import + Run Evals) */}
+              <div className="flex shrink-0 flex-wrap items-center gap-1.5 lg:flex-nowrap">
                 <button
                   type="button"
-                  disabled={
-                    isEvalRunning ||
-                    !overview?.has_config ||
-                    !overview?.has_questions
-                  }
-                  onClick={() => {
-                    setRunMenuOpen(false);
-                    setHistoryTab("logs");
-                    setSelectedHistoricalRun(null);
-                    setLogsModalOpen(true);
-                    onStartRun({
-                      suite_id: resolvedSuiteId,
-                      runs: suiteRunCount,
-                    });
-                  }}
-                  className="dropdown-item text-xs disabled:cursor-not-allowed disabled:opacity-45"
+                  onClick={onRefresh}
+                  disabled={loading}
+                  title="Refresh eval overview & git status"
+                  aria-label="Refresh"
+                  className="btn btn-sm btn-icon btn-secondary"
                 >
-                  <span className="inline-flex items-center gap-2">
-                    <Play className="size-3.5 shrink-0 text-solar-red" />
-                    <span>
-                      Run All Tests
-                      {suiteRunCount > 1 ? ` (${suiteRunCount}x)` : ""}
-                    </span>
-                  </span>
-                  <span className="font-mono text-[11px] text-bea-text-secondary tabular-nums">
-                    {totalCases * suiteRunCount}
-                  </span>
+                  <RefreshCw
+                    className={`size-3.5 shrink-0 text-bea-text-secondary ${
+                      loading ? "animate-spin" : ""
+                    }`}
+                    aria-hidden="true"
+                  />
                 </button>
 
                 <button
                   type="button"
-                  disabled={
-                    isEvalRunning ||
-                    !overview?.has_config ||
-                    failingIds.length === 0
-                  }
+                  disabled={!projectId}
                   onClick={() => {
-                    setRunMenuOpen(false);
-                    setHistoryTab("logs");
                     setSelectedHistoricalRun(null);
+                    setHistoryTab("logs");
                     setLogsModalOpen(true);
-                    onStartRun({
-                      suite_id: resolvedSuiteId,
-                      case_ids: failingIds.join(","),
-                      runs: suiteRunCount,
-                    });
                   }}
-                  className="dropdown-item text-xs disabled:cursor-not-allowed disabled:opacity-45"
+                  title="View Eval Logs, Run History & Compare Runs"
+                  aria-label="Run History"
+                  className="btn btn-sm btn-icon btn-secondary"
                 >
-                  <span className="inline-flex items-center gap-2">
-                    <RotateCcw className="size-3.5 shrink-0 text-solar-orange" />
-                    <span>
-                      Run Failing Tests
-                      {suiteRunCount > 1 ? ` (${suiteRunCount}x)` : ""}
-                    </span>
-                  </span>
-                  <span className="font-mono text-[11px] text-bea-text-secondary tabular-nums">
-                    {failingIds.length}
-                  </span>
+                  <History
+                    className="size-3.5 shrink-0 text-bea-text-secondary"
+                    aria-hidden="true"
+                  />
                 </button>
 
-                {isEvalRunning && activeJobId && (
-                  <>
-                    <div className="my-1 border-t border-bea-border" />
+                {/* Consolidated Export / Import Dropdown (icon-only + chevron) */}
+                <div className="relative" ref={exportMenuRef}>
+                  <button
+                    type="button"
+                    disabled={!projectId}
+                    aria-haspopup="menu"
+                    aria-expanded={exportMenuOpen}
+                    onClick={() => {
+                      const next = !exportMenuOpen;
+                      closeAllMenus();
+                      setExportMenuOpen(next);
+                    }}
+                    title="Export or import Excel / CSV"
+                    aria-label="Export or import"
+                    className={`btn btn-sm gap-1 px-2 ${
+                      exportMenuOpen ? "btn-primary" : "btn-secondary"
+                    }`}
+                  >
+                    <Download
+                      className={`size-3.5 shrink-0 ${
+                        exportMenuOpen ? "" : "text-bea-text-secondary"
+                      }`}
+                      aria-hidden="true"
+                    />
+                    <ChevronDown
+                      className={`size-3 shrink-0 transition-transform ${
+                        exportMenuOpen
+                          ? "rotate-180"
+                          : "text-bea-text-secondary"
+                      }`}
+                      aria-hidden="true"
+                    />
+                  </button>
+
+                  {exportMenuOpen && (
+                    <div className="dropdown-menu absolute right-0 z-30 mt-1.5 w-64 p-1.5">
+                      <button
+                        type="button"
+                        disabled={!resolvedSuiteId || !overview?.has_template_xlsx}
+                        onClick={() => {
+                          setExportMenuOpen(false);
+                          triggerExportDownload("xlsx");
+                        }}
+                        className="dropdown-item text-xs disabled:cursor-not-allowed disabled:opacity-45"
+                      >
+                        <span className="inline-flex items-center gap-2">
+                          <FileSpreadsheet className="size-3.5 shrink-0 text-bea-teal" />
+                          <span>
+                            Export as Excel (.xlsx)
+                            {selectedIterRun && isMultiRunSummary
+                              ? ` · R${selectedIterRun}`
+                              : ""}
+                          </span>
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={!resolvedSuiteId}
+                        onClick={() => {
+                          setExportMenuOpen(false);
+                          triggerExportDownload("csv");
+                        }}
+                        className="dropdown-item text-xs disabled:cursor-not-allowed disabled:opacity-45"
+                      >
+                        <span className="inline-flex items-center gap-2">
+                          <Download className="size-3.5 shrink-0 text-bea-text-secondary" />
+                          <span>
+                            Export as CSV (.csv)
+                            {selectedJobId || isMultiRunSummary
+                              ? " (All Runs)"
+                              : ""}
+                          </span>
+                        </span>
+                      </button>
+                      <div className="my-1 border-t border-bea-border" />
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setExportMenuOpen(false);
+                          onOpenImportXlsx();
+                        }}
+                        className="dropdown-item text-xs"
+                      >
+                        <span className="inline-flex items-center gap-2">
+                          <FileSpreadsheet className="size-3.5 shrink-0 text-bea-emerald" />
+                          <span>Import Excel (.xlsx)...</span>
+                        </span>
+                      </button>
+                    </div>
+                  )}
+                </div>
+
+                {/* Consolidated Run Test Dropdown (icon-only + status dot + chevron) */}
+                <div className="relative" ref={runMenuRef}>
+                  <button
+                    type="button"
+                    disabled={!projectId}
+                    aria-haspopup="menu"
+                    aria-expanded={runMenuOpen}
+                    onClick={() => {
+                      const next = !runMenuOpen;
+                      closeAllMenus();
+                      setRunMenuOpen(next);
+                    }}
+                    title={
+                      isEvalRunning
+                        ? "Eval running — view logs or cancel"
+                        : "Run Eval Tests (1x, 5x, 10x, or custom N)"
+                    }
+                    aria-label="Run Eval Tests"
+                    className="btn btn-sm btn-primary gap-1 px-2"
+                  >
+                    <Play className="size-3.5 shrink-0" aria-hidden="true" />
+                    {isEvalRunning && (
+                      <span
+                        aria-hidden="true"
+                        className="size-1.5 shrink-0 animate-pulse rounded-full bg-white"
+                      />
+                    )}
+                    <ChevronDown
+                      className={`size-3 shrink-0 transition-transform ${
+                        runMenuOpen ? "rotate-180" : ""
+                      }`}
+                      aria-hidden="true"
+                    />
+                  </button>
+
+                  {runMenuOpen && (
+                    <div
+                      onClick={(e) => e.stopPropagation()}
+                      className="dropdown-menu absolute right-0 z-30 mt-1.5 w-72 p-2"
+                    >
+                      {/* Arbitrary N-Run Selector */}
+                      <div className="mb-2 space-y-1.5 rounded-lg border border-bea-border bg-bea-surface-subtle p-2">
+                        <div className="flex items-center justify-between text-[11px] font-semibold text-bea-text-secondary">
+                          <span className="inline-flex items-center gap-1.5">
+                            <FlaskConical
+                              className="size-3.5 shrink-0 text-bea-teal"
+                              aria-hidden="true"
+                            />
+                            <span>Repeat Runs (N)</span>
+                          </span>
+                          <span className="font-mono text-bea-text-strong">
+                            {suiteRunCount}x
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-1">
+                          {RUN_PRESETS.map((n) => (
+                            <button
+                              key={n}
+                              type="button"
+                              onClick={() => setSuiteRunCount(n)}
+                              className={`btn btn-sm flex-1 px-1.5 font-mono ${
+                                suiteRunCount === n
+                                  ? "btn-primary"
+                                  : "btn-secondary"
+                              }`}
+                            >
+                              {n}x
+                            </button>
+                          ))}
+                          <input
+                            type="number"
+                            min={1}
+                            max={1000}
+                            value={suiteRunCount}
+                            aria-label="Custom run count"
+                            onChange={(e) => {
+                              const v = parseInt(e.target.value, 10);
+                              setSuiteRunCount(
+                                Number.isNaN(v) ? 1 : clampRunCount(v)
+                              );
+                            }}
+                            className="input input-sm w-16 px-1.5 py-0.5 text-center font-mono text-[11px]"
+                          />
+                        </div>
+                      </div>
+
+                      <button
+                        type="button"
+                        disabled={
+                          isEvalRunning ||
+                          !overview?.has_config ||
+                          !overview?.has_questions
+                        }
+                        onClick={() => {
+                          setRunMenuOpen(false);
+                          setHistoryTab("logs");
+                          setSelectedHistoricalRun(null);
+                          setLogsModalOpen(true);
+                          onStartRun({
+                            suite_id: resolvedSuiteId,
+                            runs: suiteRunCount,
+                          });
+                        }}
+                        className="dropdown-item text-xs disabled:cursor-not-allowed disabled:opacity-45"
+                      >
+                        <span className="inline-flex items-center gap-2">
+                          <Play className="size-3.5 shrink-0 text-solar-red" />
+                          <span>
+                            Run All Tests
+                            {suiteRunCount > 1 ? ` (${suiteRunCount}x)` : ""}
+                          </span>
+                        </span>
+                        <span className="font-mono text-[11px] text-bea-text-secondary tabular-nums">
+                          {totalCases * suiteRunCount}
+                        </span>
+                      </button>
+
+                      <button
+                        type="button"
+                        disabled={
+                          isEvalRunning ||
+                          !overview?.has_config ||
+                          failingIds.length === 0
+                        }
+                        onClick={() => {
+                          setRunMenuOpen(false);
+                          setHistoryTab("logs");
+                          setSelectedHistoricalRun(null);
+                          setLogsModalOpen(true);
+                          onStartRun({
+                            suite_id: resolvedSuiteId,
+                            case_ids: failingIds.join(","),
+                            runs: suiteRunCount,
+                          });
+                        }}
+                        className="dropdown-item text-xs disabled:cursor-not-allowed disabled:opacity-45"
+                      >
+                        <span className="inline-flex items-center gap-2">
+                          <RotateCcw className="size-3.5 shrink-0 text-solar-orange" />
+                          <span>
+                            Run Failing Tests
+                            {suiteRunCount > 1 ? ` (${suiteRunCount}x)` : ""}
+                          </span>
+                        </span>
+                        <span className="font-mono text-[11px] text-bea-text-secondary tabular-nums">
+                          {failingIds.length}
+                        </span>
+                      </button>
+
+                      {isEvalRunning && activeJobId && (
+                        <>
+                          <div className="my-1 border-t border-bea-border" />
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setRunMenuOpen(false);
+                              onCancelRun?.(activeJobId);
+                            }}
+                            className="dropdown-item text-xs text-solar-red"
+                          >
+                            <span className="inline-flex items-center gap-2">
+                              <Square className="size-3.5 shrink-0" />
+                              <span>Cancel Active Eval Run</span>
+                            </span>
+                          </button>
+                        </>
+                      )}
+                    </div>
+                  )}
+                </div>
+              </div>
+            </>
+          ) : (
+            <>
+              {/* Morphed Case Hero Left: <- Suite chip + Case Score + Case ID & Metadata */}
+              <div className="flex min-w-0 flex-1 flex-wrap items-center gap-3 sm:flex-nowrap">
+                <button
+                  type="button"
+                  onClick={() => {
+                    closeAllMenus();
+                    setSelectedCaseId("");
+                  }}
+                  title="Return to Suite Triage Overview"
+                  aria-label="Back to Suite Overview"
+                  className="inline-flex h-7 shrink-0 items-center gap-1 rounded border border-bea-border bg-bea-card px-2 text-[11px] font-semibold text-bea-text-secondary transition hover:border-solar-red/50 hover:text-bea-text-strong"
+                >
+                  <ArrowLeft className="size-3 shrink-0" aria-hidden="true" />
+                  <span>Suite</span>
+                </button>
+
+                {/* Case Score Hero */}
+                <div className="shrink-0">
+                  <div className="flex items-center gap-1.5 text-[10px] font-semibold tracking-wide text-bea-text-secondary uppercase">
+                    <span
+                      className={`size-1.5 shrink-0 rounded-full ${getStatusDotClass(
+                        caseStatus
+                      )}`}
+                    />
+                    <span>
+                      {caseRunsCount > 1
+                        ? `Case Mean (${caseRunsCount}x)`
+                        : "Case Score"}
+                    </span>
+                  </div>
+                  <div className="mt-0.5 flex items-baseline gap-1.5">
+                    <span
+                      className={`text-xl leading-none font-extrabold tabular-nums ${getCaseScoreToneClass(
+                        caseScoreRaw,
+                        caseStatus
+                      )}`}
+                    >
+                      {caseScorePct !== null ? `${caseScorePct}%` : "—"}
+                    </span>
+                    {typeof caseScoreRaw === "number" && (
+                      <span className="font-mono text-xs font-medium text-bea-text-secondary tabular-nums">
+                        ({caseScoreRaw}/1.0)
+                      </span>
+                    )}
+                  </div>
+                  {caseScorePct !== null && (
+                    <div className="mt-1 h-1 w-24 overflow-hidden rounded bg-bea-border">
+                      <div
+                        className={`h-full rounded transition-all ${
+                          caseStatus === "PASS"
+                            ? "bg-bea-emerald"
+                            : caseStatus === "PARTIAL"
+                            ? "bg-solar-orange"
+                            : caseStatus === "FAIL"
+                            ? "bg-solar-red"
+                            : "bg-bea-border-strong"
+                        }`}
+                        style={{
+                          width: `${Math.min(100, Math.max(0, caseScorePct))}%`,
+                        }}
+                      />
+                    </div>
+                  )}
+                </div>
+
+                <div className="hidden h-8 w-px shrink-0 bg-bea-border sm:block" />
+
+                {/* Case ID, Status, Multi-run Info & Suite/Env Metadata */}
+                <div className="min-w-0 flex-1 space-y-0.5">
+                  <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                    <span className="font-mono text-sm font-bold text-bea-text-strong">
+                      {selectedCaseId}
+                    </span>
+                    <span
+                      className={`tag py-0 text-[10px] ${
+                        caseStatus === "PASS"
+                          ? "tag-success"
+                          : caseStatus === "PARTIAL"
+                          ? "tag-warning"
+                          : caseStatus === "FAIL"
+                          ? "tag-danger"
+                          : "tag-neutral"
+                      }`}
+                    >
+                      {caseStatus}
+                    </span>
+                    {caseRunsCount > 1 && (
+                      <span className="font-mono text-[11px] font-semibold text-bea-text-secondary tabular-nums">
+                        {caseRunPassCount}/{caseRunsCount} pass
+                      </span>
+                    )}
+                    {caseIsFlaky && (
+                      <span className="tag tag-warning py-0 text-[10px]">
+                        Flaky
+                      </span>
+                    )}
+                    {selectedJobId && (
+                      <span className="tag tag-neutral py-0 text-[10px]">
+                        Archived snapshot
+                      </span>
+                    )}
+                    {displayCaseDetail?.tags?.slice(0, 3).map((tag) => (
+                      <span
+                        key={tag}
+                        className="tag tag-neutral py-0 text-[10px] font-normal"
+                      >
+                        {tag}
+                      </span>
+                    ))}
+                  </div>
+
+                  <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-bea-text-secondary">
+                    {activeSuite?.name && (
+                      <span
+                        title={activeSuite.name}
+                        className="max-w-[200px] truncate font-medium text-bea-text-primary"
+                      >
+                        {activeSuite.name}
+                      </span>
+                    )}
+                    <span className="font-mono uppercase">
+                      {activeSuite?.name ? `· ${activeEnv}` : activeEnv}
+                    </span>
+                    <span>
+                      · {caseTurnCount}{" "}
+                      {caseTurnCount === 1 ? "turn" : "turns"}
+                    </span>
+                    {caseUpdatedAt && (
+                      <span>· Updated {formatRelativeTime(caseUpdatedAt)}</span>
+                    )}
+                  </div>
+                </div>
+              </div>
+
+              {/* Morphed Case Hero Right: Icon-Only Case Toolbar */}
+              <div className="flex shrink-0 flex-wrap items-center gap-1.5 lg:flex-nowrap">
+                <button
+                  type="button"
+                  onClick={onRefresh}
+                  disabled={loading}
+                  title="Refresh eval overview & git status"
+                  aria-label="Refresh"
+                  className="btn btn-sm btn-icon btn-secondary"
+                >
+                  <RefreshCw
+                    className={`size-3.5 shrink-0 text-bea-text-secondary ${
+                      loading ? "animate-spin" : ""
+                    }`}
+                    aria-hidden="true"
+                  />
+                </button>
+
+                <button
+                  type="button"
+                  disabled={!displayCaseDetail}
+                  onClick={toggleAllExpectations}
+                  title={
+                    anyExpectationExpanded
+                      ? "Collapse all turn expectations"
+                      : "Expand all turn expectations"
+                  }
+                  aria-label={
+                    anyExpectationExpanded
+                      ? "Collapse all expectations"
+                      : "Expand all expectations"
+                  }
+                  aria-pressed={anyExpectationExpanded}
+                  className={`btn btn-sm btn-icon ${
+                    anyExpectationExpanded ? "btn-primary" : "btn-secondary"
+                  }`}
+                >
+                  {anyExpectationExpanded ? (
+                    <FoldVertical className="size-3.5 shrink-0" aria-hidden="true" />
+                  ) : (
+                    <UnfoldVertical
+                      className="size-3.5 shrink-0 text-bea-text-secondary"
+                      aria-hidden="true"
+                    />
+                  )}
+                </button>
+
+                <button
+                  type="button"
+                  disabled={!displayCaseDetail}
+                  onClick={() => {
+                    closeAllMenus();
+                    setCaseEditorMode("edit");
+                    setCaseEditorOpen(true);
+                  }}
+                  title={`Edit ${selectedCaseId} (prompts, attachments, assertions)`}
+                  aria-label="Edit Case"
+                  className="btn btn-sm btn-icon btn-secondary"
+                >
+                  <Pencil
+                    className="size-3.5 shrink-0 text-bea-text-secondary"
+                    aria-hidden="true"
+                  />
+                </button>
+
+                <button
+                  type="button"
+                  disabled={!displayCaseDetail}
+                  onClick={() => {
+                    closeAllMenus();
+                    setCaseHistoryModalOpen(true);
+                  }}
+                  title={`Eval History for ${selectedCaseId}`}
+                  aria-label="Case Eval History"
+                  className="btn btn-sm btn-icon btn-secondary"
+                >
+                  <History
+                    className="size-3.5 shrink-0 text-bea-text-secondary"
+                    aria-hidden="true"
+                  />
+                </button>
+
+                {/* Case Export Dropdown (icon-only + chevron) */}
+                <div className="relative" ref={detailExportMenuRef}>
+                  <button
+                    type="button"
+                    disabled={!displayCaseDetail}
+                    aria-haspopup="menu"
+                    aria-expanded={detailExportMenuOpen}
+                    onClick={() => {
+                      const next = !detailExportMenuOpen;
+                      closeAllMenus();
+                      setDetailExportMenuOpen(next);
+                    }}
+                    title={`Export ${selectedCaseId} (CSV, Markdown, JSON)`}
+                    aria-label="Export Case"
+                    className={`btn btn-sm gap-1 px-2 ${
+                      detailExportMenuOpen ? "btn-primary" : "btn-secondary"
+                    }`}
+                  >
+                    <Download
+                      className={`size-3.5 shrink-0 ${
+                        detailExportMenuOpen ? "" : "text-bea-text-secondary"
+                      }`}
+                      aria-hidden="true"
+                    />
+                    <ChevronDown
+                      className={`size-3 shrink-0 transition-transform ${
+                        detailExportMenuOpen
+                          ? "rotate-180"
+                          : "text-bea-text-secondary"
+                      }`}
+                      aria-hidden="true"
+                    />
+                  </button>
+
+                  {detailExportMenuOpen && displayCaseDetail && (
+                    <div className="dropdown-menu absolute right-0 z-30 mt-1.5 w-60 p-1.5">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setDetailExportMenuOpen(false);
+                          triggerCaseExport("csv");
+                        }}
+                        className="dropdown-item text-xs"
+                      >
+                        <span className="inline-flex items-center gap-2">
+                          <FileSpreadsheet className="size-3.5 shrink-0 text-bea-teal" />
+                          <span>Export Case CSV (.csv)</span>
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setDetailExportMenuOpen(false);
+                          triggerCaseExport("md");
+                        }}
+                        className="dropdown-item text-xs"
+                      >
+                        <span className="inline-flex items-center gap-2">
+                          <FileCode2 className="size-3.5 shrink-0 text-bea-blue" />
+                          <span>
+                            Export Transcript (.md)
+                            {activeIteration && activeIterations.length > 1
+                              ? ` · R${activeIteration.run_index}`
+                              : ""}
+                          </span>
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setDetailExportMenuOpen(false);
+                          triggerCaseExport("json");
+                        }}
+                        className="dropdown-item text-xs"
+                      >
+                        <span className="inline-flex items-center gap-2">
+                          <FileJson className="size-3.5 shrink-0 text-solar-orange" />
+                          <span>
+                            Export Case JSON (.json)
+                            {activeIteration && activeIterations.length > 1
+                              ? ` · R${activeIteration.run_index}`
+                              : ""}
+                          </span>
+                        </span>
+                      </button>
+                    </div>
+                  )}
+                </div>
+
+                {/* Run Case Dropdown (icon-only + running dot + chevron) */}
+                {overview?.has_config && (
+                  <div className="relative" ref={detailRunMenuRef}>
                     <button
                       type="button"
+                      disabled={isEvalRunning || !displayCaseDetail}
+                      aria-haspopup="menu"
+                      aria-expanded={detailRunMenuOpen}
                       onClick={() => {
-                        setRunMenuOpen(false);
-                        onCancelRun?.(activeJobId);
+                        const next = !detailRunMenuOpen;
+                        closeAllMenus();
+                        setDetailRunMenuOpen(next);
                       }}
-                      className="dropdown-item text-xs text-solar-red"
+                      title={`Run ${selectedCaseId} (1x, 5x, 10x, or custom N)`}
+                      aria-label="Run Case"
+                      className="btn btn-sm btn-primary gap-1 px-2"
                     >
-                      <span className="inline-flex items-center gap-2">
-                        <Square className="size-3.5 shrink-0" />
-                        <span>Cancel Active Eval Run</span>
-                      </span>
+                      <Play className="size-3.5 shrink-0" aria-hidden="true" />
+                      {isEvalRunning && (
+                        <span
+                          aria-hidden="true"
+                          className="size-1.5 shrink-0 animate-pulse rounded-full bg-white"
+                        />
+                      )}
+                      <ChevronDown
+                        className={`size-3 shrink-0 transition-transform ${
+                          detailRunMenuOpen ? "rotate-180" : ""
+                        }`}
+                        aria-hidden="true"
+                      />
                     </button>
-                  </>
+
+                    {detailRunMenuOpen && displayCaseDetail && (
+                      <div
+                        onClick={(e) => e.stopPropagation()}
+                        className="dropdown-menu absolute right-0 z-30 mt-1.5 w-72 p-2"
+                      >
+                        <div className="mb-2 space-y-1.5 rounded-lg border border-bea-border bg-bea-surface-subtle p-2">
+                          <div className="flex items-center justify-between text-[11px] font-semibold text-bea-text-secondary">
+                            <span className="inline-flex items-center gap-1.5">
+                              <FlaskConical
+                                className="size-3.5 shrink-0 text-bea-teal"
+                                aria-hidden="true"
+                              />
+                              <span>Repeat Runs (N)</span>
+                            </span>
+                            <span className="font-mono text-bea-text-strong">
+                              {caseRunCount}x
+                            </span>
+                          </div>
+                          <div className="flex items-center gap-1">
+                            {RUN_PRESETS.map((n) => (
+                              <button
+                                key={n}
+                                type="button"
+                                onClick={() => setCaseRunCount(n)}
+                                className={`btn btn-sm flex-1 px-1.5 font-mono ${
+                                  caseRunCount === n
+                                    ? "btn-primary"
+                                    : "btn-secondary"
+                                }`}
+                              >
+                                {n}x
+                              </button>
+                            ))}
+                            <input
+                              type="number"
+                              min={1}
+                              max={1000}
+                              value={caseRunCount}
+                              aria-label="Custom case run count"
+                              onChange={(e) => {
+                                const v = parseInt(e.target.value, 10);
+                                setCaseRunCount(
+                                  Number.isNaN(v) ? 1 : clampRunCount(v)
+                                );
+                              }}
+                              className="input input-sm w-16 px-1.5 py-0.5 text-center font-mono text-[11px]"
+                            />
+                          </div>
+                        </div>
+
+                        <button
+                          type="button"
+                          disabled={isEvalRunning}
+                          onClick={() => {
+                            setDetailRunMenuOpen(false);
+                            setSelectedHistoricalRun(null);
+                            setHistoryTab("logs");
+                            setLogsModalOpen(true);
+                            onStartRun({
+                              suite_id: resolvedSuiteId,
+                              case_ids: displayCaseDetail.id,
+                              runs: caseRunCount,
+                            });
+                          }}
+                          className="dropdown-item text-xs"
+                        >
+                          <span className="inline-flex items-center gap-2">
+                            <Play className="size-3.5 shrink-0 text-solar-red" />
+                            <span>
+                              Run {displayCaseDetail.id}
+                              {caseRunCount > 1 ? ` (${caseRunCount}x)` : ""}
+                            </span>
+                          </span>
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {/* Consolidated Ask[Project] Dropdown (icon-only + chevron) */}
+                <div className="relative" ref={detailAgyMenuRef}>
+                  <button
+                    type="button"
+                    disabled={!displayCaseDetail}
+                    aria-haspopup="menu"
+                    aria-expanded={detailAgyMenuOpen}
+                    onClick={() => {
+                      const next = !detailAgyMenuOpen;
+                      closeAllMenus();
+                      setDetailAgyMenuOpen(next);
+                    }}
+                    title={`Ask${projectName} — Diagnose or Fix ${selectedCaseId}`}
+                    aria-label={`Ask${projectName}`}
+                    className="btn btn-sm btn-solar gap-1 px-2"
+                  >
+                    <Sparkles className="size-3.5 shrink-0" aria-hidden="true" />
+                    <ChevronDown
+                      className={`size-3 shrink-0 transition-transform ${
+                        detailAgyMenuOpen ? "rotate-180" : ""
+                      }`}
+                      aria-hidden="true"
+                    />
+                  </button>
+
+                  {detailAgyMenuOpen && displayCaseDetail && (
+                    <div className="dropdown-menu absolute right-0 z-30 mt-1.5 w-60 p-1.5">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setDetailAgyMenuOpen(false);
+                          onDiagnoseCase(
+                            buildPromptForCase(displayCaseDetail, false),
+                            false
+                          );
+                        }}
+                        className="dropdown-item text-xs"
+                      >
+                        <span className="inline-flex items-center gap-2">
+                          <Sparkles className="size-3.5 shrink-0 text-bea-blue" />
+                          <span>Diagnose (Read-only)</span>
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setDetailAgyMenuOpen(false);
+                          onDiagnoseCase(
+                            buildPromptForCase(displayCaseDetail, true),
+                            true
+                          );
+                        }}
+                        className="dropdown-item text-xs"
+                      >
+                        <span className="inline-flex items-center gap-2">
+                          <Wrench className="size-3.5 shrink-0 text-solar-red" />
+                          <span>Fix with Ask{projectName}</span>
+                        </span>
+                      </button>
+                    </div>
+                  )}
+                </div>
+              </div>
+            </>
+          )}
+        </div>
+
+        {/* Morphed Case Hero Row 2: Iteration Tabs (R1/R2/...) & Clamped Judge Summary */}
+        {isCaseHeroActive &&
+          displayCaseDetail &&
+          (activeIterations.length > 1 ||
+            displayCaseDetail.eval_review?.comment ||
+            activeIteration?.eval_review?.comment) &&
+          (() => {
+            const activeComment = activeIteration?.eval_review?.comment || "";
+            const overallComment = displayCaseDetail.eval_review?.comment || "";
+            const totalCommentLen =
+              (activeIterations.length > 1 ? activeComment.length : 0) +
+              overallComment.length;
+            const canToggleComment = totalCommentLen > 160;
+            return (
+              <div className="mt-2 space-y-1.5 border-t border-bea-border/70 pt-2">
+                {activeIterations.length > 1 && (
+                  <div>
+                    <div
+                      role="tablist"
+                      aria-label="Case iterations"
+                      className="tabs-list gap-1"
+                    >
+                      {activeIterations.map((it) => {
+                        const itStatus = (
+                          it.eval_review?.status || "PENDING"
+                        ).toUpperCase();
+                        const isCurrent =
+                          (activeIteration?.run_index ?? 1) === it.run_index;
+                        return (
+                          <button
+                            key={it.run_index}
+                            type="button"
+                            role="tab"
+                            aria-selected={isCurrent}
+                            onClick={() => setSelectedIterRun(it.run_index)}
+                            title={`Run #${it.run_index}: ${itStatus}${
+                              typeof it.eval_review?.score === "number"
+                                ? ` (${it.eval_review.score})`
+                                : ""
+                            }`}
+                            className="tab-item px-2.5 py-1 font-mono text-xs"
+                          >
+                            <span
+                              className={`size-1.5 shrink-0 rounded-full ${getStatusDotClass(
+                                itStatus
+                              )}`}
+                            />
+                            <span>R{it.run_index}</span>
+                            {typeof it.eval_review?.score === "number" && (
+                              <span className="text-[11px] opacity-75">
+                                {it.eval_review.score}
+                              </span>
+                            )}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                {(activeComment || overallComment) && (
+                  <div className="flex items-start justify-between gap-2 text-xs leading-snug text-bea-text-primary">
+                    <div
+                      className={`min-w-0 flex-1 space-y-0.5 ${
+                        judgeSummaryExpanded ? "" : "line-clamp-2"
+                      }`}
+                    >
+                      {activeIterations.length > 1 && activeIteration ? (
+                        <>
+                          {activeComment && (
+                            <p>
+                              <span className="font-semibold text-bea-text-strong">
+                                Run #{activeIteration.run_index} Judge (
+                                {activeIteration.eval_review?.status || "PENDING"}
+                                {typeof activeIteration.eval_review?.score ===
+                                "number"
+                                  ? ` · ${activeIteration.eval_review.score}`
+                                  : ""}
+                                ):{" "}
+                              </span>
+                              {activeComment}
+                            </p>
+                          )}
+                          {overallComment &&
+                            overallComment !== activeComment && (
+                              <p className="text-bea-text-secondary">
+                                <span className="font-semibold text-bea-text-strong">
+                                  Overall Summary:{" "}
+                                </span>
+                                {overallComment}
+                              </p>
+                            )}
+                        </>
+                      ) : (
+                        overallComment && (
+                          <p>
+                            <span className="font-semibold text-bea-text-strong">
+                              Judge Summary:{" "}
+                            </span>
+                            {overallComment}
+                          </p>
+                        )
+                      )}
+                    </div>
+                    {canToggleComment && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setJudgeSummaryExpanded((prev) => !prev)
+                        }
+                        className="shrink-0 cursor-pointer text-[11px] font-semibold text-solar-red hover:underline"
+                      >
+                        {judgeSummaryExpanded ? "Show less" : "Show more"}
+                      </button>
+                    )}
+                  </div>
                 )}
               </div>
-            )}
-          </div>
-        </div>
+            );
+          })()}
       </div>
 
       {/* MODE TAB STRIP: Cases vs Interactive Playground */}
@@ -2561,10 +3266,15 @@ export function EvalDashboard({
               Chat live, edit expectations on the left (or via the floating button),
               run Judge, and save directly as an Eval case.
             </span>
-          ) : (
+          ) : selectedCaseId ? (
             <span>
               Hover any response to open its floating expectation button, or use
               Fold/Unfold.
+            </span>
+          ) : (
+            <span>
+              Select a case from the sidebar or Needs Attention list to inspect its
+              transcript.
             </span>
           )}
         </div>
@@ -2868,7 +3578,17 @@ export function EvalDashboard({
                         <button
                           key={c.id}
                           type="button"
-                          onClick={() => setSelectedCaseId(c.id)}
+                          aria-pressed={isSelected}
+                          title={
+                            isSelected
+                              ? `Click to deselect ${c.id} and return to Suite Overview`
+                              : `Inspect ${c.id}`
+                          }
+                          onClick={() =>
+                            setSelectedCaseId((prev) =>
+                              prev === c.id ? "" : c.id
+                            )
+                          }
                           className={`flex w-full cursor-pointer flex-col gap-1.5 rounded-xl border p-3 text-left transition ${
                             isSelected
                               ? "border-solar-red border-l-4 bg-bea-card shadow-xs"
@@ -3016,525 +3736,631 @@ export function EvalDashboard({
                 )}
               </div>
             </div>
-          ) : detailLoading && !caseDetail ? (
-            <div className="flex-1 overflow-y-auto p-5">
-              <div className="py-16 text-center text-xs text-bea-text-secondary">
-                Loading case detail...
-              </div>
-            </div>
-          ) : detailError ? (
-            <div className="flex-1 overflow-y-auto p-5">
-              <div className="alert alert-danger mx-auto max-w-2xl text-xs">
-                <AlertTriangle className="mt-0.5 size-4 shrink-0" />
-                <span>{detailError}</span>
-              </div>
-            </div>
-          ) : !caseDetail ? (
-            <div className="flex-1 overflow-y-auto p-5">
-              <div className="py-16 text-center text-xs text-bea-text-secondary">
-                Select an eval case from the left sidebar to inspect the conversation.
-              </div>
-            </div>
-          ) : (
-            <>
-              {/* Docked Lightweight Case Header Bar */}
-              <div className="shrink-0 border-b border-bea-border bg-bea-card px-5 py-2.5">
-                <div className="flex flex-wrap items-center justify-between gap-3">
-                  {/* Left: Score Hero + Case ID & Metadata */}
-                  <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2.5">
-                    <div className="flex items-center gap-2">
-                      <span
-                        title={`Status: ${caseDetail.eval_review?.status || "PENDING"}`}
-                        className={`size-2.5 shrink-0 rounded-full ${getStatusDotClass(
-                          caseDetail.eval_review?.status
-                        )}`}
-                      />
-                      <div className="flex items-baseline gap-1.5">
-                        <span
-                          className={`text-xl leading-none font-extrabold tabular-nums ${getCaseScoreToneClass(
-                            caseScoreRaw,
-                            caseDetail.eval_review?.status
-                          )}`}
-                        >
-                          {caseScorePct !== null ? `${caseScorePct}%` : "—"}
+          ) : !selectedCaseId ? (
+            <div className="flex-1 overflow-y-auto p-6">
+              <div className="mx-auto max-w-4xl space-y-5">
+                {/* Triage Header & Quick Actions */}
+                <div className="flex flex-wrap items-start justify-between gap-4">
+                  <div className="min-w-0 flex-1 space-y-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h2 className="text-section-title">
+                        {activeSuite?.name || "Suite Triage Overview"}
+                      </h2>
+                      <span className="tag tag-neutral py-0 font-mono text-[10px] uppercase">
+                        <span>{activeEnv}</span>
+                      </span>
+                      {selectedJobId && (
+                        <span className="tag tag-neutral py-0 text-[10px]">
+                          <span>Archived snapshot</span>
                         </span>
-                        {typeof caseScoreRaw === "number" && (
-                          <span className="font-mono text-xs font-semibold text-bea-text-secondary tabular-nums">
-                            ({caseScoreRaw}/1.0)
+                      )}
+                    </div>
+                    <p className="text-muted text-xs">
+                      {activeSuite?.description
+                        ? activeSuite.description
+                        : `${totalCases} ${
+                            totalCases === 1 ? "case" : "cases"
+                          } in suite · ${evaluatedCases} evaluated · Last eval ${formatRelativeTime(
+                            overview?.results_updated_at
+                          )}`}
+                    </p>
+                  </div>
+
+                  {/* Quick Actions */}
+                  <div className="flex flex-wrap items-center gap-2">
+                    {overview?.has_config &&
+                      (failingIds.length > 0 ? (
+                        <button
+                          type="button"
+                          disabled={isEvalRunning}
+                          onClick={() => {
+                            setSelectedHistoricalRun(null);
+                            setHistoryTab("logs");
+                            setLogsModalOpen(true);
+                            onStartRun({
+                              suite_id: resolvedSuiteId,
+                              case_ids: failingIds.join(","),
+                              runs: suiteRunCount,
+                            });
+                          }}
+                          className="btn btn-sm btn-primary"
+                        >
+                          <RotateCcw
+                            className="size-3.5 shrink-0"
+                            aria-hidden="true"
+                          />
+                          <span>
+                            Re-run Failing ({failingIds.length})
+                            {suiteRunCount > 1 ? ` · ${suiteRunCount}x` : ""}
+                          </span>
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          disabled={isEvalRunning || !overview?.has_questions}
+                          onClick={() => {
+                            setSelectedHistoricalRun(null);
+                            setHistoryTab("logs");
+                            setLogsModalOpen(true);
+                            onStartRun({
+                              suite_id: resolvedSuiteId,
+                              runs: suiteRunCount,
+                            });
+                          }}
+                          className="btn btn-sm btn-primary"
+                        >
+                          <Play
+                            className="size-3.5 shrink-0"
+                            aria-hidden="true"
+                          />
+                          <span>
+                            Run All Tests
+                            {suiteRunCount > 1 ? ` (${suiteRunCount}x)` : ""}
+                          </span>
+                        </button>
+                      ))}
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        closeAllMenus();
+                        setCaseEditorMode("create");
+                        setCaseEditorOpen(true);
+                      }}
+                      className="btn btn-sm btn-secondary"
+                    >
+                      <Plus
+                        className="size-3.5 shrink-0 text-solar-red"
+                        aria-hidden="true"
+                      />
+                      <span>Add Case</span>
+                    </button>
+
+                    {overview?.has_config && (
+                      <button
+                        type="button"
+                        onClick={() => setEvalMode("playground")}
+                        className="btn btn-sm btn-secondary"
+                      >
+                        <MessageSquarePlus
+                          className="size-3.5 shrink-0 text-bea-text-secondary"
+                          aria-hidden="true"
+                        />
+                        <span>Playground</span>
+                      </button>
+                    )}
+
+                    {completedRunsCount >= 2 && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSelectedHistoricalRun(null);
+                          setHistoryTab("compare");
+                          setLogsModalOpen(true);
+                        }}
+                        className="btn btn-sm btn-secondary"
+                      >
+                        <GitCompare
+                          className="size-3.5 shrink-0 text-bea-text-secondary"
+                          aria-hidden="true"
+                        />
+                        <span>Compare Runs</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {/* Outcome Distribution Card */}
+                <div className="card space-y-3 p-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="text-xs font-bold tracking-wide text-bea-text-strong uppercase">
+                      Outcome Distribution
+                    </div>
+                    <div className="font-mono text-xs text-bea-text-secondary tabular-nums">
+                      {evaluatedCases}/{totalCases} evaluated
+                      {evaluatedCases > 0 ? ` · ${scorePct}% overall` : ""}
+                    </div>
+                  </div>
+
+                  {/* Proportional Stacked Bar */}
+                  <div
+                    role="img"
+                    aria-label={`Pass ${passCount}, Partial ${partialCount}, Fail ${failCount}, Pending ${pendingCount} out of ${totalCases} cases`}
+                    className="flex h-3 w-full overflow-hidden rounded border border-bea-border/60 bg-bea-surface-subtle"
+                  >
+                    {totalCases > 0 ? (
+                      <>
+                        {passCount > 0 && (
+                          <div
+                            title={`PASS: ${passCount} (${Math.round(
+                              (passCount / totalCases) * 100
+                            )}%)`}
+                            className="h-full bg-bea-emerald transition-all"
+                            style={{
+                              width: `${(passCount / totalCases) * 100}%`,
+                            }}
+                          />
+                        )}
+                        {partialCount > 0 && (
+                          <div
+                            title={`PARTIAL: ${partialCount} (${Math.round(
+                              (partialCount / totalCases) * 100
+                            )}%)`}
+                            className="h-full bg-solar-orange transition-all"
+                            style={{
+                              width: `${(partialCount / totalCases) * 100}%`,
+                            }}
+                          />
+                        )}
+                        {failCount > 0 && (
+                          <div
+                            title={`FAIL: ${failCount} (${Math.round(
+                              (failCount / totalCases) * 100
+                            )}%)`}
+                            className="h-full bg-solar-red transition-all"
+                            style={{
+                              width: `${(failCount / totalCases) * 100}%`,
+                            }}
+                          />
+                        )}
+                        {pendingCount > 0 && (
+                          <div
+                            title={`PENDING: ${pendingCount} (${Math.round(
+                              (pendingCount / totalCases) * 100
+                            )}%)`}
+                            className="h-full bg-bea-border transition-all"
+                            style={{
+                              width: `${(pendingCount / totalCases) * 100}%`,
+                            }}
+                          />
+                        )}
+                      </>
+                    ) : null}
+                  </div>
+
+                  {/* Clickable Filter Legend */}
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
+                      {(
+                        [
+                          ["PASS", "Pass", passCount, "text-bea-teal"],
+                          ["PARTIAL", "Partial", partialCount, "text-solar-orange"],
+                          ["FAIL", "Fail", failCount, "text-solar-red"],
+                          [
+                            "PENDING",
+                            "Pending",
+                            pendingCount,
+                            "text-bea-text-secondary",
+                          ],
+                        ] as const
+                      ).map(([st, label, count, toneClass]) => {
+                        const isOnlyActive =
+                          statusFilters.length === 1 && statusFilters[0] === st;
+                        const pct =
+                          totalCases > 0
+                            ? Math.round((count / totalCases) * 100)
+                            : 0;
+                        return (
+                          <button
+                            key={st}
+                            type="button"
+                            onClick={() =>
+                              setStatusFilters((prev) =>
+                                prev.length === 1 && prev[0] === st ? [] : [st]
+                              )
+                            }
+                            aria-pressed={isOnlyActive}
+                            title={
+                              isOnlyActive
+                                ? `Clear ${label} sidebar filter`
+                                : `Filter sidebar to ${label} cases (${count})`
+                            }
+                            className={`inline-flex items-center gap-1.5 rounded border px-2.5 py-1 text-xs transition ${
+                              isOnlyActive
+                                ? "border-solar-red bg-solar-red/5 font-semibold"
+                                : "border-bea-border bg-bea-surface-subtle hover:border-bea-border-strong"
+                            }`}
+                          >
+                            <span
+                              className={`size-2 shrink-0 rounded-full ${getStatusDotClass(
+                                st
+                              )}`}
+                            />
+                            <span className={`font-semibold ${toneClass}`}>
+                              {label}
+                            </span>
+                            <span className="font-mono font-bold text-bea-text-strong tabular-nums">
+                              {count}
+                            </span>
+                            <span className="font-mono text-[11px] text-bea-text-secondary tabular-nums">
+                              ({pct}%)
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    {statusFilters.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setStatusFilters([])}
+                        className="btn btn-sm btn-ghost text-xs"
+                      >
+                        <span>Clear filter</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {/* Multi-Run Stability Stats (when N > 1 or per_run/pass@k available) */}
+                {(isMultiRunSummary ||
+                  typeof summary?.pass_at_k_pct === "number" ||
+                  (summary?.per_run?.length ?? 0) > 1) && (
+                  <div className="card space-y-3 p-4">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        <FlaskConical
+                          className="size-4 shrink-0 text-bea-teal"
+                          aria-hidden="true"
+                        />
+                        <span className="text-xs font-bold tracking-wide text-bea-text-strong uppercase">
+                          Multi-Run Stability
+                        </span>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="tag tag-neutral py-0 font-mono text-[10px]">
+                          <span>{runsRequested}x runs</span>
+                        </span>
+                        {(summary?.flaky_count ?? 0) > 0 && (
+                          <span className="tag tag-warning py-0 font-mono text-[10px]">
+                            <span>{summary?.flaky_count} flaky</span>
                           </span>
                         )}
                       </div>
                     </div>
 
-                    <div className="h-4 w-px bg-bea-border" />
-
-                    <span className="font-mono text-sm font-bold text-bea-text-strong">
-                      {caseDetail.id}
-                    </span>
-                    <span className="text-xs text-bea-text-secondary">
-                      <span className="font-mono uppercase">{activeEnv}</span>
-                      {" · "}
-                      {caseDetail.turn_count}{" "}
-                      {caseDetail.turn_count === 1 ? "turn" : "turns"}
-                      {caseDetail.updated_at
-                        ? ` · Updated ${formatRelativeTime(caseDetail.updated_at)}`
-                        : ""}
-                    </span>
-                    {selectedJobId && (
-                      <span className="tag tag-neutral py-0 text-[10px]">
-                        Archived snapshot
-                      </span>
-                    )}
-                  </div>
-
-                  {/* Right: Icon-only Expectations Toggle + Case History + Case Export + Run Case + Ask */}
-                  <div className="flex shrink-0 flex-wrap items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={toggleAllExpectations}
-                      title={
-                        anyExpectationExpanded
-                          ? "Collapse all turn expectations"
-                          : "Expand all turn expectations"
-                      }
-                      aria-label={
-                        anyExpectationExpanded
-                          ? "Collapse all expectations"
-                          : "Expand all expectations"
-                      }
-                      aria-pressed={anyExpectationExpanded}
-                      className={`btn btn-sm btn-icon ${
-                        anyExpectationExpanded ? "btn-primary" : "btn-secondary"
-                      }`}
-                    >
-                      {anyExpectationExpanded ? (
-                        <FoldVertical className="size-3.5 shrink-0" />
-                      ) : (
-                        <UnfoldVertical className="size-3.5 shrink-0 text-bea-text-secondary" />
-                      )}
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={() => {
-                        closeAllMenus();
-                        setCaseEditorMode("edit");
-                        setCaseEditorOpen(true);
-                      }}
-                      title={`Edit ${caseDetail.id} (prompts, attachments, assertions)`}
-                      aria-label="Edit Case"
-                      className="btn btn-sm btn-secondary"
-                    >
-                      <Pencil className="size-3.5 shrink-0 text-bea-text-secondary" aria-hidden="true" />
-                      <span>Edit</span>
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={() => {
-                        closeAllMenus();
-                        setCaseHistoryModalOpen(true);
-                      }}
-                      title={`Eval History for ${caseDetail.id}`}
-                      aria-label="Case Eval History"
-                      className="btn btn-sm btn-secondary"
-                    >
-                      <History className="size-3.5 shrink-0 text-bea-text-secondary" aria-hidden="true" />
-                      <span>History</span>
-                    </button>
-
-                    <div className="relative" ref={detailExportMenuRef}>
-                      <button
-                        type="button"
-                        aria-haspopup="menu"
-                        aria-expanded={detailExportMenuOpen}
-                        onClick={() => {
-                          const next = !detailExportMenuOpen;
-                          closeAllMenus();
-                          setDetailExportMenuOpen(next);
-                        }}
-                        title={`Export ${caseDetail.id}`}
-                        aria-label="Export Case"
-                        className={`btn btn-sm ${
-                          detailExportMenuOpen ? "btn-primary" : "btn-secondary"
-                        }`}
-                      >
-                        <Download
-                          className={`size-3.5 shrink-0 ${
-                            detailExportMenuOpen
-                              ? ""
-                              : "text-bea-text-secondary"
-                          }`}
-                          aria-hidden="true"
-                        />
-                        <span>Export</span>
-                        <ChevronDown
-                          className={`size-3.5 shrink-0 transition-transform ${
-                            detailExportMenuOpen ? "rotate-180" : "text-bea-text-secondary"
-                          }`}
-                          aria-hidden="true"
-                        />
-                      </button>
-
-                      {detailExportMenuOpen && (
-                        <div className="dropdown-menu absolute right-0 z-30 mt-1.5 w-60 p-1.5">
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setDetailExportMenuOpen(false);
-                              triggerCaseExport("csv");
-                            }}
-                            className="dropdown-item text-xs"
-                          >
-                            <span className="inline-flex items-center gap-2">
-                              <FileSpreadsheet className="size-3.5 shrink-0 text-bea-teal" />
-                              <span>Export Case CSV (.csv)</span>
-                            </span>
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setDetailExportMenuOpen(false);
-                              triggerCaseExport("md");
-                            }}
-                            className="dropdown-item text-xs"
-                          >
-                            <span className="inline-flex items-center gap-2">
-                              <FileCode2 className="size-3.5 shrink-0 text-bea-blue" />
-                              <span>
-                                Export Transcript (.md)
-                                {activeIteration && activeIterations.length > 1
-                                  ? ` · R${activeIteration.run_index}`
-                                  : ""}
-                              </span>
-                            </span>
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setDetailExportMenuOpen(false);
-                              triggerCaseExport("json");
-                            }}
-                            className="dropdown-item text-xs"
-                          >
-                            <span className="inline-flex items-center gap-2">
-                              <FileJson className="size-3.5 shrink-0 text-solar-orange" />
-                              <span>
-                                Export Case JSON (.json)
-                                {activeIteration && activeIterations.length > 1
-                                  ? ` · R${activeIteration.run_index}`
-                                  : ""}
-                              </span>
-                            </span>
-                          </button>
+                    <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+                      <div className="rounded-lg border border-bea-border bg-bea-surface-subtle p-3">
+                        <div className="text-[11px] font-semibold text-bea-text-secondary uppercase">
+                          Mean Score
                         </div>
-                      )}
+                        <div className="mt-1 font-mono text-lg font-extrabold text-bea-text-strong tabular-nums">
+                          {summary?.mean_score_pct ?? scorePct}%
+                        </div>
+                        <div className="mt-0.5 font-mono text-[11px] text-bea-text-secondary tabular-nums">
+                          {typeof summary?.stddev_score_pct === "number"
+                            ? `±${summary.stddev_score_pct}% stddev`
+                            : "across runs"}
+                        </div>
+                      </div>
+
+                      <div className="rounded-lg border border-bea-border bg-bea-surface-subtle p-3">
+                        <div className="text-[11px] font-semibold text-bea-text-secondary uppercase">
+                          pass@{runsRequested}
+                        </div>
+                        <div className="mt-1 font-mono text-lg font-extrabold text-bea-teal tabular-nums">
+                          {typeof summary?.pass_at_k_pct === "number"
+                            ? `${summary.pass_at_k_pct}%`
+                            : "—"}
+                        </div>
+                        <div className="mt-0.5 font-mono text-[11px] text-bea-text-secondary tabular-nums">
+                          {typeof summary?.pass_at_k_count === "number"
+                            ? `${summary.pass_at_k_count}/${evaluatedCases} any pass`
+                            : "at least 1 pass"}
+                        </div>
+                      </div>
+
+                      <div className="rounded-lg border border-bea-border bg-bea-surface-subtle p-3">
+                        <div className="text-[11px] font-semibold text-bea-text-secondary uppercase">
+                          pass^{runsRequested}
+                        </div>
+                        <div className="mt-1 font-mono text-lg font-extrabold text-bea-text-strong tabular-nums">
+                          {typeof summary?.pass_all_k_pct === "number"
+                            ? `${summary.pass_all_k_pct}%`
+                            : "—"}
+                        </div>
+                        <div className="mt-0.5 font-mono text-[11px] text-bea-text-secondary tabular-nums">
+                          {typeof summary?.pass_all_k_count === "number"
+                            ? `${summary.pass_all_k_count}/${evaluatedCases} all pass`
+                            : "consistent pass"}
+                        </div>
+                      </div>
+
+                      <div className="rounded-lg border border-bea-border bg-bea-surface-subtle p-3">
+                        <div className="text-[11px] font-semibold text-bea-text-secondary uppercase">
+                          Flaky Cases
+                        </div>
+                        <div
+                          className={`mt-1 font-mono text-lg font-extrabold tabular-nums ${
+                            (summary?.flaky_count ?? 0) > 0
+                              ? "text-solar-orange"
+                              : "text-bea-text-strong"
+                          }`}
+                        >
+                          {summary?.flaky_count ?? 0}
+                        </div>
+                        <div className="mt-0.5 text-[11px] text-bea-text-secondary">
+                          mixed run outcomes
+                        </div>
+                      </div>
                     </div>
 
-                    {overview?.has_config && (
-                      <div className="relative" ref={detailRunMenuRef}>
-                        <button
-                          type="button"
-                          disabled={isEvalRunning}
-                          aria-haspopup="menu"
-                          aria-expanded={detailRunMenuOpen}
-                          onClick={() => {
-                            const next = !detailRunMenuOpen;
-                            closeAllMenus();
-                            setDetailRunMenuOpen(next);
-                          }}
-                          title={`Run ${caseDetail.id} (1x, 5x, 10x, or custom N)`}
-                          aria-label="Run Case"
-                          className="btn btn-sm btn-primary"
-                        >
-                          <Play className="size-3.5 shrink-0" aria-hidden="true" />
-                          <span>Run Case</span>
-                          <ChevronDown
-                            className={`size-3.5 shrink-0 transition-transform ${
-                              detailRunMenuOpen ? "rotate-180" : ""
-                            }`}
-                            aria-hidden="true"
-                          />
-                        </button>
-
-                        {detailRunMenuOpen && (
-                          <div
-                            onClick={(e) => e.stopPropagation()}
-                            className="dropdown-menu absolute right-0 z-30 mt-1.5 w-72 p-2"
+                    {summary?.per_run && summary.per_run.length > 0 && (
+                      <div className="flex flex-wrap items-center gap-2 border-t border-bea-border/70 pt-2.5">
+                        <span className="text-[11px] font-semibold text-bea-text-secondary">
+                          Per Run:
+                        </span>
+                        {summary.per_run.map((r) => (
+                          <span
+                            key={r.run_index}
+                            title={`Run #${r.run_index}: ${r.pass_count} PASS, ${r.partial_count} PARTIAL, ${r.fail_count} FAIL (${r.evaluated_cases} evaluated)`}
+                            className="inline-flex items-center gap-1.5 rounded border border-bea-border bg-bea-surface-subtle px-2 py-0.5 font-mono text-[11px] text-bea-text-strong tabular-nums"
                           >
-                            <div className="mb-2 space-y-1.5 rounded-lg border border-bea-border bg-bea-surface-subtle p-2">
-                              <div className="flex items-center justify-between text-[11px] font-semibold text-bea-text-secondary">
-                                <span className="inline-flex items-center gap-1.5">
-                                  <FlaskConical className="size-3.5 shrink-0 text-bea-teal" aria-hidden="true" />
-                                  <span>Repeat Runs (N)</span>
-                                </span>
-                                <span className="font-mono text-bea-text-strong">
-                                  {caseRunCount}x
-                                </span>
-                              </div>
-                              <div className="flex items-center gap-1">
-                                {RUN_PRESETS.map((n) => (
-                                  <button
-                                    key={n}
-                                    type="button"
-                                    onClick={() => setCaseRunCount(n)}
-                                    className={`btn btn-sm flex-1 px-1.5 font-mono ${
-                                      caseRunCount === n
-                                        ? "btn-primary"
-                                        : "btn-secondary"
-                                    }`}
-                                  >
-                                    {n}x
-                                  </button>
-                                ))}
-                                <input
-                                  type="number"
-                                  min={1}
-                                  max={1000}
-                                  value={caseRunCount}
-                                  aria-label="Custom case run count"
-                                  onChange={(e) => {
-                                    const v = parseInt(e.target.value, 10);
-                                    setCaseRunCount(
-                                      Number.isNaN(v) ? 1 : clampRunCount(v)
-                                    );
-                                  }}
-                                  className="input input-sm w-16 px-1.5 py-0.5 text-center font-mono text-[11px]"
-                                />
-                              </div>
-                            </div>
-
-                            <button
-                              type="button"
-                              disabled={isEvalRunning}
-                              onClick={() => {
-                                setDetailRunMenuOpen(false);
-                                setSelectedHistoricalRun(null);
-                                setHistoryTab("logs");
-                                setLogsModalOpen(true);
-                                onStartRun({
-                                  suite_id: resolvedSuiteId,
-                                  case_ids: caseDetail.id,
-                                  runs: caseRunCount,
-                                });
-                              }}
-                              className="dropdown-item text-xs"
+                            <span className="font-bold">R{r.run_index}</span>
+                            <span
+                              className={getScoreToneClass(
+                                r.score_pct,
+                                r.evaluated_cases
+                              )}
                             >
-                              <span className="inline-flex items-center gap-2">
-                                <Play className="size-3.5 shrink-0 text-solar-red" />
-                                <span>
-                                  Run {caseDetail.id}
-                                  {caseRunCount > 1 ? ` (${caseRunCount}x)` : ""}
-                                </span>
-                              </span>
-                            </button>
-                          </div>
-                        )}
+                              {r.score_pct}%
+                            </span>
+                            <span className="text-[10px] text-bea-text-secondary">
+                              {r.pass_count}P/{r.partial_count}Pa/{r.fail_count}F
+                            </span>
+                          </span>
+                        ))}
                       </div>
                     )}
+                  </div>
+                )}
 
-                    {/* Consolidated Ask[Project] Dropdown */}
-                    <div className="relative" ref={detailAgyMenuRef}>
-                      <button
-                        type="button"
-                        aria-haspopup="menu"
-                        aria-expanded={detailAgyMenuOpen}
-                        onClick={() => {
-                          const next = !detailAgyMenuOpen;
-                          closeAllMenus();
-                          setDetailAgyMenuOpen(next);
-                        }}
-                        title={`Ask${projectName} — Diagnose or Fix ${caseDetail.id}`}
-                        aria-label={`Ask${projectName}`}
-                        className="btn btn-sm btn-solar"
+                {/* Clickable Needs Attention List */}
+                <div className="card overflow-hidden p-0">
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-bea-border px-4 py-3">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="text-xs font-bold tracking-wide text-bea-text-strong uppercase">
+                        Needs Attention
+                      </span>
+                      <span
+                        className={`tag py-0 font-mono text-[10px] ${
+                          failCount > 0
+                            ? "tag-danger"
+                            : partialCount > 0
+                            ? "tag-warning"
+                            : "tag-success"
+                        }`}
                       >
-                        <Sparkles className="size-3.5 shrink-0" aria-hidden="true" />
-                        <span>Ask{projectName}</span>
-                        <ChevronDown
-                          className={`size-3.5 shrink-0 transition-transform ${
-                            detailAgyMenuOpen ? "rotate-180" : ""
-                          }`}
-                          aria-hidden="true"
-                        />
-                      </button>
+                        <span>{failCount + partialCount}</span>
+                      </span>
+                      {failCount + partialCount > 0 && (
+                        <span className="font-mono text-[11px] text-bea-text-secondary tabular-nums">
+                          {failCount} FAIL · {partialCount} PARTIAL
+                        </span>
+                      )}
+                    </div>
 
-                      {detailAgyMenuOpen && (
-                        <div className="dropdown-menu absolute right-0 z-30 mt-1.5 w-60 p-1.5">
+                    {needsAttentionCases.length > 0 &&
+                      !(
+                        statusFilters.length === 2 &&
+                        statusFilters.includes("FAIL") &&
+                        statusFilters.includes("PARTIAL")
+                      ) && (
+                        <button
+                          type="button"
+                          onClick={() => setStatusFilters(["FAIL", "PARTIAL"])}
+                          className="btn btn-sm btn-ghost text-xs"
+                        >
+                          <span>Filter Sidebar</span>
+                        </button>
+                      )}
+                  </div>
+
+                  {evaluatedCases === 0 && needsAttentionCases.length === 0 ? (
+                    <div className="space-y-3 p-6 text-center">
+                      <p className="text-muted text-xs">
+                        No evaluation results recorded yet for this suite. Run
+                        an evaluation to populate triage metrics and identify
+                        failing cases.
+                      </p>
+                      {overview?.has_config && overview?.has_questions && (
+                        <div className="flex justify-center">
                           <button
                             type="button"
+                            disabled={isEvalRunning}
                             onClick={() => {
-                              setDetailAgyMenuOpen(false);
-                              onDiagnoseCase(
-                                buildPromptForCase(caseDetail, false),
-                                false
-                              );
+                              setSelectedHistoricalRun(null);
+                              setHistoryTab("logs");
+                              setLogsModalOpen(true);
+                              onStartRun({
+                                suite_id: resolvedSuiteId,
+                                runs: suiteRunCount,
+                              });
                             }}
-                            className="dropdown-item text-xs"
+                            className="btn btn-sm btn-primary"
                           >
-                            <span className="inline-flex items-center gap-2">
-                              <Sparkles className="size-3.5 shrink-0 text-bea-blue" />
-                              <span>Diagnose (Read-only)</span>
-                            </span>
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setDetailAgyMenuOpen(false);
-                              onDiagnoseCase(
-                                buildPromptForCase(caseDetail, true),
-                                true
-                              );
-                            }}
-                            className="dropdown-item text-xs"
-                          >
-                            <span className="inline-flex items-center gap-2">
-                              <Wrench className="size-3.5 shrink-0 text-solar-red" />
-                              <span>Fix with Ask{projectName}</span>
-                            </span>
+                            <Play
+                              className="size-3.5 shrink-0"
+                              aria-hidden="true"
+                            />
+                            <span>Run Initial Evaluation</span>
                           </button>
                         </div>
                       )}
                     </div>
-                  </div>
-                </div>
-
-                {/* Compact Row 2: Round Tabs & Clamped Judge Summary */}
-                {(activeIterations.length > 1 ||
-                  caseDetail.eval_review?.comment ||
-                  activeIteration?.eval_review?.comment) && (() => {
-                  const activeComment = activeIteration?.eval_review?.comment || "";
-                  const overallComment = caseDetail.eval_review?.comment || "";
-                  const totalCommentLen =
-                    (activeIterations.length > 1 ? activeComment.length : 0) +
-                    overallComment.length;
-                  const canToggleComment = totalCommentLen > 160;
-                  return (
-                    <div className="mt-2 space-y-1.5 border-t border-bea-border/70 pt-2">
-                      {activeIterations.length > 1 && (
-                        <div>
-                          <div
-                            role="tablist"
-                            aria-label="Case iterations"
-                            className="tabs-list gap-1"
-                          >
-                            {activeIterations.map((it) => {
-                              const itStatus = (
-                                it.eval_review?.status || "PENDING"
-                              ).toUpperCase();
-                              const isCurrent =
-                                (activeIteration?.run_index ?? 1) === it.run_index;
-                              return (
-                                <button
-                                  key={it.run_index}
-                                  type="button"
-                                  role="tab"
-                                  aria-selected={isCurrent}
-                                  onClick={() => setSelectedIterRun(it.run_index)}
-                                  title={`Run #${it.run_index}: ${itStatus}${
-                                    typeof it.eval_review?.score === "number"
-                                      ? ` (${it.eval_review.score})`
-                                      : ""
-                                  }`}
-                                  className="tab-item px-2.5 py-1 font-mono text-xs"
-                                >
+                  ) : failCount + partialCount === 0 &&
+                    needsAttentionCases.length === 0 ? (
+                    <div className="flex items-center gap-3 p-5 text-xs">
+                      <CheckCircle2
+                        className="size-5 shrink-0 text-bea-emerald"
+                        aria-hidden="true"
+                      />
+                      <div>
+                        <div className="font-semibold text-bea-text-strong">
+                          All {evaluatedCases} evaluated cases are passing
+                        </div>
+                        <div className="text-bea-text-secondary">
+                          No failing or partial cases require attention. Select
+                          any case from the left sidebar to inspect its
+                          transcript.
+                        </div>
+                      </div>
+                    </div>
+                  ) : needsAttentionCases.length === 0 ? (
+                    <div className="p-5 text-center text-xs text-bea-text-secondary">
+                      {failCount + partialCount} failing or partial cases exist
+                      in this suite. Clear sidebar filters or use the sidebar
+                      filter menu to view them.
+                    </div>
+                  ) : (
+                    <>
+                      <div className="divide-y divide-bea-border">
+                        {needsAttentionCases.map((c) => {
+                          const st = (c.status || "PENDING").toUpperCase();
+                          const pct =
+                            typeof c.score === "number"
+                              ? Math.round(c.score * 100)
+                              : null;
+                          return (
+                            <button
+                              key={c.id}
+                              type="button"
+                              onClick={() => setSelectedCaseId(c.id)}
+                              className="flex w-full cursor-pointer items-center justify-between gap-4 px-4 py-3 text-left transition hover:bg-bea-surface-subtle"
+                            >
+                              <div className="min-w-0 flex-1 space-y-1">
+                                <div className="flex flex-wrap items-center gap-2">
                                   <span
-                                    className={`size-1.5 shrink-0 rounded-full ${getStatusDotClass(
-                                      itStatus
+                                    className={`size-2 shrink-0 rounded-full ${getStatusDotClass(
+                                      st
                                     )}`}
                                   />
-                                  <span>R{it.run_index}</span>
-                                  {typeof it.eval_review?.score === "number" && (
-                                    <span className="text-[11px] opacity-75">
-                                      {it.eval_review.score}
-                                    </span>
-                                  )}
-                                </button>
-                              );
-                            })}
-                          </div>
-                        </div>
-                      )}
-
-                      {(activeComment || overallComment) && (
-                        <div className="flex items-start justify-between gap-2 text-xs leading-snug text-bea-text-primary">
-                          <div
-                            className={`min-w-0 flex-1 space-y-0.5 ${
-                              judgeSummaryExpanded ? "" : "line-clamp-2"
-                            }`}
-                          >
-                            {activeIterations.length > 1 && activeIteration ? (
-                              <>
-                                {activeComment && (
-                                  <p>
-                                    <span className="font-semibold text-bea-text-strong">
-                                      Run #{activeIteration.run_index} Judge (
-                                      {activeIteration.eval_review?.status || "PENDING"}
-                                      {typeof activeIteration.eval_review?.score === "number"
-                                        ? ` · ${activeIteration.eval_review.score}`
-                                        : ""}
-                                      ):{" "}
-                                    </span>
-                                    {activeComment}
-                                  </p>
-                                )}
-                                {overallComment &&
-                                  overallComment !== activeComment && (
-                                    <p className="text-bea-text-secondary">
-                                      <span className="font-semibold text-bea-text-strong">
-                                        Overall Summary:{" "}
-                                      </span>
-                                      {overallComment}
-                                    </p>
-                                  )}
-                              </>
-                            ) : (
-                              overallComment && (
-                                <p>
-                                  <span className="font-semibold text-bea-text-strong">
-                                    Judge Summary:{" "}
+                                  <span className="font-mono text-xs font-bold text-bea-text-strong">
+                                    {c.id}
                                   </span>
-                                  {overallComment}
-                                </p>
-                              )
-                            )}
-                          </div>
-                          {canToggleComment && (
-                            <button
-                              type="button"
-                              onClick={() =>
-                                setJudgeSummaryExpanded((prev) => !prev)
-                              }
-                              className="shrink-0 cursor-pointer text-[11px] font-semibold text-solar-red hover:underline"
-                            >
-                              {judgeSummaryExpanded ? "Show less" : "Show more"}
+                                  <span
+                                    className={`tag py-0 text-[10px] ${
+                                      st === "FAIL"
+                                        ? "tag-danger"
+                                        : "tag-warning"
+                                    }`}
+                                  >
+                                    <span>{st}</span>
+                                  </span>
+                                  {c.is_flaky && (
+                                    <span className="tag tag-warning py-0 text-[10px]">
+                                      <span>Flaky</span>
+                                    </span>
+                                  )}
+                                  {(c.runs_count ?? 0) > 1 && (
+                                    <span className="font-mono text-[11px] text-bea-text-secondary tabular-nums">
+                                      {c.run_pass_count ?? 0}/{c.runs_count} pass
+                                    </span>
+                                  )}
+                                  <span className="text-[11px] text-bea-text-secondary">
+                                    {c.turn_count}{" "}
+                                    {c.turn_count === 1 ? "turn" : "turns"}
+                                  </span>
+                                </div>
+                                <div className="line-clamp-1 text-xs font-medium text-bea-text-strong">
+                                  {c.first_question || "(No question)"}
+                                </div>
+                                {c.comment && (
+                                  <div className="line-clamp-1 text-[11px] text-bea-text-secondary">
+                                    {c.comment}
+                                  </div>
+                                )}
+                              </div>
+
+                              <div className="flex shrink-0 items-center gap-2">
+                                <span
+                                  className={`font-mono text-sm font-extrabold tabular-nums ${getCaseScoreToneClass(
+                                    c.score,
+                                    c.status
+                                  )}`}
+                                >
+                                  {pct !== null ? `${pct}%` : "—"}
+                                </span>
+                                <ChevronRight
+                                  className="size-4 shrink-0 text-bea-text-secondary"
+                                  aria-hidden="true"
+                                />
+                              </div>
                             </button>
-                          )}
+                          );
+                        })}
+                      </div>
+                      {failCount + partialCount > needsAttentionCases.length && (
+                        <div className="border-t border-bea-border bg-bea-surface-subtle px-4 py-2 text-[11px] text-bea-text-secondary">
+                          Showing {needsAttentionCases.length} of{" "}
+                          {failCount + partialCount} failing/partial cases
+                          loaded in overview. Use the sidebar search or status
+                          filter to inspect more.
                         </div>
                       )}
-                    </div>
-                  );
-                })()}
+                    </>
+                  )}
+                </div>
               </div>
-
-              {/* Direct Single-Scroll Vendor MessageList + Floating/Expanded Turn Expectations */}
-              <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-                <MessageList
-                  activeConversationId={`case:${caseDetail.id}:${activeIteration?.run_index ?? "latest"}`}
-                  messages={caseTranscript.messages}
-                  streaming={false}
-                  initialScrollPosition="top"
-                  showAvatars={false}
-                  parseUserTokens={false}
-                  scrollContainerClassName="bg-transparent"
-                  renderAssistantLeftAside={renderCaseLeftAside}
-                  renderAssistantFloatingActions={renderCaseFloatingActions}
-                  renderMessageHeaderStart={renderCaseHeaderStart}
-                  renderMessageHeaderActions={renderCaseHeaderActions}
-                  renderMessageFooter={renderCaseFooter}
-                  getMessageBubbleClassName={getCaseBubbleClassName}
-                />
+            </div>
+          ) : detailLoading && !displayCaseDetail ? (
+            <div className="flex flex-1 items-center justify-center p-5">
+              <div className="inline-flex items-center gap-2 text-xs text-bea-text-secondary">
+                <Loader2 className="size-4 shrink-0 animate-spin" aria-hidden="true" />
+                <span>Loading case detail...</span>
               </div>
-            </>
+            </div>
+          ) : detailError ? (
+            <div className="flex-1 overflow-y-auto p-5">
+              <div className="alert alert-danger mx-auto max-w-2xl text-xs">
+                <AlertTriangle className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
+                <span>{detailError}</span>
+              </div>
+            </div>
+          ) : !displayCaseDetail ? (
+            <div className="flex-1 overflow-y-auto p-5">
+              <div className="py-16 text-center text-xs text-bea-text-secondary">
+                Unable to load case detail for {selectedCaseId}.
+              </div>
+            </div>
+          ) : (
+            <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+              <MessageList
+                activeConversationId={`case:${displayCaseDetail.id}:${activeIteration?.run_index ?? "latest"}`}
+                messages={caseTranscript.messages}
+                streaming={false}
+                initialScrollPosition="top"
+                showAvatars={false}
+                parseUserTokens={false}
+                scrollContainerClassName="bg-transparent"
+                renderAssistantLeftAside={renderCaseLeftAside}
+                renderAssistantFloatingActions={renderCaseFloatingActions}
+                renderMessageHeaderStart={renderCaseHeaderStart}
+                renderMessageHeaderActions={renderCaseHeaderActions}
+                renderMessageFooter={renderCaseFooter}
+                getMessageBubbleClassName={getCaseBubbleClassName}
+              />
+            </div>
           )}
         </main>
       </div>
@@ -4417,11 +5243,12 @@ export function EvalDashboard({
         suiteId={resolvedSuiteId}
         suiteName={activeSuite?.name}
         activeEnv={activeEnv}
-        caseId={caseDetail?.id || ""}
+        caseId={displayCaseDetail?.id || selectedCaseId || ""}
         selectedJobId={selectedJobId}
         onSelectSnapshot={(jobId) => {
-          if (caseDetail?.id) {
-            jumpToCaseSnapshot(caseDetail.id, jobId);
+          const targetId = displayCaseDetail?.id || selectedCaseId;
+          if (targetId) {
+            jumpToCaseSnapshot(targetId, jobId);
           }
         }}
       />
@@ -4573,9 +5400,10 @@ export function EvalDashboard({
         projectId={projectId}
         suiteId={resolvedSuiteId}
         env={activeEnv}
-        initialCase={caseEditorMode === "edit" ? caseDetail : null}
+        initialCase={caseEditorMode === "edit" ? displayCaseDetail : null}
         onClose={() => setCaseEditorOpen(false)}
         onSaved={(savedId) => {
+          pendingJumpCaseIdRef.current = savedId;
           setSelectedCaseId(savedId);
           setCaseDetailVersion((v) => v + 1);
           onRefresh();

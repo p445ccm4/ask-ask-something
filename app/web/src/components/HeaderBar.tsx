@@ -357,13 +357,12 @@ export function HeaderBar({
                 : `Git Diff, Compare & Deploy (${activeEnv.toUpperCase()}) — Clean`
             }
             aria-label="Git & Deploy"
-            className="btn btn-sm btn-secondary"
+            className="btn btn-sm btn-secondary gap-1.5 px-2"
           >
             <GitBranch
               className="size-3.5 shrink-0 text-solar-red"
               aria-hidden="true"
             />
-            <span>Git &amp; Deploy</span>
             <span
               aria-hidden="true"
               className={`size-2 shrink-0 rounded-full ${
