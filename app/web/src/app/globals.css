@@ -116,6 +116,7 @@
   --color-bea-surface-subtle: var(--bea-surface-subtle);
   --color-bea-card: var(--bea-card-bg);
   --color-bea-border: var(--bea-border-light);
+  --color-bea-border-strong: var(--bea-border-strong);
   --font-sans: "Hando", Arial, Helvetica, sans-serif;
 }
 
@@ -482,9 +483,11 @@
 
   /* Markdown Container (wrap <ReactMarkdown> in <div className="prose-bea">) */
   .prose-bea {
+    min-width: 0;
     font-size: 0.9375rem;
     line-height: 1.65;
     color: var(--bea-text-primary);
+    overflow-wrap: break-word;
   }
   .prose-bea > * + * {
     margin-top: 0.75rem;
@@ -509,6 +512,20 @@
     color: var(--bea-hyperlink-blue);
     text-decoration: underline;
     text-underline-offset: 2px;
+    overflow-wrap: anywhere;
+  }
+  .prose-bea .katex {
+    line-height: 1.35;
+    font-size: 1.02em;
+  }
+  .prose-bea .katex-display {
+    overflow-x: auto;
+    overflow-y: hidden;
+    margin: 0.75rem 0;
+    padding: 0.5rem 0.25rem;
+  }
+  .prose-bea .katex-display > .katex {
+    line-height: 1.35;
   }
   .prose-bea blockquote {
     border-left: 3px solid var(--bea-vibrant-orange);
