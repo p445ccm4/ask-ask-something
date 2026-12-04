@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "ask-workbench"
-version = "1.7.0"
+version = "1.8.0"
 description = "FastAPI + Antigravity SDK backend for AskAsk* Eval & Agent Maintainer Workbench"
 requires-python = ">=3.11"
 dependencies = [
