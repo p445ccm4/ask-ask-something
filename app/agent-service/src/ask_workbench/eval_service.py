@@ -20,6 +20,7 @@ from .ask_workbench_db import (
     EnvName,
     infer_mime_type,
     merge_expected_fields,
+    normalize_attachments,
     slugify_id,
 )
 from .config import get_settings
@@ -70,8 +71,9 @@ class UpdateCaseTurnsRequest(BaseModel):
 
 
 class PlaygroundChatRequest(BaseModel):
-    question: str
+    question: str = ""
     history: list[dict[str, str]] = Field(default_factory=list)
+    attachments: list[dict[str, Any]] = Field(default_factory=list)
     session_id: str | None = None
     user_id: str | None = None
     env: EnvName | None = None
@@ -771,20 +773,33 @@ class EvalService:
         req: PlaygroundChatRequest,
     ) -> AsyncIterator[dict[str, Any]]:
         question = (req.question or "").strip()
+        raw_atts = normalize_attachments(req.attachments)
         if not question:
-            raise ValueError("Question must not be empty.")
+            if not raw_atts:
+                raise ValueError("Question must not be empty.")
+            question = f"[Attached {', '.join(str(a.get('name') or 'file') for a in raw_atts)}]"
         suite = await asyncio.to_thread(
             self._load_playground_suite, project_or_ws, suite_id, req.env
         )
         runner_cfg, _ = eval_runner.load_suite_eval_config(
             self._db, suite_id=suite["id"]
         )
+        runtime_atts: list[dict[str, Any]] = []
+        if raw_atts:
+            max_att_bytes = int(getattr(get_settings(), "max_attachment_bytes", 20 * 1024 * 1024))
+            _, runtime_atts = await asyncio.to_thread(
+                eval_runner._resolve_turn_attachments,
+                raw_atts,
+                self._fixtures_dir,
+                max_bytes=max_att_bytes,
+            )
         async for ev in eval_runner.stream_playground_turn(
             history_turns=list(req.history),
             question=question,
             config=runner_cfg,
             session_id=req.session_id,
             user_id=req.user_id,
+            attachments=runtime_atts or None,
         ):
             yield ev
 
@@ -828,6 +843,7 @@ class EvalService:
             judge_cfg=judge_cfg,
             domain_rubric=domain_rubric,
             case_id=(req.case_id or "PLAYGROUND").strip() or "PLAYGROUND",
+            fixtures_dir=self._fixtures_dir,
         )
 
     def promote_playground_case(
@@ -862,29 +878,41 @@ class EvalService:
             if not isinstance(t, dict):
                 raise ValueError(f"Turn {idx} must be an object.")
             q = str(t.get("question") or "").strip()
+            atts = normalize_attachments(t.get("attachments"))
             if not q:
-                raise ValueError(f"Case '{cid}' Turn {idx} is missing a question.")
+                if not atts:
+                    raise ValueError(f"Case '{cid}' Turn {idx} is missing a question.")
+                q = f"[Attached {', '.join(str(a.get('name') or 'file') for a in atts)}]"
             exp = merge_expected_fields(t)
             if not exp:
                 raise ValueError(
                     f"Case '{cid}' Turn {idx} is missing an Expectation. "
                     "Enter an expected answer or behavior before saving."
                 )
-            case_turns.append({"question": q, "expected": exp})
+            case_turn: dict[str, Any] = {"question": q, "expected": exp}
+            if atts:
+                case_turn["attachments"] = atts
+            if isinstance(t.get("assertions"), dict) and t["assertions"]:
+                case_turn["assertions"] = dict(t["assertions"])
+            case_turns.append(case_turn)
+
             raw_resp = t.get("raw_response")
             if isinstance(raw_resp, dict):
                 has_any_response = True
             rev = t.get("eval_review") or t.get("uat_review") or {"status": "PENDING_REVIEW"}
-            result_turns.append(
-                {
-                    "turn": int(t.get("turn") or idx),
-                    "question": q,
-                    "expected": exp,
-                    "raw_response": raw_resp,
-                    "eval_review": rev,
-                    "uat_review": rev,
-                }
-            )
+            res_turn: dict[str, Any] = {
+                "turn": int(t.get("turn") or idx),
+                "question": q,
+                "expected": exp,
+                "raw_response": raw_resp,
+                "eval_review": rev,
+                "uat_review": rev,
+            }
+            if atts:
+                res_turn["attachments"] = atts
+            if isinstance(t.get("assertions"), dict) and t["assertions"]:
+                res_turn["assertions"] = dict(t["assertions"])
+            result_turns.append(res_turn)
 
         self._db.upsert_cases(
             suite["id"],

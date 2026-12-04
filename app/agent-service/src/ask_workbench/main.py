@@ -806,8 +806,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             from . import eval_runner as _er
 
             await asyncio.to_thread(_er.load_suite_eval_config, db, suite_id=suite_id)
-            if not (req.question or "").strip():
-                raise ValueError("Question must not be empty.")
+            if not (req.question or "").strip() and not req.attachments:
+                raise ValueError("Question or attachment is required.")
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except (ValueError, FileNotFoundError) as exc:

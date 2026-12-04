@@ -315,6 +315,7 @@ export interface PlaygroundTurn {
   expected: string;
   expected_answer?: string;
   expected_behavior?: string;
+  attachments?: EvalAttachment[];
   raw_response?: {
     text?: string;
     sources?: string[];
