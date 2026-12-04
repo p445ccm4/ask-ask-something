@@ -198,7 +198,7 @@ export function CaseEvalHistoryModal({
                         <td className="whitespace-nowrap">
                           <div className="flex items-center gap-1.5 font-mono text-xs font-bold text-bea-text-strong">
                             {row.pinned && (
-                              <Pin className="size-3 shrink-0 text-solar-orange" />
+                              <Pin className="size-3.5 shrink-0 text-solar-orange" aria-hidden="true" />
                             )}
                             <span>{row.job_id}</span>
                           </div>
@@ -207,7 +207,7 @@ export function CaseEvalHistoryModal({
                               {row.runs_count > 1 && <span>{row.runs_count}x</span>}
                               {row.git_sha && (
                                 <span className="inline-flex items-center gap-1">
-                                  <GitCommitHorizontal className="size-3 shrink-0" />
+                                  <GitCommitHorizontal className="size-3.5 shrink-0" aria-hidden="true" />
                                   <span>{row.git_sha}</span>
                                 </span>
                               )}
