@@ -145,6 +145,136 @@ export interface DeployResult {
   logs: string[];
 }
 
+export interface EvalAttachment {
+  name: string;
+  mime_type?: string;
+  fixture_id?: string;
+  url?: string;
+  gcs_uri?: string;
+  path?: string;
+  relpath?: string;
+  size_bytes?: number;
+}
+
+export interface EvalTurnAssertions {
+  required_tools?: string[];
+  forbidden_tools?: string[];
+  require_html_preview?: boolean;
+  require_pptx?: boolean;
+  min_slides?: number;
+  max_overlaps?: number;
+  [key: string]: unknown;
+}
+
+export interface EvalAssertionCheck {
+  name: string;
+  passed: boolean;
+  detail: string;
+}
+
+export interface EvalAssertionResult {
+  passed?: boolean;
+  passed_all?: boolean;
+  passed_count?: number;
+  total_count?: number;
+  checks: EvalAssertionCheck[];
+}
+
+export interface EvalToolCall {
+  id?: string;
+  name: string;
+  args?: Record<string, unknown>;
+  response?: Record<string, unknown> | unknown;
+  author?: string;
+}
+
+export interface EvalSlideImage {
+  slide?: number;
+  index?: number;
+  filename: string;
+  path?: string;
+  url?: string;
+  mime_type?: string;
+  renderer?: string;
+  width?: number;
+  height?: number;
+  size_bytes?: number;
+}
+
+export interface EvalPptxShape {
+  name: string;
+  type: string;
+  placeholder?: string;
+  left_in: number;
+  top_in: number;
+  width_in: number;
+  height_in: number;
+  fill_hex?: string;
+  text?: string;
+  fonts?: string[];
+  font_sizes_pt?: number[];
+  text_colors?: string[];
+  rows?: number;
+  cols?: number;
+  media?: string;
+  image_px?: [number, number] | null;
+}
+
+export interface EvalPptxSlide {
+  slide: number;
+  title: string;
+  background_hex?: string;
+  text: string;
+  word_count: number;
+  shape_count: number;
+  shapes: EvalPptxShape[];
+  charts: Array<Record<string, unknown>>;
+  tables: Array<Record<string, unknown>>;
+  notes?: string;
+  qa_warnings: string[];
+}
+
+export interface EvalPptxInspection {
+  slide_count: number;
+  slide_width_in: number;
+  slide_height_in: number;
+  aspect_ratio: string;
+  fonts: string[];
+  media_count: number;
+  charts_count: number;
+  tables_count: number;
+  qa_warnings: string[];
+  overlap_count: number;
+  slides: EvalPptxSlide[];
+  rendered_images?: EvalSlideImage[];
+  python_repr?: string;
+}
+
+export interface EvalOutputArtifact {
+  kind: "pptx" | "html" | "image" | "pdf" | "docx" | "xlsx" | string;
+  filename: string;
+  mime_type?: string;
+  size_bytes?: number;
+  source_url?: string;
+  local_path?: string;
+  url?: string;
+  error?: string;
+  inspection_error?: string;
+  pptx_inspection?: EvalPptxInspection;
+  slide_images?: EvalSlideImage[];
+}
+
+export interface EvalFixtureMeta {
+  fixture_id: string;
+  name: string;
+  mime_type: string;
+  size_bytes: number;
+  project_id?: string | null;
+  suite_id?: string | null;
+  url: string;
+  created_at?: number;
+}
+
 export interface EvalReview {
   status?: string;
   score?: number;
@@ -159,11 +289,21 @@ export interface EvalTurnResult {
   expected?: string;
   expected_answer?: string;
   expected_behavior?: string;
+  attachments?: EvalAttachment[];
+  assertions?: EvalTurnAssertions;
   raw_response?: {
     text?: string;
     sources?: string[];
     error?: string;
     tool_events?: import("@ag-workbench/types").ToolEvent[];
+    tool_calls?: EvalToolCall[];
+    authors?: string[];
+    state_deltas?: Array<Record<string, unknown>>;
+    artifact_deltas?: Array<Record<string, unknown>>;
+    artifacts?: EvalOutputArtifact[];
+    session_state_summary?: Record<string, unknown>;
+    verification_receipt?: Record<string, unknown>;
+    assertion_results?: EvalAssertionResult;
   };
   eval_review?: EvalReview;
   uat_review?: EvalReview;

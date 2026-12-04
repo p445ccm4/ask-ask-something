@@ -12,23 +12,35 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
 from collections.abc import AsyncIterator, Awaitable, Callable
 import importlib.util
 import json
 import os
 from pathlib import Path
 import random
+import re
 import socket
 import statistics
 import subprocess
 import sys
 import time
 from typing import Any
+from urllib.parse import quote, unquote, urlparse
 
 import httpx
 
-from .ask_workbench_db import AskWorkbenchDB, _EVALUATED_STATUSES, merge_expected_fields
+from .ask_workbench_db import (
+    AskWorkbenchDB,
+    _EVALUATED_STATUSES,
+    infer_mime_type,
+    merge_expected_fields,
+    normalize_attachments,
+    slugify_id,
+)
+from .config import get_settings
 from .endpoint_resolver import detect_endpoint_target, resolve_endpoint_target_async
+from .pptx_inspector import extract_html_embedded_images, inspect_pptx_file
 
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(line_buffering=True)
@@ -607,6 +619,53 @@ def _load_adapter(adapter_path: Path | None) -> Any:
     return mod
 
 
+def _truncate_nested(val: Any, *, max_str: int = 2400, max_items: int = 25, depth: int = 0) -> Any:
+    """Compact nested tool payloads/state values while keeping URLs and key diagnostics intact."""
+    if depth >= 5:
+        return "..." if isinstance(val, (dict, list)) else str(val)[:max_str]
+    if isinstance(val, str):
+        if len(val) <= max_str:
+            return val
+        return val[:max_str] + f"... [truncated {len(val) - max_str} chars]"
+    if isinstance(val, list):
+        out = [_truncate_nested(item, max_str=max_str, max_items=max_items, depth=depth + 1) for item in val[:max_items]]
+        if len(val) > max_items:
+            out.append(f"... [{len(val) - max_items} more items]")
+        return out
+    if isinstance(val, dict):
+        compacted: dict[str, Any] = {}
+        for idx, (k, v) in enumerate(val.items()):
+            if idx >= max_items:
+                compacted["_truncated_keys"] = len(val) - max_items
+                break
+            compacted[str(k)] = _truncate_nested(v, max_str=max_str, max_items=max_items, depth=depth + 1)
+        return compacted
+    return val
+
+
+def _attachment_to_genai_part(att: dict[str, Any]) -> dict[str, Any] | None:
+    mime = str(att.get("mime_type") or infer_mime_type(att.get("name"))).strip()
+    name = str(att.get("name") or att.get("display_name") or "attachment").strip()
+    data_b64 = att.get("data_b64")
+    if isinstance(data_b64, str) and data_b64.strip():
+        return {
+            "inline_data": {
+                "mime_type": mime,
+                "data": data_b64.strip(),
+                "display_name": name,
+            }
+        }
+    gcs_uri = att.get("gcs_uri")
+    if isinstance(gcs_uri, str) and gcs_uri.strip():
+        return {
+            "file_data": {
+                "mime_type": mime,
+                "file_uri": gcs_uri.strip(),
+            }
+        }
+    return None
+
+
 def _build_request_body(
     history_turns: list[dict[str, str]],
     question: str,
@@ -615,27 +674,49 @@ def _build_request_body(
     *,
     session_id: str | None = None,
     user_id: str | None = None,
+    attachments: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Construct the JSON request payload for the target AI agent endpoint."""
     if adapter is not None and hasattr(adapter, "build_request"):
-        return adapter.build_request(history_turns, question, req_cfg)
+        try:
+            return adapter.build_request(history_turns, question, req_cfg, attachments=attachments)
+        except TypeError:
+            return adapter.build_request(history_turns, question, req_cfg)
 
     fmt = str(req_cfg.get("format") or "gemini-contents").lower()
     extra_body = req_cfg.get("extra_body") or {}
+    att_parts = [
+        p
+        for p in (_attachment_to_genai_part(a) for a in (attachments or []) if isinstance(a, dict))
+        if p is not None
+    ]
 
     if fmt == "gemini-contents":
         contents: list[dict[str, Any]] = []
         for turn in history_turns:
             contents.append({"role": "user", "parts": [{"text": turn["question"]}]})
             contents.append({"role": "model", "parts": [{"text": turn["answer"]}]})
-        contents.append({"role": "user", "parts": [{"text": question}]})
+        user_parts: list[dict[str, Any]] = [{"text": question}, *att_parts]
+        contents.append({"role": "user", "parts": user_parts})
         body: dict[str, Any] = {"contents": contents}
     elif fmt == "openai-messages":
-        messages: list[dict[str, str]] = []
+        messages: list[dict[str, Any]] = []
         for turn in history_turns:
             messages.append({"role": "user", "content": turn["question"]})
             messages.append({"role": "assistant", "content": turn["answer"]})
-        messages.append({"role": "user", "content": question})
+        if att_parts:
+            oai_content: list[dict[str, Any]] = [{"type": "text", "text": question}]
+            for a in attachments or []:
+                if str(a.get("mime_type", "")).startswith("image/") and a.get("data_b64"):
+                    oai_content.append(
+                        {
+                            "type": "image_url",
+                            "image_url": {"url": f"data:{a['mime_type']};base64,{a['data_b64']}"},
+                        }
+                    )
+            messages.append({"role": "user", "content": oai_content})
+        else:
+            messages.append({"role": "user", "content": question})
         body = {"messages": messages}
     elif fmt == "simple-chat":
         body = {
@@ -644,12 +725,22 @@ def _build_request_body(
                 {"user": t["question"], "assistant": t["answer"]} for t in history_turns
             ],
         }
+        if attachments:
+            body["attachments"] = attachments
     elif fmt == "adk-reasoning-engine":
         class_method = str(req_cfg.get("class_method") or "async_stream_query")
         eff_user_id = str(user_id or req_cfg.get("user_id") or "ask-eval-user")
+        adk_message: str | dict[str, Any]
+        if att_parts:
+            adk_message = {
+                "role": "user",
+                "parts": [{"text": question}, *att_parts],
+            }
+        else:
+            adk_message = question
         adk_input: dict[str, Any] = {
             "user_id": eff_user_id,
-            "message": question,
+            "message": adk_message,
         }
         if session_id:
             adk_input["session_id"] = session_id
@@ -760,9 +851,14 @@ def _parse_adk_event(
     final_parts: list[str],
     sources: list[Any],
     grounding_chunks: list[dict[str, Any]],
+    *,
     tool_events: list[dict[str, Any]] | None = None,
+    tool_calls: list[dict[str, Any]] | None = None,
+    state_deltas: list[dict[str, Any]] | None = None,
+    artifact_deltas: list[dict[str, Any]] | None = None,
+    authors: list[str] | None = None,
 ) -> str | None:
-    """Extract non-thought assistant text, tool events, sources, and errors from an ADK Event payload."""
+    """Extract non-thought assistant text, tool events/calls, state deltas, sources, and errors from an ADK Event payload."""
     if isinstance(payload, list):
         last_err: str | None = None
         for item in payload:
@@ -773,6 +869,10 @@ def _parse_adk_event(
                 sources,
                 grounding_chunks,
                 tool_events=tool_events,
+                tool_calls=tool_calls,
+                state_deltas=state_deltas,
+                artifact_deltas=artifact_deltas,
+                authors=authors,
             )
             if err:
                 last_err = err
@@ -796,7 +896,15 @@ def _parse_adk_event(
             sources,
             grounding_chunks,
             tool_events=tool_events,
+            tool_calls=tool_calls,
+            state_deltas=state_deltas,
+            artifact_deltas=artifact_deltas,
+            authors=authors,
         )
+
+    author = str(payload.get("author") or "").strip()
+    if author and authors is not None and author not in authors:
+        authors.append(author)
 
     err_val = payload.get("error") or payload.get("error_message") or payload.get("errorMessage")
     stream_error: str | None = None
@@ -823,6 +931,15 @@ def _parse_adk_event(
                         title = rc.get("title") or rc.get("uri")
                         if title and title not in sources:
                             sources.append(title)
+
+    actions = payload.get("actions")
+    if isinstance(actions, dict):
+        sd = actions.get("state_delta") or actions.get("stateDelta")
+        if isinstance(sd, dict) and sd and state_deltas is not None:
+            state_deltas.append(_truncate_nested(sd))
+        ad = actions.get("artifact_delta") or actions.get("artifactDelta")
+        if isinstance(ad, dict) and ad and artifact_deltas is not None:
+            artifact_deltas.append(dict(ad))
 
     content = payload.get("content")
     if isinstance(content, dict):
@@ -874,6 +991,43 @@ def _parse_adk_event(
                             tool_events.append(ev_res)
                     if part.get("thought") is True:
                         continue
+                    fc = part.get("function_call") or part.get("functionCall")
+                    if isinstance(fc, dict) and tool_calls is not None:
+                        tool_calls.append(
+                            {
+                                "id": str(fc.get("id") or ""),
+                                "name": str(fc.get("name") or ""),
+                                "args": _truncate_nested(fc.get("args") or {}),
+                                "author": author,
+                                "status": "called",
+                            }
+                        )
+                    fr = part.get("function_response") or part.get("functionResponse")
+                    if isinstance(fr, dict) and tool_calls is not None:
+                        fr_id = str(fr.get("id") or "")
+                        fr_name = str(fr.get("name") or "")
+                        fr_resp = _truncate_nested(fr.get("response"))
+                        matched = False
+                        for tc in reversed(tool_calls):
+                            if "response" in tc:
+                                continue
+                            if (fr_id and tc.get("id") == fr_id) or (
+                                not fr_id and fr_name and tc.get("name") == fr_name
+                            ) or (fr_name and tc.get("name") == fr_name):
+                                tc["response"] = fr_resp
+                                tc["status"] = "responded"
+                                matched = True
+                                break
+                        if not matched:
+                            tool_calls.append(
+                                {
+                                    "id": fr_id,
+                                    "name": fr_name,
+                                    "author": author,
+                                    "response": fr_resp,
+                                    "status": "responded",
+                                }
+                            )
                     txt = part.get("text")
                     if isinstance(txt, str) and txt:
                         event_texts.append(txt)
@@ -969,6 +1123,89 @@ async def _create_adk_session(
     raise RuntimeError(last_err or "Failed to create ADK session")
 
 
+async def _get_adk_session(
+    client: httpx.AsyncClient,
+    *,
+    endpoint_url: str,
+    auth_cfg: dict[str, Any],
+    user_id: str,
+    session_id: str,
+    explicit_token: str | None = None,
+    extra_headers: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """Best-effort fetch of ADK session state before session deletion."""
+    query_url = _reasoning_engine_query_url(endpoint_url)
+    try:
+        headers = {"Content-Type": "application/json"}
+        headers.update(
+            await _build_auth_headers_async(auth_cfg, explicit_token=explicit_token)
+        )
+        if isinstance(extra_headers, dict):
+            headers.update({str(k): str(v) for k, v in extra_headers.items()})
+        resp = await client.post(
+            query_url,
+            headers=headers,
+            json={
+                "class_method": "get_session",
+                "input": {"user_id": user_id, "session_id": session_id},
+            },
+        )
+        if resp.status_code != 200:
+            return None
+        data = resp.json()
+        if isinstance(data, dict):
+            out = data.get("output")
+            return out if isinstance(out, dict) else data
+    except Exception:
+        return None
+    return None
+
+
+def _summarize_session_state(session_obj: dict[str, Any] | None) -> dict[str, Any]:
+    """Extract structured diagnostic fields from ADK session state without bloating DB rows."""
+    if not isinstance(session_obj, dict):
+        return {}
+    state = session_obj.get("state")
+    if not isinstance(state, dict):
+        state = session_obj
+    if not isinstance(state, dict) or not state:
+        return {}
+
+    summary: dict[str, Any] = {
+        "state_keys": sorted(str(k) for k in state.keys()),
+    }
+    for key in (
+        "uploaded_files",
+        "image_generation_logs",
+        "slide_mutation_logs",
+        "visual_critique_history",
+        "visual_critic_loops",
+        "latest_html_preview",
+        "exported_presentations",
+        "storyline_options",
+    ):
+        if key in state and state[key] not in (None, {}, []):
+            summary[key] = _truncate_nested(state[key], max_str=1200, max_items=20)
+
+    if isinstance(state.get("design_candidates"), dict):
+        summary["design_candidates"] = {
+            str(k): {
+                sub_k: v
+                for sub_k, v in val.items()
+                if sub_k not in ("html", "raw_html", "data_b64")
+            }
+            if isinstance(val, dict)
+            else str(val)[:200]
+            for k, val in list(state["design_candidates"].items())[:8]
+        }
+    elif isinstance(state.get("design_candidates"), list):
+        summary["design_candidates"] = _truncate_nested(state["design_candidates"], max_str=600, max_items=8)
+
+    if isinstance(state.get("rendered_slides"), (dict, list)):
+        summary["rendered_slides_count"] = len(state["rendered_slides"])
+    return summary
+
+
 async def _delete_adk_session(
     client: httpx.AsyncClient,
     *,
@@ -1038,6 +1275,433 @@ def _parse_retry_after(headers: httpx.Headers | None) -> float | None:
         return None
 
 
+def _safe_path_segment(value: str, fallback: str = "item") -> str:
+    cleaned = re.sub(r"[^a-zA-Z0-9._-]+", "_", (value or "").strip()).strip("._-")
+    return cleaned or fallback
+
+
+def _resolve_turn_attachments(
+    raw_attachments: Any,
+    fixtures_dir: Path | None,
+    *,
+    max_bytes: int | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Return (persisted_descriptors_without_b64, runtime_descriptors_with_b64)."""
+    normalized = normalize_attachments(raw_attachments)
+    persisted: list[dict[str, Any]] = []
+    runtime: list[dict[str, Any]] = []
+
+    for att in normalized:
+        p_entry = {k: v for k, v in att.items() if k != "data_b64"}
+        r_entry = dict(att)
+
+        if not r_entry.get("data_b64"):
+            raw_bytes: bytes | None = None
+            fid = str(att.get("fixture_id") or "").strip()
+            if fid and fixtures_dir is not None and fixtures_dir.is_dir():
+                if "/" not in fid and "\\" not in fid and ".." not in fid:
+                    cands = [
+                        p
+                        for p in sorted(fixtures_dir.glob(f"{fid}__*"))
+                        if p.is_file() and not p.name.endswith(".meta.json")
+                    ]
+                    if not cands:
+                        exact = fixtures_dir / fid
+                        if exact.is_file():
+                            cands = [exact]
+                    if cands:
+                        raw_bytes = cands[0].read_bytes()
+            elif att.get("path"):
+                lp = Path(str(att["path"])).expanduser()
+                if lp.is_file():
+                    raw_bytes = lp.read_bytes()
+
+            if raw_bytes is not None:
+                if max_bytes is not None and len(raw_bytes) > max_bytes:
+                    raise ValueError(
+                        f"Attachment '{att.get('name')}' ({len(raw_bytes)} bytes) exceeds max limit ({max_bytes} bytes)."
+                    )
+                r_entry["data_b64"] = base64.b64encode(raw_bytes).decode("ascii")
+                r_entry.setdefault("size_bytes", len(raw_bytes))
+                p_entry.setdefault("size_bytes", len(raw_bytes))
+
+        persisted.append(p_entry)
+        runtime.append(r_entry)
+
+    return persisted, runtime
+
+
+_ARTIFACT_URL_RE = re.compile(r"(?:https?|gs)://[^\s<>\"')\]]+")
+_ARTIFACT_EXT_KIND: dict[str, str] = {
+    ".pptx": "pptx",
+    ".html": "html",
+    ".htm": "html",
+    ".png": "image",
+    ".jpg": "image",
+    ".jpeg": "image",
+    ".webp": "image",
+    ".gif": "image",
+    ".pdf": "pdf",
+    ".docx": "docx",
+    ".xlsx": "xlsx",
+}
+
+
+def _infer_artifact_kind(url: str, key_hint: str = "") -> str | None:
+    parsed = urlparse(url)
+    ext = Path(unquote(parsed.path)).suffix.lower()
+    if ext in _ARTIFACT_EXT_KIND:
+        return _ARTIFACT_EXT_KIND[ext]
+    kh = key_hint.lower()
+    if any(tok in kh for tok in ("html_preview", "latest_html_preview")):
+        return "html"
+    if any(tok in kh for tok in ("exported_presentations", "pptx")):
+        return "pptx"
+    if any(tok in kh for tok in ("generated_images", "rendered_slides")):
+        return "image"
+    return None
+
+
+def _canonical_artifact_key(url: str) -> str:
+    """Normalize equivalent GCS URLs (gs://, storage.cloud.google.com, storage.googleapis.com) for deduplication."""
+    raw = (url or "").strip()
+    if not raw:
+        return ""
+    if raw.startswith("gs://"):
+        bkt, _, obj = raw[5:].partition("/")
+        if bkt and obj:
+            return f"gcs://{bkt}/{unquote(obj)}"
+        return raw
+    parsed = urlparse(raw)
+    if parsed.netloc == "storage.cloud.google.com":
+        parts = parsed.path.lstrip("/").split("/", 1)
+        if len(parts) == 2 and parts[0] and parts[1]:
+            return f"gcs://{parts[0]}/{unquote(parts[1])}"
+    elif parsed.netloc == "storage.googleapis.com":
+        path = parsed.path.lstrip("/")
+        if path.startswith("storage/v1/b/"):
+            rest = path[len("storage/v1/b/"):]
+            bkt, sep, tail = rest.partition("/o/")
+            if bkt and sep and tail:
+                return f"gcs://{bkt}/{unquote(tail)}"
+        else:
+            parts = path.split("/", 1)
+            if len(parts) == 2 and parts[0] and parts[1]:
+                return f"gcs://{parts[0]}/{unquote(parts[1])}"
+    return raw
+
+
+def _extract_artifact_candidates(obj: Any, key_hint: str = "") -> list[dict[str, str]]:
+    """Recursively collect downloadable artifact URLs (HTML previews, PPTX, images, docs)."""
+    found: list[dict[str, str]] = []
+    seen_keys: set[str] = set()
+
+    def _walk(val: Any, hint: str) -> None:
+        if isinstance(val, str):
+            for match in _ARTIFACT_URL_RE.findall(val):
+                cleaned = match.rstrip(".,;:!?")
+                canon = _canonical_artifact_key(cleaned)
+                if not cleaned or canon in seen_keys:
+                    continue
+                kind = _infer_artifact_kind(cleaned, hint)
+                if kind:
+                    seen_keys.add(canon)
+                    found.append({"url": cleaned, "kind": kind, "source_key": hint})
+        elif isinstance(val, list):
+            for item in val:
+                _walk(item, hint)
+        elif isinstance(val, dict):
+            for k, v in val.items():
+                k_str = str(k)
+                child_hint = k_str if k_str not in ("url", "download_url", "uri", "href", "path") else (hint or k_str)
+                _walk(v, child_hint)
+
+    _walk(obj, key_hint)
+    return found
+
+
+async def _download_artifact_bytes(
+    client: httpx.AsyncClient,
+    url: str,
+    *,
+    explicit_token: str | None = None,
+    gcloud_account: str | None = None,
+) -> tuple[bytes, str]:
+    """Download artifact bytes from local HTTP, signed GCS, gs://, or storage.cloud.google.com."""
+    parsed = urlparse(url)
+    download_url = url
+    headers: dict[str, str] = {}
+    need_gcloud_bearer = False
+
+    if url.startswith("gs://"):
+        bkt, _, obj = url[5:].partition("/")
+        if not bkt or not obj:
+            raise ValueError(f"Invalid gs:// URI: {url}")
+        download_url = f"https://storage.googleapis.com/storage/v1/b/{bkt}/o/{quote(obj, safe='')}?alt=media"
+        need_gcloud_bearer = True
+    elif parsed.netloc == "storage.cloud.google.com":
+        parts = parsed.path.lstrip("/").split("/", 1)
+        if len(parts) != 2 or not parts[0] or not parts[1]:
+            raise ValueError(f"Invalid storage.cloud.google.com URL: {url}")
+        bkt = parts[0]
+        obj = unquote(parts[1])
+        download_url = f"https://storage.googleapis.com/storage/v1/b/{bkt}/o/{quote(obj, safe='')}?alt=media"
+        need_gcloud_bearer = True
+
+    if need_gcloud_bearer:
+        tok = await asyncio.to_thread(
+            get_gcloud_access_token,
+            explicit_token=explicit_token,
+            gcloud_account=gcloud_account,
+        )
+        headers["Authorization"] = f"Bearer {tok}"
+
+    resp = await client.get(download_url, headers=headers, follow_redirects=True)
+    if (
+        not need_gcloud_bearer
+        and parsed.netloc == "storage.googleapis.com"
+        and resp.status_code in (401, 403)
+        and "Signature=" not in parsed.query
+        and "X-Goog-Signature=" not in parsed.query
+    ):
+        tok = await asyncio.to_thread(
+            get_gcloud_access_token,
+            explicit_token=explicit_token,
+            gcloud_account=gcloud_account,
+        )
+        resp = await client.get(
+            download_url,
+            headers={"Authorization": f"Bearer {tok}"},
+            follow_redirects=True,
+        )
+
+    if resp.status_code != 200:
+        raise RuntimeError(f"HTTP {resp.status_code} downloading {url}")
+
+    ctype = (resp.headers.get("content-type") or "").split(";", 1)[0].strip()
+    return resp.content, ctype
+
+
+async def _download_and_inspect_artifacts(
+    client: httpx.AsyncClient,
+    candidates: list[dict[str, str]],
+    *,
+    artifacts_dir: Path,
+    suite_id: str,
+    run_tag: str,
+    turn_num: int,
+    explicit_token: str | None = None,
+    gcloud_account: str | None = None,
+) -> list[dict[str, Any]]:
+    """Download candidate artifacts into artifacts_dir and inspect .pptx / .html outputs."""
+    safe_suite = _safe_path_segment(suite_id, fallback="default")
+    safe_run = _safe_path_segment(run_tag, fallback="run")
+    run_dir = artifacts_dir / safe_suite / safe_run
+    run_dir.mkdir(parents=True, exist_ok=True)
+    web_prefix = f"/api/eval/artifacts/{safe_suite}/{safe_run}"
+
+    artifacts_out: list[dict[str, Any]] = []
+    for idx, cand in enumerate(candidates, 1):
+        url = cand["url"]
+        kind = cand["kind"]
+        parsed = urlparse(url)
+        raw_name = Path(unquote(parsed.path)).name
+        default_ext = {"pptx": ".pptx", "html": ".html", "image": ".png", "pdf": ".pdf", "docx": ".docx", "xlsx": ".xlsx"}.get(kind, ".bin")
+        base_name = _safe_path_segment(raw_name, fallback=f"turn{turn_num}_artifact_{idx}{default_ext}")
+        if not Path(base_name).suffix:
+            base_name = f"{base_name}{default_ext}"
+        target_path = run_dir / base_name
+        if target_path.exists():
+            target_path = run_dir / f"t{turn_num}_{idx}_{base_name}"
+        filename = target_path.name
+
+        try:
+            raw_bytes, ctype = await _download_artifact_bytes(
+                client,
+                url,
+                explicit_token=explicit_token,
+                gcloud_account=gcloud_account,
+            )
+            await asyncio.to_thread(target_path.write_bytes, raw_bytes)
+        except Exception as exc:
+            artifacts_out.append(
+                {
+                    "kind": kind,
+                    "filename": filename,
+                    "source_url": url,
+                    "error": str(exc),
+                }
+            )
+            continue
+
+        mime_type = ctype or infer_mime_type(filename)
+        entry: dict[str, Any] = {
+            "kind": kind,
+            "filename": filename,
+            "mime_type": mime_type,
+            "size_bytes": len(raw_bytes),
+            "source_url": url,
+            "local_path": str(target_path),
+            "url": f"{web_prefix}/{filename}",
+        }
+
+        if kind == "pptx":
+            slides_subdir_name = f"{target_path.stem}_slides"
+            slides_dir = run_dir / slides_subdir_name
+            try:
+                pptx_info = await asyncio.to_thread(
+                    inspect_pptx_file,
+                    target_path,
+                    output_images_dir=slides_dir,
+                    file_prefix=f"{target_path.stem}_slide",
+                )
+                for img_meta in pptx_info.get("rendered_images") or []:
+                    if isinstance(img_meta, dict) and img_meta.get("filename"):
+                        img_meta["url"] = f"{web_prefix}/{slides_subdir_name}/{img_meta['filename']}"
+                entry["pptx_inspection"] = pptx_info
+            except Exception as exc:
+                entry["inspection_error"] = str(exc)
+        elif kind == "html":
+            imgs_subdir_name = f"{target_path.stem}_html_imgs"
+            imgs_dir = run_dir / imgs_subdir_name
+            try:
+                slide_imgs = await asyncio.to_thread(
+                    extract_html_embedded_images,
+                    raw_bytes,
+                    imgs_dir,
+                )
+                for img_meta in slide_imgs:
+                    if isinstance(img_meta, dict) and img_meta.get("filename"):
+                        img_meta["url"] = f"{web_prefix}/{imgs_subdir_name}/{img_meta['filename']}"
+                if slide_imgs:
+                    entry["slide_images"] = slide_imgs
+            except Exception as exc:
+                entry["inspection_error"] = str(exc)
+
+        artifacts_out.append(entry)
+
+    return artifacts_out
+
+
+def _evaluate_turn_assertions(
+    assertions: dict[str, Any] | None,
+    raw_response: dict[str, Any],
+    session_summary: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """Evaluate deterministic per-turn assertions (tool names, artifacts, slide counts, overlaps)."""
+    if not isinstance(assertions, dict) or not assertions:
+        return None
+
+    tool_calls = raw_response.get("tool_calls") or []
+    called_tools = {
+        str(tc.get("name") or "").strip()
+        for tc in tool_calls
+        if isinstance(tc, dict) and tc.get("name")
+    }
+    called_tools_and_authors = called_tools | {
+        str(a).strip() for a in (raw_response.get("authors") or []) if a
+    }
+    artifacts = raw_response.get("artifacts") or []
+    sess = session_summary if isinstance(session_summary, dict) else (raw_response.get("session_state_summary") or {})
+
+    checks: list[dict[str, Any]] = []
+
+    req_tools = assertions.get("required_tools")
+    if isinstance(req_tools, list) and req_tools:
+        missing = [str(t) for t in req_tools if str(t) not in called_tools_and_authors]
+        checks.append(
+            {
+                "name": "required_tools",
+                "passed": len(missing) == 0,
+                "detail": "All required tools called." if not missing else f"Missing required tools: {', '.join(missing)}",
+            }
+        )
+
+    forb_tools = assertions.get("forbidden_tools")
+    if isinstance(forb_tools, list) and forb_tools:
+        hit = [str(t) for t in forb_tools if str(t) in called_tools]
+        checks.append(
+            {
+                "name": "forbidden_tools",
+                "passed": len(hit) == 0,
+                "detail": "No forbidden tools called." if not hit else f"Forbidden tools called: {', '.join(hit)}",
+            }
+        )
+
+    if assertions.get("require_html_preview"):
+        has_html = any(isinstance(a, dict) and a.get("kind") == "html" and not a.get("error") for a in artifacts) or bool(
+            sess.get("latest_html_preview")
+        )
+        checks.append(
+            {
+                "name": "require_html_preview",
+                "passed": has_html,
+                "detail": "HTML preview artifact present." if has_html else "Expected an HTML preview artifact, none found.",
+            }
+        )
+
+    pptx_arts = [a for a in artifacts if isinstance(a, dict) and a.get("kind") == "pptx" and not a.get("error")]
+    if assertions.get("require_pptx"):
+        has_pptx = len(pptx_arts) > 0
+        checks.append(
+            {
+                "name": "require_pptx",
+                "passed": has_pptx,
+                "detail": "PPTX artifact present." if has_pptx else "Expected a downloadable .pptx artifact, none found.",
+            }
+        )
+
+    if assertions.get("min_slides") is not None:
+        min_slides = int(assertions["min_slides"])
+        counts = [
+            int((a.get("pptx_inspection") or {}).get("slide_count", 0))
+            for a in pptx_arts
+            if isinstance(a.get("pptx_inspection"), dict)
+        ]
+        if not counts and isinstance(raw_response.get("verification_receipt"), dict):
+            rc = raw_response["verification_receipt"].get("slide_count")
+            if rc is not None:
+                counts.append(int(rc))
+        observed = max(counts) if counts else 0
+        passed = observed >= min_slides
+        checks.append(
+            {
+                "name": "min_slides",
+                "passed": passed,
+                "detail": f"Observed {observed} slide(s) (min required: {min_slides}).",
+            }
+        )
+
+    if assertions.get("max_overlaps") is not None:
+        max_ov = int(assertions["max_overlaps"])
+        overlaps = [
+            int((a.get("pptx_inspection") or {}).get("overlap_count", 0))
+            for a in pptx_arts
+            if isinstance(a.get("pptx_inspection"), dict)
+        ]
+        observed_ov = max(overlaps) if overlaps else 0
+        passed = observed_ov <= max_ov
+        checks.append(
+            {
+                "name": "max_overlaps",
+                "passed": passed,
+                "detail": f"Observed {observed_ov} shape overlap(s) (max allowed: {max_ov}).",
+            }
+        )
+
+    if not checks:
+        return None
+    passed_count = sum(1 for c in checks if c["passed"])
+    passed_all = passed_count == len(checks)
+    return {
+        "passed": passed_all,
+        "passed_all": passed_all,
+        "passed_count": passed_count,
+        "total_count": len(checks),
+        "checks": checks,
+    }
+
+
 async def execute_turn(
     history_turns: list[dict[str, str]],
     question: str,
@@ -1050,6 +1714,7 @@ async def execute_turn(
     *,
     session_id: str | None = None,
     user_id: str | None = None,
+    attachments: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Execute one conversation turn against the configured agent endpoint with retries."""
     resolved_cfg = _apply_endpoint_autodetect(config)
@@ -1068,6 +1733,7 @@ async def execute_turn(
         adapter=adapter,
         session_id=session_id,
         user_id=user_id,
+        attachments=attachments,
     )
 
     for attempt in range(max_retries):
@@ -1077,6 +1743,10 @@ async def execute_turn(
         sources: list[Any] = []
         grounding_chunks: list[dict[str, Any]] = []
         tool_events: list[dict[str, Any]] = []
+        tool_calls: list[dict[str, Any]] = []
+        state_deltas: list[dict[str, Any]] = []
+        artifact_deltas: list[dict[str, Any]] = []
+        authors: list[str] = []
         stream_error: str | None = None
         retry_after_s: float | None = None
 
@@ -1118,6 +1788,10 @@ async def execute_turn(
                             sources,
                             grounding_chunks,
                             tool_events=tool_events,
+                            tool_calls=tool_calls,
+                            state_deltas=state_deltas,
+                            artifact_deltas=artifact_deltas,
+                            authors=authors,
                         )
                     else:
                         stream_error = _parse_json_payload(
@@ -1164,6 +1838,10 @@ async def execute_turn(
                                         sources,
                                         grounding_chunks,
                                         tool_events=tool_events,
+                                        tool_calls=tool_calls,
+                                        state_deltas=state_deltas,
+                                        artifact_deltas=artifact_deltas,
+                                        authors=authors,
                                     )
                                 else:
                                     err = _parse_json_payload(
@@ -1214,6 +1892,14 @@ async def execute_turn(
             raw_response["tool_events"] = tool_events
         if grounding_chunks:
             raw_response["grounding_metadata"] = {"grounding_chunks": grounding_chunks}
+        if tool_calls:
+            raw_response["tool_calls"] = tool_calls
+        if state_deltas:
+            raw_response["state_deltas"] = state_deltas
+        if artifact_deltas:
+            raw_response["artifact_deltas"] = artifact_deltas
+        if authors:
+            raw_response["authors"] = authors
         if stream_error:
             raw_response["error"] = stream_error
         return {"raw_response": raw_response, "error": stream_error}
@@ -1224,39 +1910,51 @@ async def execute_turn(
     }
 
 
-def _normalize_item_turns(item: dict[str, Any]) -> list[dict[str, str]]:
+def _normalize_item_turns(item: dict[str, Any]) -> list[dict[str, Any]]:
     """Normalize a multi-turn ('turns' list) or single-turn ('question') test item."""
     raw_turns = item.get("turns")
-    normalized: list[dict[str, str]] = []
+    normalized: list[dict[str, Any]] = []
     if isinstance(raw_turns, list):
         for t in raw_turns:
             if not isinstance(t, dict):
                 continue
-            q = (t.get("question") or "").strip()
-            if not q:
+            q = str(t.get("question") or "").strip()
+            atts = normalize_attachments(t.get("attachments"))
+            if not q and not atts:
                 continue
+            if not q and atts:
+                q = f"[Attached {', '.join(a['name'] for a in atts)}]"
             exp = merge_expected_fields(t)
-            normalized.append(
-                {
-                    "question": q,
-                    "expected": exp,
-                    "expected_answer": str(t.get("expected_answer") or ""),
-                    "expected_behavior": str(t.get("expected_behavior") or ""),
-                }
-            )
-        return normalized
-
-    q = (item.get("question") or "").strip()
-    if q:
-        exp = merge_expected_fields(item)
-        normalized.append(
-            {
+            turn_obj: dict[str, Any] = {
                 "question": q,
                 "expected": exp,
-                "expected_answer": str(item.get("expected_answer") or ""),
-                "expected_behavior": str(item.get("expected_behavior") or ""),
+                "expected_answer": str(t.get("expected_answer") or ""),
+                "expected_behavior": str(t.get("expected_behavior") or ""),
             }
-        )
+            if atts:
+                turn_obj["attachments"] = atts
+            if isinstance(t.get("assertions"), dict) and t["assertions"]:
+                turn_obj["assertions"] = dict(t["assertions"])
+            normalized.append(turn_obj)
+        return normalized
+
+    q = str(item.get("question") or "").strip()
+    atts = normalize_attachments(item.get("attachments"))
+    if q or atts:
+        if not q and atts:
+            q = f"[Attached {', '.join(a['name'] for a in atts)}]"
+        exp = merge_expected_fields(item)
+        turn_obj = {
+            "question": q,
+            "expected": exp,
+            "expected_answer": str(item.get("expected_answer") or ""),
+            "expected_behavior": str(item.get("expected_behavior") or ""),
+        }
+        if atts:
+            turn_obj["attachments"] = atts
+        if isinstance(item.get("assertions"), dict) and item["assertions"]:
+            turn_obj["assertions"] = dict(item["assertions"])
+        normalized.append(turn_obj)
     return normalized
 
 
@@ -1367,8 +2065,138 @@ async def evaluate_turn_result(
     )
     unified_expected = merge_expected_fields(record)
 
+    extra_sections: list[str] = []
+
+    input_atts = record.get("attachments") or []
+    if input_atts:
+        att_lines = [
+            f"- `{a.get('name', 'attachment')}` ({a.get('mime_type', 'application/octet-stream')})"
+            for a in input_atts
+            if isinstance(a, dict)
+        ]
+        if att_lines:
+            extra_sections.append("### Input Attachments\n" + "\n".join(att_lines))
+
+    tool_calls = raw_resp.get("tool_calls") or []
+    authors = raw_resp.get("authors") or []
+    if tool_calls or authors:
+        tc_payload = {
+            "authors": authors,
+            "tool_calls": _truncate_nested(tool_calls, max_str=800, max_items=20),
+        }
+        extra_sections.append(
+            "### Tool Calls\n```json\n"
+            + json.dumps(tc_payload, ensure_ascii=False, indent=2)
+            + "\n```"
+        )
+
+    sess_summary = raw_resp.get("session_state_summary") or {}
+    if sess_summary:
+        extra_sections.append(
+            "### Session State Logs\n```json\n"
+            + json.dumps(_truncate_nested(sess_summary, max_str=800, max_items=20), ensure_ascii=False, indent=2)
+            + "\n```"
+        )
+
+    assertion_res = raw_resp.get("assertion_results") or {}
+    if assertion_res:
+        extra_sections.append(
+            "### Deterministic Assertions\n```json\n"
+            + json.dumps(assertion_res, ensure_ascii=False, indent=2)
+            + "\n```"
+        )
+
+    artifacts = raw_resp.get("artifacts") or []
+    ver_receipt = raw_resp.get("verification_receipt")
+    if artifacts or ver_receipt:
+        art_lines: list[str] = []
+        if ver_receipt:
+            art_lines.append(
+                f"- **Verification Receipt**: `{json.dumps(ver_receipt, ensure_ascii=False)}`"
+            )
+        for art in artifacts:
+            if not isinstance(art, dict):
+                continue
+            if art.get("error"):
+                art_lines.append(f"- `{art.get('filename', 'artifact')}` ({art.get('kind')}): DOWNLOAD ERROR: {art['error']}")
+                continue
+            line = f"- `{art.get('filename', 'artifact')}` (`{art.get('kind')}`, {art.get('size_bytes', 0)} bytes)"
+            if art.get("slide_images"):
+                line += f" — extracted {len(art['slide_images'])} visual slide image(s)"
+            art_lines.append(line)
+            pinsp = art.get("pptx_inspection")
+            if isinstance(pinsp, dict):
+                if pinsp.get("qa_warnings"):
+                    art_lines.append(
+                        "  - **PPTX QA Warnings**: " + "; ".join(str(w) for w in pinsp["qa_warnings"][:10])
+                    )
+                if pinsp.get("python_repr"):
+                    art_lines.append(f"```python\n{pinsp['python_repr'][:6000]}\n```")
+        if art_lines:
+            extra_sections.append(
+                "### Output Artifacts & Programmatic PPTX Inspection\n" + "\n".join(art_lines)
+            )
+
+    extra_context_block = ("\n\n" + "\n\n".join(extra_sections)) if extra_sections else ""
+
+    # Collect visual image Parts (input images, HTML slide WebPs, PPTX slide PNGs, direct image outputs)
+    image_parts: list[Any] = []
+    max_judge_images = 12
+    max_single_image_bytes = 8 * 1024 * 1024
+
+    def _append_image_bytes(raw_bytes: bytes | None, mime: str) -> None:
+        if len(image_parts) >= max_judge_images or not raw_bytes:
+            return
+        if len(raw_bytes) > max_single_image_bytes:
+            return
+        norm_mime = mime.split(";", 1)[0].strip().lower()
+        if not norm_mime.startswith("image/"):
+            return
+        image_parts.append(types.Part.from_bytes(data=raw_bytes, mime_type=norm_mime))
+
+    def _append_image_path(path_str: Any, mime: str) -> None:
+        if len(image_parts) >= max_judge_images or not path_str:
+            return
+        p = Path(str(path_str))
+        if p.is_file():
+            try:
+                _append_image_bytes(p.read_bytes(), mime)
+            except Exception:
+                pass
+
+    for att in (record.get("_runtime_attachments") or input_atts):
+        if not isinstance(att, dict):
+            continue
+        mime = str(att.get("mime_type") or "")
+        if mime.startswith("image/") and isinstance(att.get("data_b64"), str) and att["data_b64"]:
+            try:
+                _append_image_bytes(base64.b64decode(att["data_b64"]), mime)
+            except Exception:
+                pass
+
+    for art in artifacts:
+        if not isinstance(art, dict) or art.get("error"):
+            continue
+        if art.get("kind") == "image":
+            _append_image_path(art.get("local_path"), str(art.get("mime_type") or "image/png"))
+        for simg in art.get("slide_images") or []:
+            if isinstance(simg, dict):
+                _append_image_path(simg.get("path"), str(simg.get("mime_type") or "image/webp"))
+        pinsp = art.get("pptx_inspection")
+        if isinstance(pinsp, dict):
+            for rimg in pinsp.get("rendered_images") or []:
+                if isinstance(rimg, dict):
+                    _append_image_path(rimg.get("path"), str(rimg.get("mime_type") or "image/png"))
+
+    multimodal_note = ""
+    if image_parts:
+        multimodal_note = (
+            f"\n- **Visual Attachments Included**: {len(image_parts)} image(s) attached to this evaluation request "
+            "(inspect visual layout, typography, colors, overlap, and alignment carefully)."
+        )
+
     eval_prompt = f"""You are a strict Eval QA Evaluator for {agent_name}.
-Evaluate the following Eval conversation turn by comparing `actual_answer` (and its citations/grounding) against the unified `expectation`, taking into account any prior conversation history.
+Evaluate the following Eval conversation turn by comparing `actual_answer` (and its citations/grounding, tool calls, session logs, and inspected visual/file artifacts) against the unified `expectation`, taking into account any prior conversation history.
 
 {history_block}### Current Eval Turn to Evaluate
 - **ID**: {record.get("id")}
@@ -1378,14 +2206,15 @@ Evaluate the following Eval conversation turn by comparing `actual_answer` (and 
 {unified_expected or "(None specified)"}
 - **Actual Answer**:
 {actual_answer}
-- **Retrieved Sources / Grounding Info**: {grounding_info}
+- **Retrieved Sources / Grounding Info**: {grounding_info}{multimodal_note}{extra_context_block}
 
 ### Core Evaluation Guidelines
 1. **Behavior Check (`behavior_check`)**:
-   - Verify `actual_answer` obeys all positive behavioral requirements and negative constraints stated in `expectation` (language/tone, multi-turn context retention, citation formatting, refusal/scope rules, and no hallucinated or fabricated facts).
+   - Verify `actual_answer` obeys all positive behavioral requirements and negative constraints stated in `expectation` (language/tone, multi-turn context retention, citation formatting, tool invocation, refusal/scope rules, and no hallucinated or fabricated facts).
+   - If Deterministic Assertions failed (`passed: false`), `behavior_check` should explain the failed assertion(s) and fail unless clearly excused.
    - Start with `"PASS - ..."` or `"FAIL - ..."`.
 2. **Answer Check (`answer_check`)**:
-   - Verify `actual_answer` conveys the core factual/functional substance required by `expectation`.
+   - Verify `actual_answer` (and any generated HTML/PPTX/image artifacts) conveys the core factual/functional substance required by `expectation`.
    - Start with `"PASS - ..."`, `"PARTIAL - ..."`, or `"FAIL - ..."`.
 3. **Overall Status (`status`) and Score (`score`)**:
    - `"PASS"` (`score`: `1.0`): Both `behavior_check` and `answer_check` are `PASS`.
@@ -1407,6 +2236,7 @@ Return a JSON object with keys: `status` ("PASS", "PARTIAL", or "FAIL"), `score`
         "required": ["status", "score", "behavior_check", "answer_check", "comment"],
     }
 
+    contents_payload: Any = [eval_prompt, *image_parts] if image_parts else eval_prompt
     score_map = {"PASS": 1.0, "PARTIAL": 0.5, "FAIL": 0.0}
     last_err = ""
 
@@ -1415,7 +2245,7 @@ Return a JSON object with keys: `status` ("PASS", "PARTIAL", or "FAIL"), `score`
             await judge_rate_limiter.acquire()
         resp = await client.aio.models.generate_content(
             model=judge_model,
-            contents=eval_prompt,
+            contents=contents_payload,
             config=types.GenerateContentConfig(
                 response_mime_type="application/json",
                 response_schema=response_schema,
@@ -1973,6 +2803,8 @@ async def run_eval_batch(
     db_path: Path | None = None,
     suite_id: str | None = None,
     job_id: str | None = None,
+    fixtures_dir: Path | None = None,
+    artifacts_dir: Path | None = None,
     log_callback: Callable[[str], None] | None = None,
     on_case_complete: Callable[[int, dict[str, Any]], Awaitable[None] | None] | None = None,
 ) -> list[dict[str, Any]]:
@@ -1984,15 +2816,40 @@ async def run_eval_batch(
         else:
             print(msg)
 
+    default_settings = get_settings()
+    eff_fixtures_dir = Path(fixtures_dir) if fixtures_dir is not None else default_settings.eval_fixtures_dir
+    eff_artifacts_dir = Path(artifacts_dir) if artifacts_dir is not None else default_settings.eval_artifacts_dir
+    max_att_bytes = int(getattr(default_settings, "max_attachment_bytes", 20 * 1024 * 1024))
+
     total_runs = max(1, int(runs))
     resolved_db = db or (AskWorkbenchDB(db_path) if (db_path and suite_id) else None)
 
+    auto_created_run = False
     if resolved_db and suite_id:
         _, _, _, questions_data, db_cached = await asyncio.to_thread(
             resolved_db.load_runner_inputs, suite_id
         )
         # Only snapshot pre-run turns for explicit --turn N replay
         cached_turns_by_id = db_cached if (target_turn is not None and target_turn > 1) else {}
+        if job_id:
+            def _ensure_run_row() -> bool:
+                try:
+                    resolved_db.get_run(job_id)
+                    return False
+                except KeyError:
+                    s = resolved_db.get_suite(suite_id)
+                    resolved_db.create_run(
+                        job_id=job_id,
+                        project_id=s["project_id"],
+                        env=s["env"],
+                        suite_id=suite_id,
+                        endpoint=str(config.get("endpoint") or ""),
+                        runs_requested=total_runs,
+                        case_ids_filter=str(filter_id or ""),
+                    )
+                    return True
+
+            auto_created_run = await asyncio.to_thread(_ensure_run_row)
     else:
         if not input_path or not input_path.is_file():
             raise FileNotFoundError(f"Input file not found: {input_path}")
@@ -2024,6 +2881,9 @@ async def run_eval_batch(
     req_cfg = config.get("request") or {}
     req_format = str(req_cfg.get("format") or "gemini-contents").lower()
     use_adk_session = req_format == "adk-reasoning-engine" and bool(req_cfg.get("create_session", True))
+    capture_sess_cfg = config.get("capture_session_state", "auto")
+    download_arts_cfg = config.get("download_artifacts", "auto")
+    should_download_artifacts = download_arts_cfg is not False and str(download_arts_cfg).lower() != "false"
     concurrency = max(1, int(config.get("concurrency") or DEFAULT_CONCURRENCY))
     timeout_s = float(config.get("timeout_seconds") or DEFAULT_TIMEOUT_SECONDS)
     judge_model = str(judge_cfg.get("model") or DEFAULT_JUDGE_MODEL)
@@ -2090,11 +2950,21 @@ async def run_eval_batch(
 
                 history_turns: list[dict[str, str]] = []
                 turn_records: list[dict[str, Any]] = []
+                runtime_atts_by_turn: list[list[dict[str, Any]]] = []
+                replayed_turn_indices: set[int] = set()
                 cached_map = cached_turns_by_id.get(q_id, {})
 
                 adk_user_id = str(req_cfg.get("user_id") or f"ask-eval-{q_id}-r{run_idx}")
                 adk_session_id: str | None = None
                 session_error: str | None = None
+                sess_summary: dict[str, Any] = {}
+                downloaded_urls_in_conv: set[str] = set()
+                saw_tools_or_deltas = False
+                saw_artifact_urls = False
+
+                eff_suite_id = suite_id or "adhoc"
+                run_tag = f"{job_id or 'batch'}_r{run_idx}_{_safe_path_segment(q_id)}"
+                gcloud_acct = (config.get("auth") or {}).get("gcloud_account")
 
                 if use_adk_session:
                     try:
@@ -2120,7 +2990,16 @@ async def run_eval_batch(
                             cached_text = (cached_tr.get("raw_response") or {}).get("text", "")
                             history_turns.append({"question": question, "answer": cached_text})
                             turn_records.append(cached_tr)
+                            runtime_atts_by_turn.append([])
+                            replayed_turn_indices.add(len(turn_records) - 1)
                             continue
+
+                        persisted_atts, runtime_atts = await asyncio.to_thread(
+                            _resolve_turn_attachments,
+                            turn.get("attachments"),
+                            eff_fixtures_dir,
+                            max_bytes=max_att_bytes,
+                        )
 
                         if session_error:
                             raw_response: dict[str, Any] = {
@@ -2139,8 +3018,46 @@ async def run_eval_batch(
                                 rate_limiter=agent_limiter,
                                 session_id=adk_session_id,
                                 user_id=adk_user_id if req_format == "adk-reasoning-engine" else None,
+                                attachments=runtime_atts or None,
                             )
                             raw_response = exec_data["raw_response"]
+
+                        if (
+                            raw_response.get("tool_calls")
+                            or raw_response.get("state_deltas")
+                            or raw_response.get("artifact_deltas")
+                        ):
+                            saw_tools_or_deltas = True
+
+                        turn_candidates = _extract_artifact_candidates(
+                            {
+                                "text": raw_response.get("text", ""),
+                                "tool_calls": raw_response.get("tool_calls") or [],
+                                "state_deltas": raw_response.get("state_deltas") or [],
+                            }
+                        )
+                        new_candidates = [
+                            c
+                            for c in turn_candidates
+                            if _canonical_artifact_key(c["url"]) not in downloaded_urls_in_conv
+                        ]
+                        if new_candidates:
+                            saw_artifact_urls = True
+                            if should_download_artifacts:
+                                downloaded = await _download_and_inspect_artifacts(
+                                    http_client,
+                                    new_candidates,
+                                    artifacts_dir=eff_artifacts_dir,
+                                    suite_id=eff_suite_id,
+                                    run_tag=run_tag,
+                                    turn_num=t_idx,
+                                    explicit_token=explicit_token,
+                                    gcloud_account=gcloud_acct,
+                                )
+                                for c in new_candidates:
+                                    downloaded_urls_in_conv.add(_canonical_artifact_key(c["url"]))
+                                if downloaded:
+                                    raw_response["artifacts"] = downloaded
 
                         history_turns.append(
                             {"question": question, "answer": raw_response.get("text", "")}
@@ -2162,21 +3079,84 @@ async def run_eval_batch(
                             "expected_behavior": turn["expected_behavior"],
                             "eval_review": dict(default_rev),
                         }
-
-                        if evaluate:
-                            eval_input = dict(turn_record)
-                            eval_input["id"] = f"{q_id} (Turn {t_idx})"
-                            turn_record["eval_review"] = await evaluate_turn_result(
-                                record=eval_input,
-                                history=list(turn_records),
-                                agent_name=agent_name,
-                                judge_cfg=judge_cfg,
-                                domain_rubric=domain_rubric,
-                                judge_semaphore=judge_semaphore,
-                                judge_rate_limiter=judge_limiter,
-                            )
+                        if persisted_atts:
+                            turn_record["attachments"] = persisted_atts
+                        if isinstance(turn.get("assertions"), dict) and turn["assertions"]:
+                            turn_record["assertions"] = dict(turn["assertions"])
 
                         turn_records.append(turn_record)
+                        runtime_atts_by_turn.append(runtime_atts)
+
+                    should_fetch_session = (
+                        use_adk_session
+                        and bool(adk_session_id)
+                        and not session_error
+                        and bool(turn_records)
+                        and (
+                            capture_sess_cfg is True
+                            or str(capture_sess_cfg).lower() == "true"
+                            or (
+                                str(capture_sess_cfg).lower() == "auto"
+                                and (saw_tools_or_deltas or saw_artifact_urls)
+                            )
+                        )
+                    )
+                    if should_fetch_session and adk_session_id:
+                        sess_obj = await _get_adk_session(
+                            http_client,
+                            endpoint_url=endpoint_url,
+                            auth_cfg=config.get("auth") or {},
+                            user_id=adk_user_id,
+                            session_id=adk_session_id,
+                            explicit_token=explicit_token,
+                            extra_headers=req_cfg.get("extra_headers"),
+                        )
+                        sess_summary = _summarize_session_state(sess_obj)
+                        if sess_summary:
+                            last_raw = turn_records[-1]["raw_response"]
+                            last_raw["session_state_summary"] = sess_summary
+
+                            exp_pres = sess_summary.get("exported_presentations")
+                            if isinstance(exp_pres, list):
+                                for ep in reversed(exp_pres):
+                                    if isinstance(ep, dict) and isinstance(ep.get("verification_receipt"), dict):
+                                        last_raw["verification_receipt"] = ep["verification_receipt"]
+                                        break
+
+                            if should_download_artifacts and isinstance(sess_obj, dict):
+                                sess_state = sess_obj.get("state") if isinstance(sess_obj.get("state"), dict) else sess_obj
+                                sess_cands = _extract_artifact_candidates(
+                                    {
+                                        k: sess_state.get(k)
+                                        for k in (
+                                            "latest_html_preview",
+                                            "exported_presentations",
+                                            "generated_images",
+                                            "rendered_slides",
+                                        )
+                                        if k in sess_state
+                                    }
+                                )
+                                extra_cands = [
+                                    c
+                                    for c in sess_cands
+                                    if _canonical_artifact_key(c["url"]) not in downloaded_urls_in_conv
+                                ]
+                                if extra_cands:
+                                    extra_arts = await _download_and_inspect_artifacts(
+                                        http_client,
+                                        extra_cands,
+                                        artifacts_dir=eff_artifacts_dir,
+                                        suite_id=eff_suite_id,
+                                        run_tag=run_tag,
+                                        turn_num=turn_records[-1]["turn"],
+                                        explicit_token=explicit_token,
+                                        gcloud_account=gcloud_acct,
+                                    )
+                                    for c in extra_cands:
+                                        downloaded_urls_in_conv.add(_canonical_artifact_key(c["url"]))
+                                    if extra_arts:
+                                        last_raw.setdefault("artifacts", []).extend(extra_arts)
                 finally:
                     if use_adk_session and adk_session_id:
                         await _delete_adk_session(
@@ -2187,6 +3167,33 @@ async def run_eval_batch(
                             session_id=adk_session_id,
                             explicit_token=explicit_token,
                             extra_headers=req_cfg.get("extra_headers"),
+                        )
+
+                for idx_tr, turn_record in enumerate(turn_records):
+                    if idx_tr in replayed_turn_indices:
+                        continue
+                    tr_raw = turn_record["raw_response"]
+                    assertion_res = _evaluate_turn_assertions(
+                        turn_record.get("assertions"),
+                        tr_raw,
+                        sess_summary,
+                    )
+                    if assertion_res is not None:
+                        tr_raw["assertion_results"] = assertion_res
+
+                    if evaluate:
+                        eval_input = dict(turn_record)
+                        eval_input["id"] = f"{q_id} (Turn {turn_record['turn']})"
+                        if idx_tr < len(runtime_atts_by_turn) and runtime_atts_by_turn[idx_tr]:
+                            eval_input["_runtime_attachments"] = runtime_atts_by_turn[idx_tr]
+                        turn_record["eval_review"] = await evaluate_turn_result(
+                            record=eval_input,
+                            history=list(turn_records[:idx_tr]),
+                            agent_name=agent_name,
+                            judge_cfg=judge_cfg,
+                            domain_rubric=domain_rubric,
+                            judge_semaphore=judge_semaphore,
+                            judge_rate_limiter=judge_limiter,
                         )
 
                 elapsed = round(time.perf_counter() - t0, 2)
@@ -2268,6 +3275,13 @@ async def run_eval_batch(
     batch_elapsed = round(time.perf_counter() - batch_t0, 2)
     ordered_keys = sorted(results_by_key.keys())
     all_records = [results_by_key[k] for k in ordered_keys]
+
+    if auto_created_run and resolved_db and suite_id and job_id:
+        def _finish_auto_run() -> None:
+            summary = resolved_db.compute_run_summary(job_id, suite_id=suite_id)
+            resolved_db.finish_run(job_id, status="completed", exit_code=0, summary=summary)
+
+        await asyncio.to_thread(_finish_auto_run)
 
     if output_path and not resolved_db and total_runs > 1:
         output_path.parent.mkdir(parents=True, exist_ok=True)

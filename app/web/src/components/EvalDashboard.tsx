@@ -31,6 +31,8 @@ import {
   MessageSquareText,
   PanelLeftClose,
   PanelLeftOpen,
+  Paperclip,
+  Pencil,
   Pin,
   PinOff,
   Play,
@@ -49,7 +51,12 @@ import {
   X,
 } from "lucide-react";
 import { MessageList } from "@ag-workbench/components/MessageList";
+import { CaseEditorModal } from "@/components/CaseEditorModal";
 import { CaseEvalHistoryModal } from "@/components/CaseEvalHistoryModal";
+import {
+  EvalArtifactPreview,
+  resolveArtifactWebUrl,
+} from "@/components/EvalArtifactPreview";
 import {
   CurrentSessionStreamButton,
   EvalLogViewer,
@@ -77,6 +84,7 @@ import {
 import type {
   ChatMessage,
   EnvName,
+  EvalAttachment,
   EvalCaseDetail,
   EvalCaseSummary,
   EvalOverview,
@@ -172,6 +180,15 @@ function getBubbleToneClass(status?: string): string {
     return "border-solar-red/45 border-l-4 border-l-solar-red bg-solar-red/[0.04]";
   }
   return "border-bea-border bg-bea-card";
+}
+
+function isImageEvalAttachment(att: EvalAttachment): boolean {
+  const mt = (att.mime_type || "").toLowerCase();
+  const nm = (att.name || "").toLowerCase();
+  return (
+    mt.startsWith("image/") ||
+    /\.(png|jpg|jpeg|webp|gif|bmp|svg)$/i.test(nm)
+  );
 }
 
 export function EvalDashboard({
@@ -287,6 +304,11 @@ export function EvalDashboard({
 
   // Case Eval History modal
   const [caseHistoryModalOpen, setCaseHistoryModalOpen] = useState(false);
+
+  // Case Editor modal (create/edit multimodal cases & assertions)
+  const [caseEditorOpen, setCaseEditorOpen] = useState(false);
+  const [caseEditorMode, setCaseEditorMode] = useState<"create" | "edit">("create");
+  const [caseDetailVersion, setCaseDetailVersion] = useState(0);
 
   // Logs, History & Compare modal
   const [logsModalOpen, setLogsModalOpen] = useState(false);
@@ -521,7 +543,7 @@ export function EvalDashboard({
 
   useEffect(() => {
     void fetchCasesPage(0, false);
-  }, [fetchCasesPage, overviewVersion]);
+  }, [fetchCasesPage, overviewVersion, caseDetailVersion]);
 
   // Fetch full case detail
   useEffect(() => {
@@ -574,7 +596,15 @@ export function EvalDashboard({
     return () => {
       active = false;
     };
-  }, [projectId, resolvedSuiteId, selectedCaseId, activeEnv, selectedJobId, overviewVersion]);
+  }, [
+    projectId,
+    resolvedSuiteId,
+    selectedCaseId,
+    activeEnv,
+    selectedJobId,
+    overviewVersion,
+    caseDetailVersion,
+  ]);
 
   const buildPromptForCase = (detail: EvalCaseDetail, shouldFix: boolean) => {
     const status = detail.eval_review?.status || "PENDING";
@@ -1147,26 +1177,96 @@ export function EvalDashboard({
 
   const renderCaseFooter = useCallback(
     (msg: ChatMessage, idx: number) => {
-      if (msg.role !== "assistant") return null;
       const meta = caseTranscript.metaByMsgIndex[idx];
-      const sources = meta?.turn.raw_response?.sources;
-      if (!sources || sources.length === 0) return null;
+      if (!meta) return null;
+      if (msg.role === "user") {
+        const atts = meta.turn.attachments;
+        if (!atts || atts.length === 0) return null;
+        return (
+          <div className="mt-2.5 flex flex-wrap gap-2 border-t border-white/25 pt-2">
+            {atts.map((att, ai) => {
+              const attUrl = resolveArtifactWebUrl(
+                att.url ||
+                  (att.fixture_id ? `/api/eval/fixtures/${att.fixture_id}` : "")
+              );
+              const isImg = isImageEvalAttachment(att);
+              return (
+                <div
+                  key={`${att.name}-${ai}`}
+                  className="flex items-center gap-2 rounded border border-white/25 bg-black/15 px-2 py-1 text-xs text-white"
+                >
+                  {isImg && attUrl ? (
+                    <a
+                      href={attUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="shrink-0"
+                    >
+                      <img
+                        src={attUrl}
+                        alt={att.name}
+                        className="size-8 rounded object-cover"
+                      />
+                    </a>
+                  ) : (
+                    <Paperclip className="size-3.5 shrink-0" aria-hidden="true" />
+                  )}
+                  {attUrl ? (
+                    <a
+                      href={attUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      title={att.gcs_uri || att.name}
+                      className="max-w-[220px] truncate font-mono text-xs underline decoration-white/75 underline-offset-2 hover:decoration-white"
+                    >
+                      {att.name}
+                    </a>
+                  ) : (
+                    <span
+                      title={att.gcs_uri || att.path || att.name}
+                      className="max-w-[220px] truncate font-mono text-xs"
+                    >
+                      {att.name}
+                    </span>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        );
+      }
+      const rawResp = meta.turn.raw_response;
+      const sources = rawResp?.sources;
+      const hasSources = Boolean(sources && sources.length > 0);
+      const hasMultimodalPreview = Boolean(
+        rawResp?.artifacts?.length ||
+          rawResp?.tool_calls?.length ||
+          rawResp?.assertion_results?.checks?.length ||
+          rawResp?.state_deltas?.length ||
+          rawResp?.verification_receipt
+      );
+      if (!hasSources && !hasMultimodalPreview) return null;
       return (
-        <div className="mt-2 min-w-0 border-t border-bea-border pt-2">
-          <div className="mb-1.5 text-[11px] font-semibold tracking-wide text-bea-text-secondary uppercase">
-            Retrieved Sources ({sources.length})
-          </div>
-          <div className="flex min-w-0 flex-wrap gap-1.5">
-            {sources.map((src, sIdx) => (
-              <span
-                key={sIdx}
-                title={src}
-                className="tag tag-neutral max-w-full min-w-0 justify-start font-mono font-normal select-text"
-              >
-                <span className="min-w-0 truncate">{src}</span>
-              </span>
-            ))}
-          </div>
+        <div className="space-y-2">
+          {hasSources && (
+            <div className="mt-2 min-w-0 border-t border-bea-border pt-2">
+              <div className="mb-1.5 text-[11px] font-semibold tracking-wide text-bea-text-secondary uppercase">
+                Retrieved Sources ({sources!.length})
+              </div>
+              <div className="flex min-w-0 flex-wrap gap-1.5">
+                {sources!.map((src, sIdx) => (
+                  <span
+                    key={sIdx}
+                    title={src}
+                    className="tag tag-neutral max-w-full min-w-0 justify-start font-mono font-normal select-text"
+                  >
+                    <span className="min-w-0 truncate">{src}</span>
+                  </span>
+                ))}
+              </div>
+            </div>
+          )}
+          {hasMultimodalPreview && <EvalArtifactPreview rawResponse={rawResp} />}
         </div>
       );
     },
@@ -2496,19 +2596,36 @@ export function EvalDashboard({
                 </span>
               </div>
             )}
-            <button
-              type="button"
-              onClick={() => setSidebarCollapsed((v) => !v)}
-              title={sidebarCollapsed ? "Expand cases sidebar" : "Collapse sidebar"}
-              aria-label={sidebarCollapsed ? "Expand cases sidebar" : "Collapse sidebar"}
-              className="btn btn-sm btn-icon btn-ghost"
-            >
-              {sidebarCollapsed ? (
-                <PanelLeftOpen className="size-4 shrink-0" />
-              ) : (
-                <PanelLeftClose className="size-4 shrink-0" />
+            <div className="flex items-center gap-1">
+              {!sidebarCollapsed && resolvedSuiteId && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    closeAllMenus();
+                    setCaseEditorMode("create");
+                    setCaseEditorOpen(true);
+                  }}
+                  title="Add Eval Case (with optional multimodal attachments)"
+                  aria-label="Add Eval Case"
+                  className="btn btn-sm btn-icon btn-secondary"
+                >
+                  <Plus className="size-3.5 shrink-0 text-solar-red" aria-hidden="true" />
+                </button>
               )}
-            </button>
+              <button
+                type="button"
+                onClick={() => setSidebarCollapsed((v) => !v)}
+                title={sidebarCollapsed ? "Expand cases sidebar" : "Collapse sidebar"}
+                aria-label={sidebarCollapsed ? "Expand cases sidebar" : "Collapse sidebar"}
+                className="btn btn-sm btn-icon btn-ghost"
+              >
+                {sidebarCollapsed ? (
+                  <PanelLeftOpen className="size-4 shrink-0" />
+                ) : (
+                  <PanelLeftClose className="size-4 shrink-0" />
+                )}
+              </button>
+            </div>
           </div>
 
           {sidebarCollapsed ? (
@@ -2842,11 +2959,28 @@ export function EvalDashboard({
                       <span>Chat in Playground</span>
                     </button>
                   )}
+                  {resolvedSuiteId && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setCaseEditorMode("create");
+                        setCaseEditorOpen(true);
+                      }}
+                      className={
+                        overview?.has_config
+                          ? "btn btn-sm btn-secondary"
+                          : "btn btn-sm btn-solar"
+                      }
+                    >
+                      <Plus className="size-3.5 shrink-0" aria-hidden="true" />
+                      <span>Add Eval Case</span>
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={onOpenImportXlsx}
                     className={
-                      resolvedSuiteId && overview?.has_config
+                      resolvedSuiteId
                         ? "btn btn-sm btn-secondary"
                         : "btn btn-sm btn-solar"
                     }
@@ -2980,6 +3114,21 @@ export function EvalDashboard({
                       ) : (
                         <UnfoldVertical className="size-3.5 shrink-0 text-bea-text-secondary" />
                       )}
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        closeAllMenus();
+                        setCaseEditorMode("edit");
+                        setCaseEditorOpen(true);
+                      }}
+                      title={`Edit ${caseDetail.id} (prompts, attachments, assertions)`}
+                      aria-label="Edit Case"
+                      className="btn btn-sm btn-secondary"
+                    >
+                      <Pencil className="size-3.5 shrink-0 text-bea-text-secondary" aria-hidden="true" />
+                      <span>Edit</span>
                     </button>
 
                     <button
@@ -4278,7 +4427,6 @@ export function EvalDashboard({
           }
         }}
       />
-
       {/* Save Playground Run to Eval Cases Modal */}
       {promoteModalOpen && (
         <div
@@ -4420,6 +4568,21 @@ export function EvalDashboard({
           </div>
         </div>
       )}
+
+      <CaseEditorModal
+        open={caseEditorOpen}
+        mode={caseEditorMode}
+        projectId={projectId}
+        suiteId={resolvedSuiteId}
+        env={activeEnv}
+        initialCase={caseEditorMode === "edit" ? caseDetail : null}
+        onClose={() => setCaseEditorOpen(false)}
+        onSaved={(savedId) => {
+          setSelectedCaseId(savedId);
+          setCaseDetailVersion((v) => v + 1);
+          onRefresh();
+        }}
+      />
     </section>
   );
 }
