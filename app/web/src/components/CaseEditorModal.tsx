@@ -140,7 +140,8 @@ export function CaseEditorModal({
         );
         return {
           question: t.question || "",
-          expected_answer: t.expected_answer || "",
+          expected_answer:
+            t.expected_answer || (!t.expected_behavior ? t.expected || "" : ""),
           expected_behavior: t.expected_behavior || "",
           attachments: Array.isArray(t.attachments) ? t.attachments : [],
           required_tools: reqTools,
