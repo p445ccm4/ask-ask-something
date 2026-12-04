@@ -6,6 +6,7 @@ import contextlib
 import json
 import logging
 from pathlib import Path
+import re
 from typing import Any
 from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
@@ -25,7 +26,7 @@ from ag_workbench.runner import (
 from ag_workbench.workspaces import browse_directories
 
 from .agent_runner import build_workbench_hooks
-from .ask_workbench_db import AskWorkbenchDB, EnvName, slugify_id
+from .ask_workbench_db import AskWorkbenchDB, EnvName, infer_mime_type, slugify_id
 from .config import Settings, get_settings
 from .deploy_service import (
     DeployMode,
@@ -110,6 +111,7 @@ async def _read_upload_with_limit(
     *,
     max_bytes: int,
     chunk_size: int = 65536,
+    file_label: str = "Excel file",
 ) -> bytes:
     chunks: list[bytes] = []
     total_bytes = 0
@@ -117,18 +119,18 @@ async def _read_upload_with_limit(
     while chunk := await upload.read(chunk_size):
         total_bytes += len(chunk)
         if total_bytes > max_bytes:
-            filename = upload.filename or "upload.xlsx"
+            filename = upload.filename or "upload"
             raise HTTPException(
                 status_code=413,
                 detail=(
-                    f"Excel file '{filename}' exceeds the "
+                    f"{file_label} '{filename}' exceeds the "
                     f"{limit_mb:.1f} MB ({max_bytes} bytes) size limit."
                 ),
             )
         chunks.append(chunk)
     data = b"".join(chunks)
     if not data:
-        raise HTTPException(status_code=400, detail="Uploaded Excel file is empty.")
+        raise HTTPException(status_code=400, detail=f"Uploaded {file_label.lower()} is empty.")
     return data
 
 
@@ -148,6 +150,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         db,
         templates_dir=cfg.templates_dir,
         exports_dir=cfg.exports_dir,
+        fixtures_dir=cfg.eval_fixtures_dir,
+        artifacts_dir=cfg.eval_artifacts_dir,
     )
     conv_store = ConversationStore(
         cfg.conversations_db_file,
@@ -1064,6 +1068,118 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             path=xlsx_path,
             filename=dl_name,
             media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        )
+
+    # ------------------------------------------------------------------
+    # Multimodal Eval Fixtures & Inspected Output Artifacts
+    # ------------------------------------------------------------------
+    @app.post("/projects/{project_id}/eval/fixtures")
+    async def upload_eval_fixture(
+        project_id: str,
+        file: UploadFile = File(...),
+        suite_id: str | None = Form(default=None),
+    ) -> dict[str, Any]:
+        await asyncio.to_thread(_get_project_or_404, project_id)
+        content = await _read_upload_with_limit(
+            file,
+            max_bytes=cfg.max_attachment_bytes,
+            file_label="Attachment file",
+        )
+        try:
+            meta = await asyncio.to_thread(
+                eval_service.save_fixture,
+                content=content,
+                filename=file.filename or "attachment",
+                project_id=project_id,
+                suite_id=suite_id,
+                mime_type=file.content_type,
+            )
+            return {"ok": True, "fixture": meta}
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/eval/fixtures")
+    async def list_eval_fixtures(
+        project_id: str | None = Query(default=None),
+        suite_id: str | None = Query(default=None),
+    ) -> dict[str, Any]:
+        items = await asyncio.to_thread(
+            eval_service.list_fixtures,
+            project_id=project_id,
+            suite_id=suite_id,
+        )
+        return {"fixtures": items}
+
+    @app.get("/eval/fixtures/{fixture_id}")
+    async def get_eval_fixture(fixture_id: str) -> FileResponse:
+        try:
+            file_path, meta = await asyncio.to_thread(eval_service.get_fixture_file, fixture_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return FileResponse(
+            path=file_path,
+            filename=meta.get("name") or file_path.name,
+            media_type=meta.get("mime_type") or infer_mime_type(file_path.name),
+            headers={"X-Content-Type-Options": "nosniff"},
+        )
+
+    @app.delete("/eval/fixtures/{fixture_id}")
+    async def delete_eval_fixture(fixture_id: str) -> dict[str, Any]:
+        try:
+            deleted = await asyncio.to_thread(eval_service.delete_fixture, fixture_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if not deleted:
+            raise HTTPException(status_code=404, detail=f"Fixture not found: {fixture_id}")
+        return {"ok": True, "deleted": True, "fixture_id": fixture_id}
+
+    @app.get("/eval/artifacts/{suite_id}/{artifact_path:path}")
+    async def get_eval_artifact(
+        suite_id: str,
+        artifact_path: str,
+        download: bool = Query(default=False),
+    ) -> FileResponse:
+        clean_suite = (suite_id or "").strip()
+        if not clean_suite or not re.fullmatch(r"[a-zA-Z0-9._-]+", clean_suite):
+            raise HTTPException(status_code=400, detail="Invalid suite_id.")
+        rel_parts = Path(artifact_path).parts
+        if not rel_parts or any(part in ("..", "") for part in rel_parts):
+            raise HTTPException(status_code=403, detail="Invalid artifact path.")
+
+        base_dir = (cfg.eval_artifacts_dir / clean_suite).resolve()
+        target = (base_dir / artifact_path).resolve()
+        if not target.is_relative_to(base_dir):
+            raise HTTPException(status_code=403, detail="Path traversal blocked.")
+        if not target.is_file():
+            raise HTTPException(status_code=404, detail="Artifact not found.")
+
+        media_type = infer_mime_type(target.name)
+        headers: dict[str, str] = {"X-Content-Type-Options": "nosniff"}
+        if media_type == "text/html" and not download:
+            headers["Content-Security-Policy"] = (
+                "default-src 'self' 'unsafe-inline' data: blob:; "
+                "img-src 'self' data: blob: https:; "
+                "style-src 'self' 'unsafe-inline'; "
+                "script-src 'self' 'unsafe-inline';"
+            )
+            return FileResponse(
+                path=target,
+                media_type="text/html; charset=utf-8",
+                headers=headers,
+            )
+        if download:
+            return FileResponse(
+                path=target,
+                filename=target.name,
+                media_type=media_type,
+                headers=headers,
+            )
+        return FileResponse(
+            path=target,
+            media_type=media_type,
+            headers=headers,
         )
 
     return app

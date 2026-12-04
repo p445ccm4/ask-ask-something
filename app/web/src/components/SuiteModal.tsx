@@ -54,6 +54,10 @@ export function SuiteModal({
   const [judgeModel, setJudgeModel] = useState(DEFAULT_JUDGE_MODEL_ID);
   const [judgeProjectId, setJudgeProjectId] = useState("");
   const [judgeLocation, setJudgeLocation] = useState("global");
+  const [captureSessionState, setCaptureSessionState] = useState<
+    "auto" | "true" | "false"
+  >("auto");
+  const [downloadArtifacts, setDownloadArtifacts] = useState(true);
   const [rubricMd, setRubricMd] = useState("");
   const [isDefault, setIsDefault] = useState(false);
   const [extraConfig, setExtraConfig] = useState<Record<string, unknown>>({});
@@ -99,6 +103,14 @@ export function SuiteModal({
           setJudgeModel(String(judgeCfg.model || DEFAULT_JUDGE_MODEL_ID));
           setJudgeProjectId(String(judgeCfg.project_id || ""));
           setJudgeLocation(String(judgeCfg.location || "global"));
+          setCaptureSessionState(
+            cfg.capture_session_state === true
+              ? "true"
+              : cfg.capture_session_state === false
+              ? "false"
+              : "auto"
+          );
+          setDownloadArtifacts(cfg.download_artifacts !== false);
           setRubricMd(s.rubric_md || "");
           setIsDefault(Boolean(s.is_default));
           setExtraConfig(cfg);
@@ -127,6 +139,8 @@ export function SuiteModal({
     setJudgeModel(DEFAULT_JUDGE_MODEL_ID);
     setJudgeProjectId("");
     setJudgeLocation("global");
+    setCaptureSessionState("auto");
+    setDownloadArtifacts(true);
     setRubricMd("");
     setIsDefault(false);
     setExtraConfig({});
@@ -181,6 +195,13 @@ export function SuiteModal({
             ? { project_id: judgeProjectId.trim() }
             : {}),
         },
+        capture_session_state:
+          captureSessionState === "true"
+            ? true
+            : captureSessionState === "false"
+            ? false
+            : "auto",
+        download_artifacts: downloadArtifacts,
       };
       if (resolved.sourceTarget) {
         nextConfig.source_target = resolved.sourceTarget;
@@ -417,6 +438,40 @@ export function SuiteModal({
                   placeholder="Active gcloud project"
                   className="input input-sm font-mono"
                 />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 gap-3 rounded-lg border border-bea-border bg-bea-surface-subtle p-3 sm:grid-cols-2">
+              <div>
+                <label className="mb-1 block text-xs font-semibold text-bea-text-strong">
+                  ADK Session State Capture
+                </label>
+                <select
+                  value={captureSessionState}
+                  onChange={(e) =>
+                    setCaptureSessionState(
+                      e.target.value as "auto" | "true" | "false"
+                    )
+                  }
+                  className="select select-sm"
+                >
+                  <option value="auto">
+                    Auto (capture when tools or artifacts occur)
+                  </option>
+                  <option value="true">Always capture session state</option>
+                  <option value="false">Disabled</option>
+                </select>
+              </div>
+              <div className="flex items-end pb-1">
+                <label className="flex cursor-pointer items-center gap-2 text-xs font-semibold text-bea-text-strong">
+                  <input
+                    type="checkbox"
+                    checked={downloadArtifacts}
+                    onChange={(e) => setDownloadArtifacts(e.target.checked)}
+                    className="checkbox"
+                  />
+                  <span>Download &amp; inspect output artifacts (.pptx / .html / images)</span>
+                </label>
               </div>
             </div>
 
