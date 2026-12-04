@@ -66,7 +66,7 @@ UatRunRequest = EvalRunRequest
 
 
 class UpdateCaseTurnsRequest(BaseModel):
-    turns: list[dict[str, Any]] = Field(default_factory=list)
+    turns: list[dict[str, Any]] | None = None
     tags: list[str] | None = None
 
 
@@ -696,7 +696,7 @@ class EvalService:
         suite_id: str,
         case_id: str,
         *,
-        turns: list[dict[str, Any]],
+        turns: list[dict[str, Any]] | None = None,
         tags: list[str] | None = None,
     ) -> dict[str, Any]:
         proj = _as_project(project_or_ws)
@@ -707,23 +707,67 @@ class EvalService:
         canonical_id = str(existing["id"])
         existing_turns = existing.get("turns") or []
 
-        if not turns:
-            raise ValueError(f"Case '{canonical_id}' must contain at least one turn.")
+        if turns is None:
+            merged_case_turns = list(existing_turns)
+            if not merged_case_turns:
+                raise ValueError(f"Case '{canonical_id}' must contain at least one turn.")
+        else:
+            if not turns:
+                raise ValueError(f"Case '{canonical_id}' must contain at least one turn.")
+            prev_by_turn: dict[int, dict[str, Any]] = {}
+            for p_idx, pt in enumerate(existing_turns, 1):
+                if isinstance(pt, dict):
+                    t_num = int(pt.get("turn") or p_idx)
+                    prev_by_turn[t_num] = pt
 
-        merged_case_turns: list[dict[str, Any]] = []
-        for idx, t in enumerate(turns, 1):
-            if not isinstance(t, dict):
-                raise ValueError(f"Turn {idx} must be an object.")
-            prev_t = existing_turns[idx - 1] if idx - 1 < len(existing_turns) else {}
-            q = str(t.get("question") or prev_t.get("question") or "").strip()
-            if not q:
-                raise ValueError(f"Case '{canonical_id}' Turn {idx} is missing a question.")
-            merged_case_turns.append(
-                {
+            merged_case_turns = []
+            for idx, t in enumerate(turns, 1):
+                if not isinstance(t, dict):
+                    raise ValueError(f"Turn {idx} must be an object.")
+                raw_turn_num = t.get("turn")
+                prev_t = (
+                    prev_by_turn.get(int(raw_turn_num))
+                    if isinstance(raw_turn_num, (int, float))
+                    else None
+                )
+                if prev_t is None and idx - 1 < len(existing_turns):
+                    prev_t = existing_turns[idx - 1]
+                prev_t = prev_t or {}
+
+                if "attachments" in t:
+                    atts = normalize_attachments(t.get("attachments"))
+                else:
+                    atts = normalize_attachments(prev_t.get("attachments"))
+
+                if "question" in t:
+                    q = str(t.get("question") or "").strip()
+                    if not q and atts:
+                        q = f"[Attached {', '.join(a['name'] for a in atts)}]"
+                else:
+                    q = str(prev_t.get("question") or "").strip()
+                if not q:
+                    raise ValueError(f"Case '{canonical_id}' Turn {idx} is missing a question.")
+
+                if "expected" in t or "expected_answer" in t or "expected_behavior" in t:
+                    exp = merge_expected_fields(t)
+                else:
+                    exp = merge_expected_fields(prev_t)
+
+                turn_obj: dict[str, Any] = {
                     "question": q,
-                    "expected": merge_expected_fields(t),
+                    "expected": exp,
                 }
-            )
+                if atts:
+                    turn_obj["attachments"] = atts
+
+                if "assertions" in t:
+                    raw_assertions = t.get("assertions")
+                    if isinstance(raw_assertions, dict) and raw_assertions:
+                        turn_obj["assertions"] = dict(raw_assertions)
+                elif isinstance(prev_t.get("assertions"), dict) and prev_t["assertions"]:
+                    turn_obj["assertions"] = dict(prev_t["assertions"])
+
+                merged_case_turns.append(turn_obj)
 
         self._db.upsert_cases(
             suite_id,
@@ -857,15 +901,17 @@ class EvalService:
         if not cid:
             raise ValueError("Case ID is required.")
 
-        if not req.overwrite:
-            try:
-                self._db.get_case_detail(suite["id"], cid)
+        existing_sort_order: Any = None
+        try:
+            existing_case = self._db.get_case_detail(suite["id"], cid)
+            if not req.overwrite:
                 raise FileExistsError(
                     f"Eval case '{cid}' already exists in this suite. "
                     "Choose a different Case ID or enable overwrite."
                 )
-            except KeyError:
-                pass
+            existing_sort_order = existing_case.get("sort_order")
+        except KeyError:
+            pass
 
         if not req.turns:
             raise ValueError("At least one turn is required to save an eval case.")
@@ -914,15 +960,17 @@ class EvalService:
                 res_turn["assertions"] = dict(t["assertions"])
             result_turns.append(res_turn)
 
+        upsert_payload: dict[str, Any] = {
+            "id": cid,
+            "tags": list(req.tags or []),
+            "turns": case_turns,
+        }
+        if existing_sort_order is not None:
+            upsert_payload["sort_order"] = existing_sort_order
+
         self._db.upsert_cases(
             suite["id"],
-            [
-                {
-                    "id": cid,
-                    "tags": list(req.tags or []),
-                    "turns": case_turns,
-                }
-            ],
+            [upsert_payload],
             replace_all=False,
             validate_expectations=True,
         )

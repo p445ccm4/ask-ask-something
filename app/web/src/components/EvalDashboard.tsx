@@ -45,6 +45,7 @@ import {
   SlidersHorizontal,
   Sparkles,
   Square,
+  Tag,
   Trash2,
   UnfoldVertical,
   User,
@@ -52,7 +53,6 @@ import {
   X,
 } from "lucide-react";
 import { MessageList } from "@ag-workbench/components/MessageList";
-import { CaseEditorModal } from "@/components/CaseEditorModal";
 import { CaseEvalHistoryModal } from "@/components/CaseEvalHistoryModal";
 import {
   EvalArtifactPreview,
@@ -76,6 +76,8 @@ import {
   createDraftCase,
   filterDraftCases,
   mergeDraftTurnsForApi,
+  normalizeTurnAssertions,
+  removeTurnFromDraft,
   suggestPromoteCaseId,
   type DraftCaseRecord,
 } from "@/lib/draftCases";
@@ -89,6 +91,7 @@ import {
 import {
   getTurnExpectation,
   turnsToChatMessages,
+  type EvalTranscriptTurn,
 } from "@/lib/evalTranscriptAdapter";
 import type {
   ChatMessage,
@@ -99,6 +102,7 @@ import type {
   EvalOverview,
   EvalRunCompareResult,
   EvalRunRecord,
+  EvalTurnAssertions,
   EvalTurnResult,
   PlaygroundChatSseEvent,
   PlaygroundJudgeResponse,
@@ -362,7 +366,30 @@ export function EvalDashboard({
   const [caseSearch, setCaseSearch] = useState("");
   const [debouncedSearch, setDebouncedSearch] = useState("");
 
-  // Per-turn expectations hidden by default in Cases view; open via the floating action button
+  // Live follow-up chat drafts keyed by saved caseId
+  const [savedCaseFollowUps, setSavedCaseFollowUps] = useState<
+    Record<string, DraftCaseRecord>
+  >({});
+  const savedCaseFollowUpsRef = useRef<Record<string, DraftCaseRecord>>(
+    savedCaseFollowUps
+  );
+  useEffect(() => {
+    savedCaseFollowUpsRef.current = savedCaseFollowUps;
+  }, [savedCaseFollowUps]);
+  const followUpAbortRefs = useRef<Record<string, AbortController>>({});
+
+  const updateFollowUpByCaseId = useCallback(
+    (caseId: string, updater: (prev: DraftCaseRecord) => DraftCaseRecord) => {
+      setSavedCaseFollowUps((prev) => {
+        const current = prev[caseId];
+        if (!current) return prev;
+        return { ...prev, [caseId]: updater(current) };
+      });
+    },
+    []
+  );
+
+  // Per-turn expectations & assertions state in Cases view
   const [expandedTurns, setExpandedTurns] = useState<Record<number, boolean>>(
     {}
   );
@@ -370,13 +397,30 @@ export function EvalDashboard({
   const [caseDraftExpectations, setCaseDraftExpectations] = useState<
     Record<number, string>
   >({});
+  const [caseDraftAssertions, setCaseDraftAssertions] = useState<
+    Record<number, EvalTurnAssertions>
+  >({});
   const [caseSaveState, setCaseSaveState] = useState<
     Record<number, { saving: boolean; error: string | null }>
   >({});
 
-  // Save/Promote modal for promoting an unsaved draft case to SQLite
+  // Inline Tags editing (for saved case or active draft)
+  const [editingCaseTags, setEditingCaseTags] = useState(false);
+  const [caseTagsInput, setCaseTagsInput] = useState("");
+  const [savingCaseTags, setSavingCaseTags] = useState(false);
+  const [editingDraftTags, setEditingDraftTags] = useState(false);
+  const [draftTagsInput, setDraftTagsInput] = useState("");
+
+  // Inline user prompt editing & turn deletion
+  const [editingPromptKey, setEditingPromptKey] = useState<string | null>(null);
+  const [editingPromptText, setEditingPromptText] = useState("");
+  const [savingPrompt, setSavingPrompt] = useState(false);
+  const [promptError, setPromptError] = useState<string | null>(null);
+
+  // Save/Promote modal for promoting an unsaved draft or saving a saved case variation to SQLite
   const [promoteModalOpen, setPromoteModalOpen] = useState(false);
   const [promotingDraftId, setPromotingDraftId] = useState<string>("");
+  const [promotingSavedCaseId, setPromotingSavedCaseId] = useState<string>("");
   const [promoteCaseId, setPromoteCaseId] = useState("");
   const [promoteTagsInput, setPromoteTagsInput] = useState("");
   const [promoteOverwrite, setPromoteOverwrite] = useState(false);
@@ -402,11 +446,8 @@ export function EvalDashboard({
     [draftCases, selectedCaseId]
   );
 
-  // Case Eval History modal
+  // Case Eval History modal & refresh counter
   const [caseHistoryModalOpen, setCaseHistoryModalOpen] = useState(false);
-
-  // Case Editor modal (edit multimodal cases & assertions)
-  const [caseEditorOpen, setCaseEditorOpen] = useState(false);
   const [caseDetailVersion, setCaseDetailVersion] = useState(0);
 
   // Logs, History & Compare modal
@@ -535,7 +576,7 @@ export function EvalDashboard({
     }
   }, [overview]);
 
-  // Reset selection & unsaved draft cases when project/env/suite changes
+  // Reset selection & unsaved draft/follow-up cases when project/env/suite changes
   useEffect(() => {
     setSelectedCaseId("");
     setCaseDetail(null);
@@ -544,27 +585,47 @@ export function EvalDashboard({
       ctrl.abort();
     }
     draftAbortRefs.current = {};
+    for (const ctrl of Object.values(followUpAbortRefs.current)) {
+      ctrl.abort();
+    }
+    followUpAbortRefs.current = {};
     setDraftCases([]);
+    setSavedCaseFollowUps({});
     setPromoteModalOpen(false);
     setPromotingDraftId("");
+    setPromotingSavedCaseId("");
+    setEditingCaseTags(false);
+    setEditingDraftTags(false);
+    setEditingPromptKey(null);
+    setPromptError(null);
   }, [projectId, activeEnv, resolvedSuiteId]);
 
-  // Abort all in-flight draft streams on unmount
+  // Abort all in-flight draft & follow-up streams on unmount
   useEffect(() => {
     const aborts = draftAbortRefs.current;
+    const fAborts = followUpAbortRefs.current;
     return () => {
       for (const ctrl of Object.values(aborts)) {
+        ctrl.abort();
+      }
+      for (const ctrl of Object.values(fAborts)) {
         ctrl.abort();
       }
     };
   }, []);
 
-  // Reset per-turn expectations & draft edits when selected case changes
+  // Reset per-turn expectations, assertions & inline edit state when selected case changes
   useEffect(() => {
     setExpandedTurns({});
     setJudgeSummaryExpanded(false);
     setCaseDraftExpectations({});
+    setCaseDraftAssertions({});
     setCaseSaveState({});
+    setEditingCaseTags(false);
+    setEditingDraftTags(false);
+    setEditingPromptKey(null);
+    setEditingPromptText("");
+    setPromptError(null);
   }, [selectedCaseId]);
 
   // Debounce case search
@@ -1037,9 +1098,27 @@ export function EvalDashboard({
     [activeIteration, displayCaseDetail]
   );
 
+  const activeFollowUp = useMemo(
+    () =>
+      displayCaseDetail
+        ? savedCaseFollowUps[displayCaseDetail.id] || null
+        : null,
+    [displayCaseDetail, savedCaseFollowUps]
+  );
+
+  const combinedSavedTurns: EvalTranscriptTurn[] = useMemo(
+    () => [...visibleTurns, ...(activeFollowUp?.turns || [])],
+    [visibleTurns, activeFollowUp]
+  );
+
   const anyExpectationExpanded = useMemo(
-    () => visibleTurns.some((t) => Boolean(expandedTurns[t.turn])),
-    [visibleTurns, expandedTurns]
+    () =>
+      combinedSavedTurns.some((t, idx) =>
+        idx < visibleTurns.length
+          ? Boolean(expandedTurns[t.turn])
+          : activeFollowUp?.expandedTurns[t.turn] ?? true
+      ),
+    [combinedSavedTurns, visibleTurns.length, expandedTurns, activeFollowUp]
   );
 
   const toggleTurnExpectation = useCallback((turnNum: number) => {
@@ -1047,30 +1126,86 @@ export function EvalDashboard({
   }, []);
 
   const toggleAllExpectations = useCallback(() => {
-    if (anyExpectationExpanded) {
-      setExpandedTurns({});
-    } else {
-      const all: Record<number, boolean> = {};
-      for (const t of visibleTurns) all[t.turn] = true;
-      setExpandedTurns(all);
+    const nextVal = !anyExpectationExpanded;
+    const savedNext: Record<number, boolean> = {};
+    for (const t of visibleTurns) savedNext[t.turn] = nextVal;
+    setExpandedTurns(savedNext);
+    if (displayCaseDetail && activeFollowUp) {
+      const followNext: Record<number, boolean> = {};
+      for (const ft of activeFollowUp.turns) followNext[ft.turn] = nextVal;
+      updateFollowUpByCaseId(displayCaseDetail.id, (d) => ({
+        ...d,
+        expandedTurns: followNext,
+      }));
     }
-  }, [anyExpectationExpanded, visibleTurns]);
+  }, [
+    anyExpectationExpanded,
+    visibleTurns,
+    displayCaseDetail,
+    activeFollowUp,
+    updateFollowUpByCaseId,
+  ]);
+
+  const patchActiveCase = useCallback(
+    async (
+      caseId: string,
+      payload: { turns?: Array<Record<string, unknown>>; tags?: string[] }
+    ): Promise<EvalCaseDetail> => {
+      const res = await fetch(
+        apiUrl(
+          `/api/projects/${encodeURIComponent(
+            projectId
+          )}/eval/suites/${encodeURIComponent(
+            resolvedSuiteId
+          )}/cases/${encodeURIComponent(caseId)}`
+        ),
+        {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        }
+      );
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.detail || "Failed to update eval case");
+      }
+      if (data.case) {
+        setCaseDetail(data.case as EvalCaseDetail);
+      }
+      onRefresh();
+      return data.case as EvalCaseDetail;
+    },
+    [projectId, resolvedSuiteId, onRefresh]
+  );
 
   const handleSaveCaseTurnExpectation = useCallback(
     async (turnNum: number) => {
-      if (!projectId || !resolvedSuiteId || !displayCaseDetail || selectedJobId) return;
+      if (!projectId || !resolvedSuiteId || !displayCaseDetail || selectedJobId) {
+        return;
+      }
       const baseTurns = displayCaseDetail.turns || [];
-      const targetTurn = baseTurns.find((t) => t.turn === turnNum);
-      if (!targetTurn) return;
+      const targetIdx = baseTurns.findIndex((t) => t.turn === turnNum);
+      if (targetIdx === -1) return;
 
-      const updatedTurns = baseTurns.map((t) => ({
-        question: t.question,
-        expected: (
-          caseDraftExpectations[t.turn] ?? getTurnExpectation(t)
-        ).trim(),
-      }));
+      const updatedTurns = baseTurns.map((t) => {
+        const nextAssertions =
+          t.turn in caseDraftAssertions
+            ? normalizeTurnAssertions(caseDraftAssertions[t.turn])
+            : normalizeTurnAssertions(t.assertions);
+        return {
+          turn: t.turn,
+          question: t.question,
+          expected: (
+            caseDraftExpectations[t.turn] ?? getTurnExpectation(t)
+          ).trim(),
+          ...(t.attachments && t.attachments.length > 0
+            ? { attachments: t.attachments }
+            : {}),
+          assertions: nextAssertions,
+        };
+      });
 
-      const targetPayload = updatedTurns[baseTurns.indexOf(targetTurn)];
+      const targetPayload = updatedTurns[targetIdx];
       if (!targetPayload?.expected) {
         setCaseSaveState((prev) => ({
           ...prev,
@@ -1088,33 +1223,13 @@ export function EvalDashboard({
       }));
 
       try {
-        const res = await fetch(
-          apiUrl(
-            `/api/projects/${encodeURIComponent(
-              projectId
-            )}/eval/suites/${encodeURIComponent(
-              resolvedSuiteId
-            )}/cases/${encodeURIComponent(displayCaseDetail.id)}`
-          ),
-          {
-            method: "PATCH",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ turns: updatedTurns }),
-          }
-        );
-        const data = await res.json();
-        if (!res.ok) {
-          throw new Error(data.detail || "Failed to save expectation");
-        }
-        if (data.case) {
-          setCaseDetail(data.case as EvalCaseDetail);
-        }
+        await patchActiveCase(displayCaseDetail.id, { turns: updatedTurns });
         setCaseDraftExpectations({});
+        setCaseDraftAssertions({});
         setCaseSaveState((prev) => ({
           ...prev,
           [turnNum]: { saving: false, error: null },
         }));
-        onRefresh();
       } catch (err) {
         setCaseSaveState((prev) => ({
           ...prev,
@@ -1131,29 +1246,764 @@ export function EvalDashboard({
       displayCaseDetail,
       selectedJobId,
       caseDraftExpectations,
+      caseDraftAssertions,
+      patchActiveCase,
+    ]
+  );
+
+  const handleSaveCaseTags = useCallback(async () => {
+    if (!projectId || !resolvedSuiteId || !displayCaseDetail || selectedJobId) {
+      return;
+    }
+    const tags = caseTagsInput
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    setSavingCaseTags(true);
+    try {
+      await patchActiveCase(displayCaseDetail.id, { tags });
+      setEditingCaseTags(false);
+    } catch (err) {
+      setPromptError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSavingCaseTags(false);
+    }
+  }, [
+    projectId,
+    resolvedSuiteId,
+    displayCaseDetail,
+    selectedJobId,
+    caseTagsInput,
+    patchActiveCase,
+  ]);
+
+  const handleSaveCaseTurnPrompt = useCallback(
+    async (turnNum: number) => {
+      if (!projectId || !resolvedSuiteId || !displayCaseDetail || selectedJobId) {
+        return;
+      }
+      const trimmed = editingPromptText.trim();
+      if (!trimmed) {
+        setPromptError("Prompt cannot be empty.");
+        return;
+      }
+      const baseTurns = displayCaseDetail.turns || [];
+      const updatedTurns = baseTurns.map((t) => ({
+        turn: t.turn,
+        question: t.turn === turnNum ? trimmed : t.question,
+        expected: (caseDraftExpectations[t.turn] ?? getTurnExpectation(t)).trim(),
+        ...(t.attachments && t.attachments.length > 0
+          ? { attachments: t.attachments }
+          : {}),
+        assertions:
+          t.turn in caseDraftAssertions
+            ? normalizeTurnAssertions(caseDraftAssertions[t.turn])
+            : normalizeTurnAssertions(t.assertions),
+      }));
+      setSavingPrompt(true);
+      setPromptError(null);
+      try {
+        await patchActiveCase(displayCaseDetail.id, { turns: updatedTurns });
+        setEditingPromptKey(null);
+      } catch (err) {
+        setPromptError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setSavingPrompt(false);
+      }
+    },
+    [
+      projectId,
+      resolvedSuiteId,
+      displayCaseDetail,
+      selectedJobId,
+      editingPromptText,
+      caseDraftExpectations,
+      caseDraftAssertions,
+      patchActiveCase,
+    ]
+  );
+
+  const handleDeleteCaseTurn = useCallback(
+    async (turnNum: number) => {
+      if (!projectId || !resolvedSuiteId || !displayCaseDetail || selectedJobId) {
+        return;
+      }
+      const baseTurns = displayCaseDetail.turns || [];
+      if (baseTurns.length <= 1) return;
+      const remainingTurns = baseTurns
+        .filter((t) => t.turn !== turnNum)
+        .map((t) => ({
+          turn: t.turn,
+          question: t.question,
+          expected: (caseDraftExpectations[t.turn] ?? getTurnExpectation(t)).trim(),
+          ...(t.attachments && t.attachments.length > 0
+            ? { attachments: t.attachments }
+            : {}),
+          assertions:
+            t.turn in caseDraftAssertions
+              ? normalizeTurnAssertions(caseDraftAssertions[t.turn])
+              : normalizeTurnAssertions(t.assertions),
+        }));
+      setSavingPrompt(true);
+      setPromptError(null);
+      try {
+        await patchActiveCase(displayCaseDetail.id, { turns: remainingTurns });
+        setCaseDraftExpectations({});
+        setCaseDraftAssertions({});
+        setExpandedTurns({});
+        setEditingPromptKey(null);
+      } catch (err) {
+        setPromptError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setSavingPrompt(false);
+      }
+    },
+    [
+      projectId,
+      resolvedSuiteId,
+      displayCaseDetail,
+      selectedJobId,
+      caseDraftExpectations,
+      caseDraftAssertions,
+      patchActiveCase,
+    ]
+  );
+
+  // Saved-case live follow-up handlers (TargetAgentComposer on saved cases)
+  const handleSendFollowUpQuestion = useCallback(
+    async (
+      caseId: string,
+      question: string,
+      turnAttachments?: EvalAttachment[]
+    ) => {
+      if (!projectId || !resolvedSuiteId || !displayCaseDetail || selectedJobId) {
+        return;
+      }
+      if (displayCaseDetail.id !== caseId) return;
+      const baseTurns = displayCaseDetail.turns || [];
+      const currentFollowUp = savedCaseFollowUpsRef.current[caseId];
+      if (currentFollowUp?.streaming) return;
+
+      const trimmed = question.trim();
+      const atts =
+        turnAttachments && turnAttachments.length > 0
+          ? turnAttachments
+          : undefined;
+      if (!trimmed && !atts) return;
+
+      const priorFollowUps = currentFollowUp?.turns || [];
+      const turnNum = baseTurns.length + priorFollowUps.length + 1;
+      const historyPayload = [
+        ...baseTurns.map((t) => ({
+          question: t.question,
+          answer: t.raw_response?.text || "",
+        })),
+        ...priorFollowUps
+          .filter((t) => Boolean(t.raw_response))
+          .map((t) => ({
+            question: t.question,
+            answer: t.raw_response?.text || "",
+          })),
+      ];
+
+      const displayQuestion =
+        trimmed ||
+        (atts ? `[Attached ${atts.map((a) => a.name).join(", ")}]` : "");
+
+      const newTurn: PlaygroundTurn = {
+        turn: turnNum,
+        question: displayQuestion,
+        expected: "",
+        ...(atts ? { attachments: atts } : {}),
+        raw_response: { text: "", sources: [], tool_events: [] },
+        streaming: true,
+      };
+
+      setSavedCaseFollowUps((prev) => {
+        const baseRecord: DraftCaseRecord = prev[caseId] || {
+          ...createDraftCase([], []),
+          draftId: caseId,
+          tags: displayCaseDetail.tags || [],
+        };
+        return {
+          ...prev,
+          [caseId]: {
+            ...baseRecord,
+            error: null,
+            review: null,
+            streaming: true,
+            turns: [...baseRecord.turns, newTurn],
+            expandedTurns: { ...baseRecord.expandedTurns, [turnNum]: true },
+          },
+        };
+      });
+
+      const ctrl = new AbortController();
+      followUpAbortRefs.current[caseId] = ctrl;
+
+      try {
+        const res = await fetch(
+          apiUrl(
+            `/api/projects/${encodeURIComponent(
+              projectId
+            )}/eval/suites/${encodeURIComponent(
+              resolvedSuiteId
+            )}/playground/chat`
+          ),
+          {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Accept: "text/event-stream",
+            },
+            body: JSON.stringify({
+              env: activeEnv,
+              session_id: currentFollowUp?.sessionId || null,
+              user_id: currentFollowUp?.userId || null,
+              question: trimmed,
+              attachments: atts || [],
+              history: historyPayload,
+            }),
+            signal: ctrl.signal,
+          }
+        );
+
+        if (!res.ok || !res.body) {
+          let errMsg = `HTTP ${res.status}`;
+          try {
+            const errJson = await res.json();
+            if (errJson?.detail) errMsg = String(errJson.detail);
+          } catch {
+            // ignore non-json error body
+          }
+          throw new Error(errMsg);
+        }
+
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = "";
+
+        const processLine = (rawLine: string) => {
+          const line = rawLine.trim();
+          if (!line || line.startsWith(":") || !line.startsWith("data:")) return;
+          const jsonStr = line.slice(5).trim();
+          if (!jsonStr || jsonStr === "[DONE]") return;
+          let ev: PlaygroundChatSseEvent;
+          try {
+            ev = JSON.parse(jsonStr) as PlaygroundChatSseEvent;
+          } catch {
+            return;
+          }
+
+          if (ev.type === "session") {
+            updateFollowUpByCaseId(caseId, (d) => ({
+              ...d,
+              sessionId: ev.session_id || d.sessionId,
+              userId: ev.user_id || d.userId,
+            }));
+            return;
+          }
+          if (ev.type === "tool_event") {
+            updateFollowUpByCaseId(caseId, (d) => ({
+              ...d,
+              turns: d.turns.map((t) =>
+                t.turn === turnNum
+                  ? {
+                      ...t,
+                      raw_response: {
+                        ...t.raw_response,
+                        tool_events: [
+                          ...(t.raw_response?.tool_events || []),
+                          ev.event,
+                        ],
+                      },
+                    }
+                  : t
+              ),
+            }));
+            return;
+          }
+          if (ev.type === "sources") {
+            updateFollowUpByCaseId(caseId, (d) => ({
+              ...d,
+              turns: d.turns.map((t) =>
+                t.turn === turnNum
+                  ? {
+                      ...t,
+                      raw_response: {
+                        ...t.raw_response,
+                        sources: ev.sources,
+                      },
+                    }
+                  : t
+              ),
+            }));
+            return;
+          }
+          if (ev.type === "delta") {
+            updateFollowUpByCaseId(caseId, (d) => ({
+              ...d,
+              turns: d.turns.map((t) =>
+                t.turn === turnNum
+                  ? {
+                      ...t,
+                      raw_response: {
+                        ...t.raw_response,
+                        text: `${t.raw_response?.text || ""}${ev.text}`,
+                      },
+                    }
+                  : t
+              ),
+            }));
+            return;
+          }
+          if (ev.type === "done") {
+            updateFollowUpByCaseId(caseId, (d) => ({
+              ...d,
+              sessionId: ev.session_id || d.sessionId,
+              userId: ev.user_id || d.userId,
+              turns: d.turns.map((t) =>
+                t.turn === turnNum
+                  ? {
+                      ...t,
+                      streaming: false,
+                      error: ev.error || undefined,
+                      raw_response: ev.raw_response || t.raw_response,
+                    }
+                  : t
+              ),
+            }));
+            return;
+          }
+          if (ev.type === "error") {
+            updateFollowUpByCaseId(caseId, (d) => ({
+              ...d,
+              turns: d.turns.map((t) =>
+                t.turn === turnNum
+                  ? {
+                      ...t,
+                      streaming: false,
+                      error: ev.detail || "Agent stream error",
+                    }
+                  : t
+              ),
+            }));
+          }
+        };
+
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          let nl = buffer.indexOf("\n");
+          while (nl !== -1) {
+            const line = buffer.slice(0, nl);
+            buffer = buffer.slice(nl + 1);
+            processLine(line);
+            nl = buffer.indexOf("\n");
+          }
+        }
+        if (buffer.trim()) processLine(buffer);
+        updateFollowUpByCaseId(caseId, (d) => ({
+          ...d,
+          turns: d.turns.map((t) =>
+            t.turn === turnNum && t.streaming ? { ...t, streaming: false } : t
+          ),
+        }));
+      } catch (err) {
+        if (err instanceof DOMException && err.name === "AbortError") {
+          updateFollowUpByCaseId(caseId, (d) => ({
+            ...d,
+            turns: d.turns.map((t) =>
+              t.turn === turnNum ? { ...t, streaming: false } : t
+            ),
+          }));
+        } else {
+          const msg = err instanceof Error ? err.message : String(err);
+          updateFollowUpByCaseId(caseId, (d) => ({
+            ...d,
+            error: msg,
+            turns: d.turns.map((t) =>
+              t.turn === turnNum ? { ...t, streaming: false, error: msg } : t
+            ),
+          }));
+        }
+      } finally {
+        delete followUpAbortRefs.current[caseId];
+        updateFollowUpByCaseId(caseId, (d) => ({ ...d, streaming: false }));
+      }
+    },
+    [
+      projectId,
+      resolvedSuiteId,
+      displayCaseDetail,
+      selectedJobId,
+      activeEnv,
+      updateFollowUpByCaseId,
+    ]
+  );
+
+  const handleStopFollowUpStream = useCallback((caseId: string) => {
+    followUpAbortRefs.current[caseId]?.abort();
+  }, []);
+
+  const handleResetFollowUpSession = useCallback(
+    (caseId: string) => {
+      followUpAbortRefs.current[caseId]?.abort();
+      delete followUpAbortRefs.current[caseId];
+      const followUp = savedCaseFollowUpsRef.current[caseId];
+      if (followUp?.sessionId && projectId && resolvedSuiteId) {
+        const params = new URLSearchParams({
+          session_id: followUp.sessionId,
+          env: activeEnv,
+        });
+        if (followUp.userId) params.set("user_id", followUp.userId);
+        void fetch(
+          apiUrl(
+            `/api/projects/${encodeURIComponent(
+              projectId
+            )}/eval/suites/${encodeURIComponent(
+              resolvedSuiteId
+            )}/playground/session?${params.toString()}`
+          ),
+          { method: "DELETE" }
+        ).catch(() => {});
+      }
+      setSavedCaseFollowUps((prev) => {
+        const next = { ...prev };
+        delete next[caseId];
+        return next;
+      });
+    },
+    [projectId, resolvedSuiteId, activeEnv]
+  );
+
+  const buildCombinedCaseAndFollowUpTurns = useCallback(
+    (base: EvalCaseDetail, followUp: DraftCaseRecord) => {
+      const savedApiTurns = (base.turns || []).map((t) => {
+        const normA =
+          t.turn in caseDraftAssertions
+            ? normalizeTurnAssertions(caseDraftAssertions[t.turn])
+            : normalizeTurnAssertions(t.assertions);
+        return {
+          turn: t.turn,
+          question: t.question,
+          expected: (caseDraftExpectations[t.turn] ?? getTurnExpectation(t)).trim(),
+          ...(t.attachments && t.attachments.length > 0
+            ? { attachments: t.attachments }
+            : {}),
+          ...(Object.keys(normA).length > 0 ? { assertions: normA } : {}),
+          raw_response: t.raw_response,
+          eval_review: t.eval_review || t.uat_review,
+        };
+      });
+      return [...savedApiTurns, ...mergeDraftTurnsForApi(followUp)];
+    },
+    [caseDraftAssertions, caseDraftExpectations]
+  );
+
+  const handleRunFollowUpJudge = useCallback(
+    async (caseId: string) => {
+      if (!projectId || !resolvedSuiteId || !displayCaseDetail) return;
+      if (displayCaseDetail.id !== caseId) return;
+      const followUp = savedCaseFollowUpsRef.current[caseId];
+      if (
+        !followUp ||
+        followUp.streaming ||
+        followUp.judging ||
+        followUp.turns.length === 0 ||
+        countDraftMissingExpectations(followUp) > 0 ||
+        followUp.turns.some((t) => !t.raw_response)
+      ) {
+        return;
+      }
+      updateFollowUpByCaseId(caseId, (d) => ({
+        ...d,
+        judging: true,
+        error: null,
+      }));
+      try {
+        const allTurns = buildCombinedCaseAndFollowUpTurns(
+          displayCaseDetail,
+          followUp
+        );
+        const res = await fetch(
+          apiUrl(
+            `/api/projects/${encodeURIComponent(
+              projectId
+            )}/eval/suites/${encodeURIComponent(
+              resolvedSuiteId
+            )}/playground/judge`
+          ),
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              env: activeEnv,
+              case_id: caseId,
+              turns: allTurns,
+            }),
+          }
+        );
+        const data = await res.json();
+        if (!res.ok) {
+          throw new Error(data.detail || "LLM-as-a-Judge evaluation failed");
+        }
+        const judged = data as PlaygroundJudgeResponse;
+        updateFollowUpByCaseId(caseId, (d) => ({
+          ...d,
+          judging: false,
+          review: judged.eval_review,
+          turns: d.turns.map((t) => {
+            const jt = judged.turns.find((item) => item.turn === t.turn);
+            return jt
+              ? {
+                  ...t,
+                  expected: jt.expected || t.expected,
+                  eval_review: jt.eval_review,
+                }
+              : t;
+          }),
+        }));
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        updateFollowUpByCaseId(caseId, (d) => ({
+          ...d,
+          judging: false,
+          error: msg,
+        }));
+      }
+    },
+    [
+      projectId,
+      resolvedSuiteId,
+      displayCaseDetail,
+      activeEnv,
+      updateFollowUpByCaseId,
+      buildCombinedCaseAndFollowUpTurns,
+    ]
+  );
+
+  const handleAppendFollowUpToCase = useCallback(
+    async (caseId: string) => {
+      if (!projectId || !resolvedSuiteId || !displayCaseDetail) return;
+      if (displayCaseDetail.id !== caseId) return;
+      const followUp = savedCaseFollowUpsRef.current[caseId];
+      if (
+        !followUp ||
+        followUp.streaming ||
+        followUp.judging ||
+        followUp.turns.length === 0 ||
+        countDraftMissingExpectations(followUp) > 0
+      ) {
+        return;
+      }
+      updateFollowUpByCaseId(caseId, (d) => ({
+        ...d,
+        judging: true,
+        error: null,
+      }));
+      try {
+        const allTurns = buildCombinedCaseAndFollowUpTurns(
+          displayCaseDetail,
+          followUp
+        );
+        const res = await fetch(
+          apiUrl(
+            `/api/projects/${encodeURIComponent(
+              projectId
+            )}/eval/suites/${encodeURIComponent(
+              resolvedSuiteId
+            )}/playground/promote`
+          ),
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              env: activeEnv,
+              case_id: caseId,
+              tags: displayCaseDetail.tags || [],
+              overwrite: true,
+              eval_review: followUp.review || undefined,
+              turns: allTurns,
+            }),
+          }
+        );
+        const data = await res.json();
+        if (!res.ok) {
+          throw new Error(data.detail || "Failed to append turns to case");
+        }
+        const saved = data as PlaygroundPromoteResponse;
+        handleResetFollowUpSession(caseId);
+        setCaseDetail(saved.case);
+        setCaseDraftExpectations({});
+        setCaseDraftAssertions({});
+        setCaseDetailVersion((v) => v + 1);
+        onRefresh();
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        updateFollowUpByCaseId(caseId, (d) => ({
+          ...d,
+          judging: false,
+          error: msg,
+        }));
+      }
+    },
+    [
+      projectId,
+      resolvedSuiteId,
+      displayCaseDetail,
+      activeEnv,
+      updateFollowUpByCaseId,
+      buildCombinedCaseAndFollowUpTurns,
+      handleResetFollowUpSession,
       onRefresh,
     ]
   );
 
-  // Case Detail MessageList adapter & stable callbacks
+  // Case Detail MessageList adapter (combined saved + live follow-up turns)
   const caseTranscript = useMemo(
-    () => turnsToChatMessages<EvalTurnResult>(visibleTurns),
-    [visibleTurns]
+    () => turnsToChatMessages<EvalTranscriptTurn>(combinedSavedTurns),
+    [combinedSavedTurns]
+  );
+
+  const renderInlinePromptEditor = useCallback(
+    (onSave: () => void | Promise<void>) => (
+      <div
+        onClick={(e) => e.stopPropagation()}
+        className="mt-2.5 space-y-2 rounded-lg border border-white/30 bg-bea-card p-2.5 text-bea-text-strong shadow-xs"
+      >
+        <textarea
+          rows={3}
+          autoFocus
+          value={editingPromptText}
+          disabled={savingPrompt}
+          onChange={(e) => {
+            setEditingPromptText(e.target.value);
+            if (promptError) setPromptError(null);
+          }}
+          onKeyDown={(e) => {
+            if (e.key === "Escape") {
+              e.preventDefault();
+              setEditingPromptKey(null);
+              setPromptError(null);
+            } else if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
+              e.preventDefault();
+              void onSave();
+            }
+          }}
+          placeholder="Edit user prompt..."
+          className="textarea w-full px-2.5 py-1.5 text-xs leading-relaxed"
+        />
+        {promptError && (
+          <div className="text-[11px] font-medium text-solar-red">
+            {promptError}
+          </div>
+        )}
+        <div className="flex items-center justify-end gap-1.5">
+          <button
+            type="button"
+            disabled={savingPrompt}
+            onClick={() => {
+              setEditingPromptKey(null);
+              setPromptError(null);
+            }}
+            className="btn btn-sm btn-secondary"
+          >
+            <X className="size-3 shrink-0" aria-hidden="true" />
+            <span>Cancel</span>
+          </button>
+          <button
+            type="button"
+            disabled={savingPrompt || !editingPromptText.trim()}
+            onClick={() => void onSave()}
+            className="btn btn-sm btn-primary"
+          >
+            {savingPrompt ? (
+              <Loader2
+                className="size-3 shrink-0 animate-spin"
+                aria-hidden="true"
+              />
+            ) : (
+              <Check className="size-3 shrink-0" aria-hidden="true" />
+            )}
+            <span>{savingPrompt ? "Saving..." : "Save Prompt"}</span>
+          </button>
+        </div>
+      </div>
+    ),
+    [editingPromptText, savingPrompt, promptError]
   );
 
   const renderCaseLeftAside = useCallback(
     (_msg: ChatMessage, idx: number) => {
       const meta = caseTranscript.metaByMsgIndex[idx];
-      if (!meta || !expandedTurns[meta.turnNumber]) return null;
-      const { turn, turnNumber } = meta;
-      const baseExpected = getTurnExpectation(turn);
+      if (!meta || !displayCaseDetail) return null;
+      const { turn, turnNumber, turnIndex } = meta;
+      const isFollowUp = turnIndex >= visibleTurns.length;
+
+      if (isFollowUp && activeFollowUp) {
+        if (!(activeFollowUp.expandedTurns[turnNumber] ?? true)) return null;
+        const pt = turn as PlaygroundTurn;
+        const draftVal = activeFollowUp.draftExpectations[turnNumber] ?? pt.expected;
+        const caseId = displayCaseDetail.id;
+        return (
+          <ExpectationCommentCard
+            turnNumber={turnNumber}
+            expectation={draftVal}
+            assertions={pt.assertions}
+            editable={!pt.streaming && !activeFollowUp.judging}
+            expanded={true}
+            onToggleExpand={() =>
+              updateFollowUpByCaseId(caseId, (d) => ({
+                ...d,
+                expandedTurns: {
+                  ...d.expandedTurns,
+                  [turnNumber]: !(d.expandedTurns[turnNumber] ?? true),
+                },
+              }))
+            }
+            onChangeExpectation={(val) =>
+              updateFollowUpByCaseId(caseId, (d) => ({
+                ...d,
+                draftExpectations: {
+                  ...d.draftExpectations,
+                  [turnNumber]: val,
+                },
+              }))
+            }
+            onChangeAssertions={(nextAssertions) =>
+              updateFollowUpByCaseId(caseId, (d) => ({
+                ...d,
+                turns: d.turns.map((item) =>
+                  item.turn === turnNumber
+                    ? { ...item, assertions: nextAssertions }
+                    : item
+                ),
+              }))
+            }
+            review={pt.eval_review}
+          />
+        );
+      }
+
+      if (!expandedTurns[turnNumber]) return null;
+      const savedTurn = turn as EvalTurnResult;
+      const baseExpected = getTurnExpectation(savedTurn);
       const draftVal = caseDraftExpectations[turnNumber] ?? baseExpected;
+      const baseAssertions = savedTurn.assertions;
+      const draftAssertions =
+        turnNumber in caseDraftAssertions
+          ? caseDraftAssertions[turnNumber]
+          : baseAssertions;
       const saveInfo = caseSaveState[turnNumber];
       return (
         <ExpectationCommentCard
           turnNumber={turnNumber}
           expectation={draftVal}
           originalExpectation={baseExpected}
+          assertions={draftAssertions}
+          originalAssertions={baseAssertions}
           editable={!selectedJobId}
           expanded={true}
           onToggleExpand={() => toggleTurnExpectation(turnNumber)}
@@ -1175,6 +2025,24 @@ export function EvalDashboard({
                 }
               : undefined
           }
+          onChangeAssertions={
+            !selectedJobId
+              ? (nextAssertions) => {
+                  setCaseDraftAssertions((prev) => ({
+                    ...prev,
+                    [turnNumber]: nextAssertions,
+                  }));
+                  setCaseSaveState((prev) =>
+                    prev[turnNumber]?.error
+                      ? {
+                          ...prev,
+                          [turnNumber]: { saving: false, error: null },
+                        }
+                      : prev
+                  );
+                }
+              : undefined
+          }
           onSaveExpectation={
             !selectedJobId
               ? () => void handleSaveCaseTurnExpectation(turnNumber)
@@ -1182,15 +2050,20 @@ export function EvalDashboard({
           }
           saving={Boolean(saveInfo?.saving)}
           saveError={saveInfo?.error ?? null}
-          review={turn.eval_review || turn.uat_review}
+          review={savedTurn.eval_review || savedTurn.uat_review}
         />
       );
     },
     [
       caseTranscript,
-      caseDraftExpectations,
-      caseSaveState,
+      displayCaseDetail,
+      visibleTurns.length,
+      activeFollowUp,
+      updateFollowUpByCaseId,
       expandedTurns,
+      caseDraftExpectations,
+      caseDraftAssertions,
+      caseSaveState,
       selectedJobId,
       toggleTurnExpectation,
       handleSaveCaseTurnExpectation,
@@ -1200,13 +2073,20 @@ export function EvalDashboard({
   const renderCaseFloatingActions = useCallback(
     (_msg: ChatMessage, idx: number) => {
       const meta = caseTranscript.metaByMsgIndex[idx];
-      if (!meta) return null;
-      const { turn, turnNumber } = meta;
-      const isExpanded = Boolean(expandedTurns[turnNumber]);
+      if (!meta || !displayCaseDetail) return null;
+      const { turn, turnNumber, turnIndex } = meta;
+      const isFollowUp = turnIndex >= visibleTurns.length;
+      const isExpanded =
+        isFollowUp && activeFollowUp
+          ? activeFollowUp.expandedTurns[turnNumber] ?? true
+          : Boolean(expandedTurns[turnNumber]);
       const baseExpected = getTurnExpectation(turn);
-      const draftVal = caseDraftExpectations[turnNumber] ?? baseExpected;
+      const draftVal =
+        isFollowUp && activeFollowUp
+          ? activeFollowUp.draftExpectations[turnNumber] ?? baseExpected
+          : caseDraftExpectations[turnNumber] ?? baseExpected;
       const isMissing = !draftVal.trim();
-      const isDirty = draftVal !== baseExpected;
+      const isDirty = isFollowUp ? false : draftVal !== baseExpected;
       const toneClass = isExpanded
         ? "border-solar-red/45 bg-bea-card text-solar-red opacity-100 hover:bg-bea-surface-subtle"
         : isMissing
@@ -1221,10 +2101,23 @@ export function EvalDashboard({
         : isDirty
         ? `Turn ${turnNumber} has unsaved expectation edits`
         : `Expand Turn ${turnNumber} expectation`;
+      const caseId = displayCaseDetail.id;
       return (
         <button
           type="button"
-          onClick={() => toggleTurnExpectation(turnNumber)}
+          onClick={() => {
+            if (isFollowUp && activeFollowUp) {
+              updateFollowUpByCaseId(caseId, (d) => ({
+                ...d,
+                expandedTurns: {
+                  ...d.expandedTurns,
+                  [turnNumber]: !(d.expandedTurns[turnNumber] ?? true),
+                },
+              }));
+            } else {
+              toggleTurnExpectation(turnNumber);
+            }
+          }}
           aria-pressed={isExpanded}
           aria-label={label}
           title={label}
@@ -1236,9 +2129,13 @@ export function EvalDashboard({
     },
     [
       caseTranscript,
+      displayCaseDetail,
+      visibleTurns.length,
+      activeFollowUp,
       expandedTurns,
       caseDraftExpectations,
       toggleTurnExpectation,
+      updateFollowUpByCaseId,
     ]
   );
 
@@ -1246,17 +2143,26 @@ export function EvalDashboard({
     (msg: ChatMessage, idx: number) => {
       const meta = caseTranscript.metaByMsgIndex[idx];
       if (!meta) return null;
-      const { turn, turnNumber } = meta;
+      const { turn, turnNumber, turnIndex } = meta;
+      const isFollowUp = turnIndex >= visibleTurns.length;
       if (msg.role === "user") {
         return (
           <>
             <User className="size-3.5 shrink-0" aria-hidden="true" />
             <span>User · Turn {turnNumber}</span>
+            {isFollowUp && (
+              <span className="rounded bg-white/20 px-1.5 py-0 text-[10px] font-semibold">
+                Follow-up
+              </span>
+            )}
           </>
         );
       }
-      const trRev = turn.eval_review || turn.uat_review;
-      const st = (trRev?.status || "PENDING").toUpperCase();
+      const trRev =
+        turn.eval_review ||
+        ("uat_review" in turn ? turn.uat_review : undefined);
+      const st = (trRev?.status || (isFollowUp ? "" : "PENDING")).toUpperCase();
+      const hasStatusTag = Boolean(st);
       const tagClass =
         st === "PASS"
           ? "tag-success"
@@ -1282,63 +2188,176 @@ export function EvalDashboard({
           <span className="font-semibold text-bea-text-strong">
             Assistant · Turn {turnNumber}
           </span>
-          <span className={`tag py-0 text-[10px] ${tagClass}`}>
-            {st}
-            {typeof trRev?.score === "number" ? ` · ${trRev.score}` : ""}
-          </span>
+          {hasStatusTag && (
+            <span className={`tag py-0 text-[10px] ${tagClass}`}>
+              {st}
+              {typeof trRev?.score === "number" ? ` · ${trRev.score}` : ""}
+            </span>
+          )}
         </>
       );
     },
-    [caseTranscript]
+    [caseTranscript, visibleTurns.length]
   );
 
   const renderCaseHeaderActions = useCallback(
     (msg: ChatMessage, idx: number) => {
       if (msg.role !== "user") return null;
       const meta = caseTranscript.metaByMsgIndex[idx];
-      if (!meta || !displayCaseDetail || !overview?.has_config) return null;
-      const { turnNumber } = meta;
+      if (!meta || !displayCaseDetail) return null;
+      const { turn, turnNumber, turnIndex } = meta;
+      const isFollowUp = turnIndex >= visibleTurns.length;
+      const caseId = displayCaseDetail.id;
+      const promptKey = isFollowUp
+        ? `followup:${caseId}:${turnNumber}`
+        : `case:${caseId}:${turnNumber}`;
+      const canDeleteSavedTurn = visibleTurns.length > 1;
+
+      if (selectedJobId && !isFollowUp) return null;
+
       return (
-        <button
-          type="button"
-          disabled={isEvalRunning}
-          onClick={() => {
-            setLogsModalOpen(true);
-            onStartRun({
-              suite_id: resolvedSuiteId,
-              case_ids: displayCaseDetail.id,
-              turn: turnNumber,
-            });
-          }}
-          title={`Replay from Turn ${turnNumber}`}
-          aria-label={`Replay from Turn ${turnNumber}`}
-          className="inline-flex min-h-[26px] items-center gap-1 rounded-md border border-white/25 bg-white/10 px-2 text-[11px] font-semibold text-white opacity-0 transition group-hover/msg:opacity-100 group-focus-within/msg:opacity-100 hover:bg-white/20 disabled:opacity-40 [@media(hover:none)]:opacity-100"
-        >
-          <RotateCcw className="size-3 shrink-0" aria-hidden="true" />
-          <span>Replay</span>
-        </button>
+        <>
+          {!selectedJobId && (
+            <>
+              <button
+                type="button"
+                disabled={savingPrompt || Boolean(activeFollowUp?.streaming)}
+                onClick={() => {
+                  setEditingPromptKey(promptKey);
+                  setEditingPromptText(turn.question || "");
+                  setPromptError(null);
+                }}
+                title={`Edit Turn ${turnNumber} prompt`}
+                aria-label={`Edit Turn ${turnNumber} prompt`}
+                className="inline-flex min-h-[26px] items-center gap-1 rounded-md border border-white/25 bg-white/10 px-1.5 text-[11px] font-semibold text-white opacity-0 transition group-hover/msg:opacity-100 group-focus-within/msg:opacity-100 hover:bg-white/20 disabled:opacity-40 [@media(hover:none)]:opacity-100"
+              >
+                <Pencil className="size-3 shrink-0" aria-hidden="true" />
+              </button>
+              <button
+                type="button"
+                disabled={
+                  savingPrompt ||
+                  Boolean(activeFollowUp?.streaming) ||
+                  (!isFollowUp && !canDeleteSavedTurn)
+                }
+                onClick={() => {
+                  if (isFollowUp) {
+                    const startTurn = visibleTurns.length + 1;
+                    updateFollowUpByCaseId(caseId, (d) =>
+                      removeTurnFromDraft(d, turnNumber, startTurn)
+                    );
+                    if (editingPromptKey === promptKey) {
+                      setEditingPromptKey(null);
+                    }
+                  } else {
+                    void handleDeleteCaseTurn(turnNumber);
+                  }
+                }}
+                title={
+                  !isFollowUp && !canDeleteSavedTurn
+                    ? "Case must retain at least 1 turn"
+                    : `Delete Turn ${turnNumber}`
+                }
+                aria-label={`Delete Turn ${turnNumber}`}
+                className="inline-flex min-h-[26px] items-center gap-1 rounded-md border border-white/25 bg-white/10 px-1.5 text-[11px] font-semibold text-white opacity-0 transition group-hover/msg:opacity-100 group-focus-within/msg:opacity-100 hover:bg-white/20 disabled:opacity-40 [@media(hover:none)]:opacity-100"
+              >
+                <Trash2 className="size-3 shrink-0" aria-hidden="true" />
+              </button>
+            </>
+          )}
+          {!isFollowUp && overview?.has_config && (
+            <button
+              type="button"
+              disabled={isEvalRunning}
+              onClick={() => {
+                setLogsModalOpen(true);
+                onStartRun({
+                  suite_id: resolvedSuiteId,
+                  case_ids: displayCaseDetail.id,
+                  turn: turnNumber,
+                });
+              }}
+              title={`Replay from Turn ${turnNumber}`}
+              aria-label={`Replay from Turn ${turnNumber}`}
+              className="inline-flex min-h-[26px] items-center gap-1 rounded-md border border-white/25 bg-white/10 px-2 text-[11px] font-semibold text-white opacity-0 transition group-hover/msg:opacity-100 group-focus-within/msg:opacity-100 hover:bg-white/20 disabled:opacity-40 [@media(hover:none)]:opacity-100"
+            >
+              <RotateCcw className="size-3 shrink-0" aria-hidden="true" />
+              <span>Replay</span>
+            </button>
+          )}
+        </>
       );
     },
     [
       caseTranscript,
       displayCaseDetail,
+      visibleTurns.length,
+      selectedJobId,
+      savingPrompt,
+      activeFollowUp?.streaming,
+      editingPromptKey,
       overview?.has_config,
       isEvalRunning,
       onStartRun,
       resolvedSuiteId,
+      updateFollowUpByCaseId,
+      handleDeleteCaseTurn,
     ]
   );
 
   const renderCaseFooter = useCallback(
     (msg: ChatMessage, idx: number) => {
       const meta = caseTranscript.metaByMsgIndex[idx];
-      if (!meta) return null;
+      if (!meta || !displayCaseDetail) return null;
+      const { turn, turnNumber, turnIndex } = meta;
       if (msg.role === "user") {
-        return renderUserAttachmentsFooter(meta.turn.attachments);
+        const isFollowUp = turnIndex >= visibleTurns.length;
+        const caseId = displayCaseDetail.id;
+        const promptKey = isFollowUp
+          ? `followup:${caseId}:${turnNumber}`
+          : `case:${caseId}:${turnNumber}`;
+        const isEditing = editingPromptKey === promptKey;
+        const attsNode = renderUserAttachmentsFooter(turn.attachments);
+        if (!isEditing) return attsNode;
+        const editorNode = renderInlinePromptEditor(() => {
+          if (isFollowUp) {
+            const nextQ = editingPromptText.trim();
+            if (!nextQ) {
+              setPromptError("Prompt cannot be empty.");
+              return;
+            }
+            updateFollowUpByCaseId(caseId, (d) => ({
+              ...d,
+              review: null,
+              turns: d.turns.map((t) =>
+                t.turn === turnNumber ? { ...t, question: nextQ } : t
+              ),
+            }));
+            setEditingPromptKey(null);
+            setPromptError(null);
+          } else {
+            return handleSaveCaseTurnPrompt(turnNumber);
+          }
+        });
+        return (
+          <>
+            {editorNode}
+            {attsNode}
+          </>
+        );
       }
-      return renderAssistantSourcesAndArtifactsFooter(meta.turn.raw_response);
+      return renderAssistantSourcesAndArtifactsFooter(turn.raw_response);
     },
-    [caseTranscript]
+    [
+      caseTranscript,
+      displayCaseDetail,
+      visibleTurns.length,
+      editingPromptKey,
+      editingPromptText,
+      renderInlinePromptEditor,
+      updateFollowUpByCaseId,
+      handleSaveCaseTurnPrompt,
+    ]
   );
 
   const getCaseBubbleClassName = useCallback(
@@ -1346,11 +2365,18 @@ export function EvalDashboard({
       if (msg.role !== "assistant") return "";
       const meta = caseTranscript.metaByMsgIndex[idx];
       if (!meta) return "";
-      const trRev = meta.turn.eval_review || meta.turn.uat_review;
-      const st = (trRev?.status || "PENDING").toUpperCase();
-      return getBubbleToneClass(st);
+      const trRev =
+        meta.turn.eval_review ||
+        ("uat_review" in meta.turn ? meta.turn.uat_review : undefined);
+      const st = (trRev?.status || "").toUpperCase();
+      if (st === "PASS" || st === "PARTIAL" || st === "FAIL") {
+        return getBubbleToneClass(st);
+      }
+      return meta.turnIndex < visibleTurns.length
+        ? getBubbleToneClass("PENDING")
+        : "";
     },
-    [caseTranscript]
+    [caseTranscript, visibleTurns.length]
   );
 
   const activeEndpointLabel = useMemo(() => {
@@ -1835,9 +2861,17 @@ export function EvalDashboard({
 
   const openPromoteModalForDraft = useCallback(
     (draftId: string) => {
+      const targetDraft = draftCasesRef.current.find(
+        (d) => d.draftId === draftId
+      );
+      setPromotingSavedCaseId("");
       setPromotingDraftId(draftId);
       setPromoteCaseId(suggestPromoteCaseId(cases));
-      setPromoteTagsInput("playground");
+      setPromoteTagsInput(
+        targetDraft && targetDraft.tags.length > 0
+          ? targetDraft.tags.join(", ")
+          : "playground"
+      );
       setPromoteOverwrite(false);
       setPromoteError(null);
       setPromoteModalOpen(true);
@@ -1845,20 +2879,121 @@ export function EvalDashboard({
     [cases]
   );
 
+  const openSaveVariationModal = useCallback(
+    (caseId: string) => {
+      const taken = new Set(cases.map((c) => c.id.toUpperCase()));
+      let suffix = 2;
+      while (taken.has(`${caseId.toUpperCase()}-V${suffix}`)) {
+        suffix += 1;
+      }
+      setPromotingDraftId("");
+      setPromotingSavedCaseId(caseId);
+      setPromoteCaseId(`${caseId}-v${suffix}`);
+      setPromoteTagsInput((displayCaseDetail?.tags || []).join(", "));
+      setPromoteOverwrite(false);
+      setPromoteError(null);
+      setPromoteModalOpen(true);
+    },
+    [cases, displayCaseDetail?.tags]
+  );
+
   const promotingDraft = useMemo(
     () => draftCases.find((d) => d.draftId === promotingDraftId) || null,
     [draftCases, promotingDraftId]
   );
 
+  const promotingFollowUp = useMemo(
+    () =>
+      promotingSavedCaseId
+        ? savedCaseFollowUps[promotingSavedCaseId] || null
+        : null,
+    [promotingSavedCaseId, savedCaseFollowUps]
+  );
+
   const handlePromoteDraftCase = useCallback(
     async (e: React.FormEvent) => {
       e.preventDefault();
+      if (!projectId || !resolvedSuiteId) return;
+
+      const cid = promoteCaseId.trim();
+      if (!cid) {
+        setPromoteError("Case ID is required.");
+        return;
+      }
+
+      const tags = promoteTagsInput
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean);
+
+      if (promotingSavedCaseId) {
+        const followUp = savedCaseFollowUpsRef.current[promotingSavedCaseId];
+        if (
+          !displayCaseDetail ||
+          displayCaseDetail.id !== promotingSavedCaseId ||
+          !followUp ||
+          followUp.streaming ||
+          followUp.judging ||
+          followUp.turns.length === 0 ||
+          countDraftMissingExpectations(followUp) > 0
+        ) {
+          return;
+        }
+        setPromotingCase(true);
+        setPromoteError(null);
+        try {
+          const allTurns = buildCombinedCaseAndFollowUpTurns(
+            displayCaseDetail,
+            followUp
+          );
+          const res = await fetch(
+            apiUrl(
+              `/api/projects/${encodeURIComponent(
+                projectId
+              )}/eval/suites/${encodeURIComponent(
+                resolvedSuiteId
+              )}/playground/promote`
+            ),
+            {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                env: activeEnv,
+                case_id: cid,
+                tags,
+                overwrite: promoteOverwrite,
+                eval_review: followUp.review || undefined,
+                turns: allTurns,
+              }),
+            }
+          );
+          const data = await res.json();
+          if (!res.ok) {
+            throw new Error(data.detail || "Failed to save case variation");
+          }
+          const saved = data as PlaygroundPromoteResponse;
+          handleResetFollowUpSession(promotingSavedCaseId);
+          setPromoteModalOpen(false);
+          setPromotingSavedCaseId("");
+          pendingJumpCaseIdRef.current = saved.case.id;
+          setSelectedCaseId(saved.case.id);
+          if (selectedJobId) {
+            onSelectJobId?.("");
+          }
+          setCaseDetailVersion((v) => v + 1);
+          onRefresh();
+        } catch (err) {
+          setPromoteError(err instanceof Error ? err.message : String(err));
+        } finally {
+          setPromotingCase(false);
+        }
+        return;
+      }
+
       const draft = draftCasesRef.current.find(
         (d) => d.draftId === promotingDraftId
       );
       if (
-        !projectId ||
-        !resolvedSuiteId ||
         !draft ||
         draft.streaming ||
         draft.judging ||
@@ -1867,18 +3002,9 @@ export function EvalDashboard({
       ) {
         return;
       }
-      const cid = promoteCaseId.trim();
-      if (!cid) {
-        setPromoteError("Case ID is required.");
-        return;
-      }
       setPromotingCase(true);
       setPromoteError(null);
       try {
-        const tags = promoteTagsInput
-          .split(",")
-          .map((s) => s.trim())
-          .filter(Boolean);
         const mergedTurns = mergeDraftTurnsForApi(draft);
         const res = await fetch(
           apiUrl(
@@ -1928,6 +3054,8 @@ export function EvalDashboard({
     },
     [
       promotingDraftId,
+      promotingSavedCaseId,
+      displayCaseDetail,
       projectId,
       resolvedSuiteId,
       promoteCaseId,
@@ -1935,6 +3063,8 @@ export function EvalDashboard({
       promoteOverwrite,
       activeEnv,
       selectedJobId,
+      buildCombinedCaseAndFollowUpTurns,
+      handleResetFollowUpSession,
       onSelectJobId,
       onRefresh,
     ]
@@ -1962,6 +3092,7 @@ export function EvalDashboard({
         <ExpectationCommentCard
           turnNumber={turnNumber}
           expectation={draftVal}
+          assertions={turn.assertions}
           editable={!turn.streaming && !activeDraft.judging}
           expanded={true}
           onToggleExpand={() =>
@@ -1980,6 +3111,16 @@ export function EvalDashboard({
                 ...d.draftExpectations,
                 [turnNumber]: val,
               },
+            }))
+          }
+          onChangeAssertions={(nextAssertions) =>
+            updateDraftById(draftId, (d) => ({
+              ...d,
+              turns: d.turns.map((item) =>
+                item.turn === turnNumber
+                  ? { ...item, assertions: nextAssertions }
+                  : item
+              ),
             }))
           }
           review={turn.eval_review}
@@ -2084,16 +3225,99 @@ export function EvalDashboard({
     [activeDraftTranscript]
   );
 
-  const renderDraftFooter = useCallback(
+  const renderDraftHeaderActions = useCallback(
     (msg: ChatMessage, idx: number) => {
+      if (msg.role !== "user" || !activeDraft) return null;
       const meta = activeDraftTranscript.metaByMsgIndex[idx];
       if (!meta) return null;
-      if (msg.role === "user") {
-        return renderUserAttachmentsFooter(meta.turn.attachments);
-      }
-      return renderAssistantSourcesAndArtifactsFooter(meta.turn.raw_response);
+      const { turn, turnNumber } = meta;
+      const draftId = activeDraft.draftId;
+      const promptKey = `draft:${draftId}:${turnNumber}`;
+      return (
+        <>
+          <button
+            type="button"
+            disabled={activeDraft.streaming || activeDraft.judging}
+            onClick={() => {
+              setEditingPromptKey(promptKey);
+              setEditingPromptText(turn.question || "");
+              setPromptError(null);
+            }}
+            title={`Edit Turn ${turnNumber} prompt`}
+            aria-label={`Edit Turn ${turnNumber} prompt`}
+            className="inline-flex min-h-[26px] items-center gap-1 rounded-md border border-white/25 bg-white/10 px-1.5 text-[11px] font-semibold text-white opacity-0 transition group-hover/msg:opacity-100 group-focus-within/msg:opacity-100 hover:bg-white/20 disabled:opacity-40 [@media(hover:none)]:opacity-100"
+          >
+            <Pencil className="size-3 shrink-0" aria-hidden="true" />
+          </button>
+          <button
+            type="button"
+            disabled={activeDraft.streaming || activeDraft.judging}
+            onClick={() => {
+              updateDraftById(draftId, (d) =>
+                removeTurnFromDraft(d, turnNumber, 1)
+              );
+              if (editingPromptKey === promptKey) {
+                setEditingPromptKey(null);
+                setPromptError(null);
+              }
+            }}
+            title={`Delete Turn ${turnNumber}`}
+            aria-label={`Delete Turn ${turnNumber}`}
+            className="inline-flex min-h-[26px] items-center gap-1 rounded-md border border-white/25 bg-white/10 px-1.5 text-[11px] font-semibold text-white opacity-0 transition group-hover/msg:opacity-100 group-focus-within/msg:opacity-100 hover:bg-white/20 disabled:opacity-40 [@media(hover:none)]:opacity-100"
+          >
+            <Trash2 className="size-3 shrink-0" aria-hidden="true" />
+          </button>
+        </>
+      );
     },
-    [activeDraftTranscript]
+    [activeDraft, activeDraftTranscript, editingPromptKey, updateDraftById]
+  );
+
+  const renderDraftFooter = useCallback(
+    (msg: ChatMessage, idx: number) => {
+      if (!activeDraft) return null;
+      const meta = activeDraftTranscript.metaByMsgIndex[idx];
+      if (!meta) return null;
+      const { turn, turnNumber } = meta;
+      if (msg.role === "user") {
+        const draftId = activeDraft.draftId;
+        const promptKey = `draft:${draftId}:${turnNumber}`;
+        const isEditing = editingPromptKey === promptKey;
+        const attsNode = renderUserAttachmentsFooter(turn.attachments);
+        if (!isEditing) return attsNode;
+        const editorNode = renderInlinePromptEditor(() => {
+          const nextQ = editingPromptText.trim();
+          if (!nextQ) {
+            setPromptError("Prompt cannot be empty.");
+            return;
+          }
+          updateDraftById(draftId, (d) => ({
+            ...d,
+            review: null,
+            turns: d.turns.map((t) =>
+              t.turn === turnNumber ? { ...t, question: nextQ } : t
+            ),
+          }));
+          setEditingPromptKey(null);
+          setPromptError(null);
+        });
+        return (
+          <>
+            {editorNode}
+            {attsNode}
+          </>
+        );
+      }
+      return renderAssistantSourcesAndArtifactsFooter(turn.raw_response);
+    },
+    [
+      activeDraft,
+      activeDraftTranscript,
+      editingPromptKey,
+      editingPromptText,
+      renderInlinePromptEditor,
+      updateDraftById,
+    ]
   );
 
   const getDraftBubbleClassName = useCallback(
@@ -2288,7 +3512,295 @@ export function EvalDashboard({
       {/* WORKSPACE HERO & COMMAND BAR */}
       <div className="shrink-0 border-b border-bea-border bg-bea-surface-subtle px-5 py-2">
         <div className="flex flex-wrap items-center justify-between gap-4 lg:flex-nowrap">
-          {!isCaseHeroActive ? (
+          {activeDraft ? (
+            <>
+              {/* Morphed Draft Hero Left: <- Suite chip + Draft Score + Draft ID + Unsaved + Inline Tags */}
+              <div className="flex min-w-0 flex-1 flex-wrap items-center gap-3 sm:flex-nowrap">
+                <button
+                  type="button"
+                  onClick={() => {
+                    closeAllMenus();
+                    setSelectedCaseId("");
+                  }}
+                  title="Return to Suite Triage Overview"
+                  aria-label="Back to Suite Overview"
+                  className="inline-flex h-7 shrink-0 items-center gap-1 rounded border border-bea-border bg-bea-card px-2 text-[11px] font-semibold text-bea-text-secondary transition hover:border-solar-red/50 hover:text-bea-text-strong"
+                >
+                  <ArrowLeft className="size-3 shrink-0" aria-hidden="true" />
+                  <span>Suite</span>
+                </button>
+
+                {/* Draft Score Hero */}
+                <div className="shrink-0">
+                  <div className="flex items-center gap-1.5 text-[10px] font-semibold tracking-wide text-bea-text-secondary uppercase">
+                    <span
+                      title={
+                        activeDraft.streaming
+                          ? "Streaming response"
+                          : activeDraft.review?.status || "Unsaved draft"
+                      }
+                      className={`size-1.5 shrink-0 rounded-full ${
+                        activeDraft.streaming
+                          ? "animate-pulse bg-solar-red"
+                          : activeDraft.review?.status
+                          ? getStatusDotClass(activeDraft.review.status)
+                          : "bg-solar-orange"
+                      }`}
+                    />
+                    <span>Draft Score</span>
+                  </div>
+                  <div className="mt-0.5 flex items-baseline gap-1.5">
+                    <span
+                      className={`text-xl leading-none font-extrabold tabular-nums ${getCaseScoreToneClass(
+                        activeDraft.review?.score,
+                        activeDraft.review?.status
+                      )}`}
+                    >
+                      {typeof activeDraft.review?.score === "number"
+                        ? `${Math.round(activeDraft.review.score * 100)}%`
+                        : "—"}
+                    </span>
+                    {typeof activeDraft.review?.score === "number" && (
+                      <span className="font-mono text-xs font-medium text-bea-text-secondary tabular-nums">
+                        ({activeDraft.review.score}/1.0)
+                      </span>
+                    )}
+                  </div>
+                  {typeof activeDraft.review?.score === "number" && (
+                    <div className="mt-1 h-1 w-24 overflow-hidden rounded bg-bea-border">
+                      <div
+                        className={`h-full rounded transition-all ${
+                          activeDraft.review.status === "PASS"
+                            ? "bg-bea-emerald"
+                            : activeDraft.review.status === "PARTIAL"
+                            ? "bg-solar-orange"
+                            : "bg-solar-red"
+                        }`}
+                        style={{
+                          width: `${Math.min(
+                            100,
+                            Math.max(0, Math.round(activeDraft.review.score * 100))
+                          )}%`,
+                        }}
+                      />
+                    </div>
+                  )}
+                </div>
+
+                <div className="hidden h-8 w-px shrink-0 bg-bea-border sm:block" />
+
+                {/* Draft ID, Unsaved Badge, Inline Draft Tags & Env/Turn Metadata */}
+                <div className="min-w-0 flex-1 space-y-0.5">
+                  <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                    <span className="font-mono text-sm font-bold text-bea-text-strong">
+                      {activeDraft.draftId}
+                    </span>
+                    <span className="tag tag-warning py-0 text-[10px]">
+                      Unsaved
+                    </span>
+                    {editingDraftTags ? (
+                      <form
+                        onSubmit={(e) => {
+                          e.preventDefault();
+                          const nextTags = Array.from(
+                            new Set(
+                              draftTagsInput
+                                .split(",")
+                                .map((s) => s.trim())
+                                .filter(Boolean)
+                            )
+                          );
+                          updateDraftById(activeDraft.draftId, (d) => ({
+                            ...d,
+                            tags: nextTags,
+                          }));
+                          setEditingDraftTags(false);
+                        }}
+                        className="inline-flex items-center gap-1"
+                      >
+                        <Tag
+                          className="size-3 shrink-0 text-bea-text-secondary"
+                          aria-hidden="true"
+                        />
+                        <input
+                          type="text"
+                          autoFocus
+                          value={draftTagsInput}
+                          onChange={(e) => setDraftTagsInput(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === "Escape") {
+                              e.preventDefault();
+                              setEditingDraftTags(false);
+                            }
+                          }}
+                          placeholder="tag1, tag2"
+                          aria-label="Draft tags (comma-separated)"
+                          className="input input-sm h-6 w-44 px-2 py-0 text-[11px]"
+                        />
+                        <button
+                          type="submit"
+                          title="Apply draft tags"
+                          aria-label="Apply draft tags"
+                          className="btn btn-sm btn-icon btn-primary size-6 min-h-0"
+                        >
+                          <Check className="size-3 shrink-0" aria-hidden="true" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setEditingDraftTags(false)}
+                          title="Cancel editing draft tags"
+                          aria-label="Cancel editing draft tags"
+                          className="btn btn-sm btn-icon btn-ghost size-6 min-h-0"
+                        >
+                          <X className="size-3 shrink-0" aria-hidden="true" />
+                        </button>
+                      </form>
+                    ) : (
+                      <>
+                        {activeDraft.tags.map((tag) => (
+                          <span
+                            key={tag}
+                            className="tag tag-neutral py-0 text-[10px] font-normal"
+                          >
+                            {tag}
+                          </span>
+                        ))}
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setDraftTagsInput(activeDraft.tags.join(", "));
+                            setEditingDraftTags(true);
+                          }}
+                          title="Edit draft tags"
+                          aria-label="Edit draft tags"
+                          className="inline-flex h-5 cursor-pointer items-center gap-1 rounded border border-dashed border-bea-border px-1.5 text-[10px] font-medium text-bea-text-secondary transition hover:border-solar-red/40 hover:text-bea-text-strong"
+                        >
+                          <Tag className="size-2.5 shrink-0" aria-hidden="true" />
+                          <span>
+                            {activeDraft.tags.length > 0
+                              ? "Edit tags"
+                              : "Add tags"}
+                          </span>
+                        </button>
+                      </>
+                    )}
+                  </div>
+
+                  <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-bea-text-secondary">
+                    {activeSuite?.name && (
+                      <span
+                        title={activeSuite.name}
+                        className="max-w-[200px] truncate font-medium text-bea-text-primary"
+                      >
+                        {activeSuite.name}
+                      </span>
+                    )}
+                    <span className="font-mono uppercase">
+                      {activeSuite?.name ? `· ${activeEnv}` : activeEnv}
+                    </span>
+                    <span>
+                      · {activeDraft.turns.length}{" "}
+                      {activeDraft.turns.length === 1 ? "turn" : "turns"}
+                    </span>
+                  </div>
+                </div>
+              </div>
+
+              {/* Morphed Draft Hero Right: Fold/Unfold Expectations + Judge [⚖] + Save + Discard */}
+              <div className="flex shrink-0 flex-wrap items-center gap-1.5 lg:flex-nowrap">
+                <button
+                  type="button"
+                  disabled={activeDraft.turns.length === 0}
+                  onClick={toggleAllDraftExpectations}
+                  title={
+                    anyDraftExpectationExpanded
+                      ? "Collapse all turn expectations"
+                      : "Expand all turn expectations"
+                  }
+                  aria-label={
+                    anyDraftExpectationExpanded
+                      ? "Collapse all draft expectations"
+                      : "Expand all draft expectations"
+                  }
+                  aria-pressed={anyDraftExpectationExpanded}
+                  className={`btn btn-sm btn-icon ${
+                    anyDraftExpectationExpanded
+                      ? "btn-primary"
+                      : "btn-secondary"
+                  }`}
+                >
+                  {anyDraftExpectationExpanded ? (
+                    <FoldVertical className="size-3.5 shrink-0" />
+                  ) : (
+                    <UnfoldVertical className="size-3.5 shrink-0 text-bea-text-secondary" />
+                  )}
+                </button>
+
+                <button
+                  type="button"
+                  disabled={!canJudgeActiveDraft}
+                  onClick={() => void handleRunDraftJudge(activeDraft.draftId)}
+                  title={
+                    activeDraft.turns.length === 0
+                      ? "Send at least one message before running Judge"
+                      : activeDraftMissingCount > 0
+                      ? "Fill in Expected Answer & Behavior for every turn before running Judge"
+                      : "Evaluate captured turns using LLM-as-a-Judge"
+                  }
+                  aria-label="Run LLM-as-a-Judge"
+                  className={`btn btn-sm ${
+                    activeDraft.review ? "btn-secondary" : "btn-primary"
+                  }`}
+                >
+                  {activeDraft.judging ? (
+                    <Loader2
+                      className="size-3.5 shrink-0 animate-spin"
+                      aria-hidden="true"
+                    />
+                  ) : (
+                    <Scale className="size-3.5 shrink-0" aria-hidden="true" />
+                  )}
+                  <span>
+                    {activeDraft.judging
+                      ? "Judging..."
+                      : activeDraft.review
+                      ? "Re-run Judge"
+                      : "Judge"}
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  disabled={!canPromoteActiveDraft}
+                  onClick={() => openPromoteModalForDraft(activeDraft.draftId)}
+                  title={
+                    activeDraft.turns.length === 0
+                      ? "Send at least one turn before saving"
+                      : activeDraftMissingCount > 0
+                      ? "Fill in Expected Answer & Behavior for every turn before saving"
+                      : `Save ${activeDraft.draftId} to Eval Cases`
+                  }
+                  aria-label={`Save ${activeDraft.draftId} to Eval Cases`}
+                  className={`btn btn-sm btn-icon ${
+                    canPromoteActiveDraft ? "btn-solar" : "btn-secondary"
+                  }`}
+                >
+                  <Save className="size-3.5 shrink-0" aria-hidden="true" />
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => handleDiscardDraftCase(activeDraft.draftId)}
+                  title={`Discard ${activeDraft.draftId}`}
+                  aria-label={`Discard ${activeDraft.draftId}`}
+                  className="btn btn-sm btn-secondary text-solar-red hover:border-solar-red/50"
+                >
+                  <Trash2 className="size-3.5 shrink-0" aria-hidden="true" />
+                  <span>Discard</span>
+                </button>
+              </div>
+            </>
+          ) : !isCaseHeroActive ? (
             <>
               {/* Left: Suite Mean/Overall Score + Combined Stats & Metadata Column */}
               <div className="flex min-w-0 flex-1 flex-wrap items-center gap-3.5 sm:flex-nowrap">
@@ -2813,9 +4325,9 @@ export function EvalDashboard({
 
                 <div className="hidden h-8 w-px shrink-0 bg-bea-border sm:block" />
 
-                {/* Case ID, Status, Multi-run Info & Suite/Env Metadata */}
+                {/* Case ID, Status, Inline Tags, Multi-run Info & Suite/Env Metadata */}
                 <div className="min-w-0 flex-1 space-y-0.5">
-                  <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                  <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
                     <span className="font-mono text-sm font-bold text-bea-text-strong">
                       {selectedCaseId}
                     </span>
@@ -2847,14 +4359,101 @@ export function EvalDashboard({
                         Archived snapshot
                       </span>
                     )}
-                    {displayCaseDetail?.tags?.slice(0, 3).map((tag) => (
-                      <span
-                        key={tag}
-                        className="tag tag-neutral py-0 text-[10px] font-normal"
+                    {editingCaseTags && !selectedJobId ? (
+                      <form
+                        onSubmit={(e) => {
+                          e.preventDefault();
+                          void handleSaveCaseTags();
+                        }}
+                        className="inline-flex items-center gap-1"
                       >
-                        {tag}
-                      </span>
-                    ))}
+                        <Tag
+                          className="size-3 shrink-0 text-bea-text-secondary"
+                          aria-hidden="true"
+                        />
+                        <input
+                          type="text"
+                          autoFocus
+                          value={caseTagsInput}
+                          disabled={savingCaseTags}
+                          onChange={(e) => setCaseTagsInput(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === "Escape") {
+                              e.preventDefault();
+                              setEditingCaseTags(false);
+                            }
+                          }}
+                          placeholder="tag1, tag2"
+                          aria-label="Case tags (comma-separated)"
+                          className="input input-sm h-6 w-44 px-2 py-0 text-[11px]"
+                        />
+                        <button
+                          type="submit"
+                          disabled={savingCaseTags}
+                          title="Save tags"
+                          aria-label="Save tags"
+                          className="btn btn-sm btn-icon btn-primary size-6 min-h-0"
+                        >
+                          {savingCaseTags ? (
+                            <Loader2
+                              className="size-3 shrink-0 animate-spin"
+                              aria-hidden="true"
+                            />
+                          ) : (
+                            <Check
+                              className="size-3 shrink-0"
+                              aria-hidden="true"
+                            />
+                          )}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={savingCaseTags}
+                          onClick={() => setEditingCaseTags(false)}
+                          title="Cancel editing tags"
+                          aria-label="Cancel editing tags"
+                          className="btn btn-sm btn-icon btn-ghost size-6 min-h-0"
+                        >
+                          <X className="size-3 shrink-0" aria-hidden="true" />
+                        </button>
+                      </form>
+                    ) : (
+                      <>
+                        {(displayCaseDetail?.tags || []).map((tag) => (
+                          <span
+                            key={tag}
+                            className="tag tag-neutral py-0 text-[10px] font-normal"
+                          >
+                            {tag}
+                          </span>
+                        ))}
+                        {displayCaseDetail && !selectedJobId && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setCaseTagsInput(
+                                (displayCaseDetail.tags || []).join(", ")
+                              );
+                              setEditingCaseTags(true);
+                              setPromptError(null);
+                            }}
+                            title="Edit case tags"
+                            aria-label="Edit case tags"
+                            className="inline-flex h-5 cursor-pointer items-center gap-1 rounded border border-dashed border-bea-border px-1.5 text-[10px] font-medium text-bea-text-secondary transition hover:border-solar-red/40 hover:text-bea-text-strong"
+                          >
+                            <Tag
+                              className="size-2.5 shrink-0"
+                              aria-hidden="true"
+                            />
+                            <span>
+                              {(displayCaseDetail.tags || []).length > 0
+                                ? "Edit tags"
+                                : "Add tags"}
+                            </span>
+                          </button>
+                        )}
+                      </>
+                    )}
                   </div>
 
                   <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-bea-text-secondary">
@@ -2872,6 +4471,9 @@ export function EvalDashboard({
                     <span>
                       · {caseTurnCount}{" "}
                       {caseTurnCount === 1 ? "turn" : "turns"}
+                      {activeFollowUp && activeFollowUp.turns.length > 0
+                        ? ` (+${activeFollowUp.turns.length} follow-up)`
+                        : ""}
                     </span>
                     {caseUpdatedAt && (
                       <span>· Updated {formatRelativeTime(caseUpdatedAt)}</span>
@@ -2925,23 +4527,6 @@ export function EvalDashboard({
                       aria-hidden="true"
                     />
                   )}
-                </button>
-
-                <button
-                  type="button"
-                  disabled={!displayCaseDetail}
-                  onClick={() => {
-                    closeAllMenus();
-                    setCaseEditorOpen(true);
-                  }}
-                  title={`Edit ${selectedCaseId} (prompts, attachments, assertions)`}
-                  aria-label="Edit Case"
-                  className="btn btn-sm btn-icon btn-secondary"
-                >
-                  <Pencil
-                    className="size-3.5 shrink-0 text-bea-text-secondary"
-                    aria-hidden="true"
-                  />
                 </button>
 
                 <button
@@ -3227,6 +4812,105 @@ export function EvalDashboard({
             </>
           )}
         </div>
+
+        {/* Morphed Draft Hero Row 2: Errors / Missing Expectation Notice / Judge Summary */}
+        {activeDraft &&
+          (activeDraft.error ||
+            (promptError && !editingPromptKey) ||
+            (activeDraft.turns.length > 0 &&
+              activeDraftMissingCount > 0 &&
+              !activeDraft.streaming) ||
+            activeDraft.review) && (
+            <div className="mt-2 space-y-1.5 border-t border-bea-border/70 pt-2">
+              {promptError && !editingPromptKey && (
+                <div className="alert alert-danger items-center justify-between gap-2 py-1.5 text-xs">
+                  <div className="flex items-start gap-2">
+                    <AlertTriangle
+                      className="mt-0.5 size-3.5 shrink-0"
+                      aria-hidden="true"
+                    />
+                    <span>{promptError}</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setPromptError(null)}
+                    aria-label="Dismiss error"
+                    className="btn btn-sm btn-icon btn-ghost size-6 min-h-0"
+                  >
+                    <X className="size-3.5 shrink-0" aria-hidden="true" />
+                  </button>
+                </div>
+              )}
+
+              {activeDraft.error && (
+                <div className="alert alert-danger items-center justify-between gap-2 py-1.5 text-xs">
+                  <div className="flex items-start gap-2">
+                    <AlertTriangle
+                      className="mt-0.5 size-3.5 shrink-0"
+                      aria-hidden="true"
+                    />
+                    <span>{activeDraft.error}</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      updateDraftById(activeDraft.draftId, (d) => ({
+                        ...d,
+                        error: null,
+                      }))
+                    }
+                    aria-label="Dismiss draft error"
+                    className="btn btn-sm btn-icon btn-ghost size-6 min-h-0"
+                  >
+                    <X className="size-3.5 shrink-0" aria-hidden="true" />
+                  </button>
+                </div>
+              )}
+
+              {activeDraft.turns.length > 0 &&
+                activeDraftMissingCount > 0 &&
+                !activeDraft.streaming && (
+                  <div className="flex items-center gap-1.5 text-xs text-solar-orange">
+                    <AlertTriangle
+                      className="size-3.5 shrink-0"
+                      aria-hidden="true"
+                    />
+                    <span>
+                      {activeDraftMissingCount}{" "}
+                      {activeDraftMissingCount === 1
+                        ? "turn missing expectation"
+                        : "turns missing expectation"}{" "}
+                      — fill in the left margin card before running Judge or
+                      saving.
+                    </span>
+                  </div>
+                )}
+
+              {activeDraft.review && (
+                <div className="flex flex-wrap items-center gap-2 text-xs leading-snug text-bea-text-primary">
+                  <span
+                    className={`tag py-0 text-[10px] ${
+                      activeDraft.review.status === "PASS"
+                        ? "tag-success"
+                        : activeDraft.review.status === "PARTIAL"
+                        ? "tag-warning"
+                        : "tag-danger"
+                    }`}
+                  >
+                    {activeDraft.review.status || "PENDING"}
+                  </span>
+                  {activeDraft.review.comment && (
+                    <span className="min-w-0 text-bea-text-primary">
+                      <span className="font-semibold text-bea-text-strong">
+                        Judge Summary:{" "}
+                      </span>
+                      {activeDraft.review.comment}
+                    </span>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
 
         {/* Morphed Case Hero Row 2: Iteration Tabs (R1/R2/...) & Clamped Judge Summary */}
         {isCaseHeroActive &&
@@ -3863,233 +5547,6 @@ export function EvalDashboard({
             </div>
           ) : activeDraft ? (
             <>
-              {/* Merged Draft Header Bar */}
-              <div className="shrink-0 border-b border-bea-border bg-bea-card px-5 py-2.5">
-                <div className="flex flex-wrap items-center justify-between gap-3">
-                  {/* Left: Status + Score Hero + Draft ID + Unsaved badge + Turn count */}
-                  <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2.5">
-                    <div className="flex items-center gap-2">
-                      <span
-                        title={
-                          activeDraft.streaming
-                            ? "Streaming response"
-                            : activeDraft.review?.status || "Unsaved draft"
-                        }
-                        className={`size-2.5 shrink-0 rounded-full ${
-                          activeDraft.streaming
-                            ? "animate-pulse bg-solar-red"
-                            : activeDraft.review?.status
-                            ? getStatusDotClass(activeDraft.review.status)
-                            : "bg-solar-orange"
-                        }`}
-                      />
-                      <div className="flex items-baseline gap-1.5">
-                        <span
-                          className={`text-xl leading-none font-extrabold tabular-nums ${getCaseScoreToneClass(
-                            activeDraft.review?.score,
-                            activeDraft.review?.status
-                          )}`}
-                        >
-                          {typeof activeDraft.review?.score === "number"
-                            ? `${Math.round(activeDraft.review.score * 100)}%`
-                            : "—"}
-                        </span>
-                        {typeof activeDraft.review?.score === "number" && (
-                          <span className="font-mono text-xs font-semibold text-bea-text-secondary tabular-nums">
-                            ({activeDraft.review.score}/1.0)
-                          </span>
-                        )}
-                      </div>
-                    </div>
-
-                    <div className="h-4 w-px bg-bea-border" />
-
-                    <span className="font-mono text-sm font-bold text-bea-text-strong">
-                      {activeDraft.draftId}
-                    </span>
-                    <span className="tag tag-warning py-0 text-[10px]">
-                      Unsaved
-                    </span>
-                    <span className="text-xs text-bea-text-secondary">
-                      <span className="font-mono uppercase">{activeEnv}</span>
-                      {" · "}
-                      {activeDraft.turns.length}{" "}
-                      {activeDraft.turns.length === 1 ? "turn" : "turns"}
-                    </span>
-                  </div>
-
-                  {/* Right: Fold/Unfold Expectations + LLM Judge [⚖] + Save + Discard */}
-                  <div className="flex shrink-0 flex-wrap items-center gap-2">
-                    <button
-                      type="button"
-                      disabled={activeDraft.turns.length === 0}
-                      onClick={toggleAllDraftExpectations}
-                      title={
-                        anyDraftExpectationExpanded
-                          ? "Collapse all turn expectations"
-                          : "Expand all turn expectations"
-                      }
-                      aria-label={
-                        anyDraftExpectationExpanded
-                          ? "Collapse all draft expectations"
-                          : "Expand all draft expectations"
-                      }
-                      aria-pressed={anyDraftExpectationExpanded}
-                      className={`btn btn-sm btn-icon ${
-                        anyDraftExpectationExpanded
-                          ? "btn-primary"
-                          : "btn-secondary"
-                      }`}
-                    >
-                      {anyDraftExpectationExpanded ? (
-                        <FoldVertical className="size-3.5 shrink-0" />
-                      ) : (
-                        <UnfoldVertical className="size-3.5 shrink-0 text-bea-text-secondary" />
-                      )}
-                    </button>
-
-                    <button
-                      type="button"
-                      disabled={!canJudgeActiveDraft}
-                      onClick={() => void handleRunDraftJudge(activeDraft.draftId)}
-                      title={
-                        activeDraft.turns.length === 0
-                          ? "Send at least one message before running Judge"
-                          : activeDraftMissingCount > 0
-                          ? "Fill in Expected Answer & Behavior for every turn before running Judge"
-                          : "Evaluate captured turns using LLM-as-a-Judge"
-                      }
-                      aria-label="Run LLM-as-a-Judge"
-                      className={`btn btn-sm ${
-                        activeDraft.review ? "btn-secondary" : "btn-primary"
-                      }`}
-                    >
-                      {activeDraft.judging ? (
-                        <Loader2
-                          className="size-3.5 shrink-0 animate-spin"
-                          aria-hidden="true"
-                        />
-                      ) : (
-                        <Scale className="size-3.5 shrink-0" aria-hidden="true" />
-                      )}
-                      <span>
-                        {activeDraft.judging
-                          ? "Judging..."
-                          : activeDraft.review
-                          ? "Re-run Judge"
-                          : "Judge"}
-                      </span>
-                    </button>
-
-                    <button
-                      type="button"
-                      disabled={!canPromoteActiveDraft}
-                      onClick={() => openPromoteModalForDraft(activeDraft.draftId)}
-                      title={
-                        activeDraft.turns.length === 0
-                          ? "Send at least one turn before saving"
-                          : activeDraftMissingCount > 0
-                          ? "Fill in Expected Answer & Behavior for every turn before saving"
-                          : `Save ${activeDraft.draftId} to Eval Cases`
-                      }
-                      aria-label={`Save ${activeDraft.draftId} to Eval Cases`}
-                      className={`btn btn-sm btn-icon ${
-                        canPromoteActiveDraft ? "btn-solar" : "btn-secondary"
-                      }`}
-                    >
-                      <Save className="size-3.5 shrink-0" aria-hidden="true" />
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={() => handleDiscardDraftCase(activeDraft.draftId)}
-                      title={`Discard ${activeDraft.draftId}`}
-                      aria-label={`Discard ${activeDraft.draftId}`}
-                      className="btn btn-sm btn-secondary text-solar-red hover:border-solar-red/50"
-                    >
-                      <Trash2 className="size-3.5 shrink-0" aria-hidden="true" />
-                      <span>Discard</span>
-                    </button>
-                  </div>
-                </div>
-
-                {(activeDraft.error ||
-                  (activeDraft.turns.length > 0 &&
-                    activeDraftMissingCount > 0 &&
-                    !activeDraft.streaming) ||
-                  activeDraft.review) && (
-                  <div className="mt-2 space-y-1.5 border-t border-bea-border/70 pt-2">
-                    {activeDraft.error && (
-                      <div className="alert alert-danger items-center justify-between gap-2 py-1.5 text-xs">
-                        <div className="flex items-start gap-2">
-                          <AlertTriangle
-                            className="mt-0.5 size-3.5 shrink-0"
-                            aria-hidden="true"
-                          />
-                          <span>{activeDraft.error}</span>
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            updateDraftById(activeDraft.draftId, (d) => ({
-                              ...d,
-                              error: null,
-                            }))
-                          }
-                          aria-label="Dismiss draft error"
-                          className="btn btn-sm btn-icon btn-ghost size-6 min-h-0"
-                        >
-                          <X className="size-3.5 shrink-0" aria-hidden="true" />
-                        </button>
-                      </div>
-                    )}
-
-                    {activeDraft.turns.length > 0 &&
-                      activeDraftMissingCount > 0 &&
-                      !activeDraft.streaming && (
-                        <div className="flex items-center gap-1.5 text-xs text-solar-orange">
-                          <AlertTriangle
-                            className="size-3.5 shrink-0"
-                            aria-hidden="true"
-                          />
-                          <span>
-                            {activeDraftMissingCount}{" "}
-                            {activeDraftMissingCount === 1
-                              ? "turn missing expectation"
-                              : "turns missing expectation"}{" "}
-                            — fill in the left margin card before running Judge
-                            or saving.
-                          </span>
-                        </div>
-                      )}
-
-                    {activeDraft.review && (
-                      <div className="flex flex-wrap items-center gap-2 text-xs leading-snug text-bea-text-primary">
-                        <span
-                          className={`tag py-0 text-[10px] ${
-                            activeDraft.review.status === "PASS"
-                              ? "tag-success"
-                              : activeDraft.review.status === "PARTIAL"
-                              ? "tag-warning"
-                              : "tag-danger"
-                          }`}
-                        >
-                          {activeDraft.review.status || "PENDING"}
-                        </span>
-                        {activeDraft.review.comment && (
-                          <span className="min-w-0 text-bea-text-primary">
-                            <span className="font-semibold text-bea-text-strong">
-                              Judge Summary:{" "}
-                            </span>
-                            {activeDraft.review.comment}
-                          </span>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                )}
-              </div>
-
               {/* Live Draft MessageList + Left Margin Expectations */}
               <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
                 <MessageList
@@ -4103,6 +5560,7 @@ export function EvalDashboard({
                   renderAssistantLeftAside={renderDraftLeftAside}
                   renderAssistantFloatingActions={renderDraftFloatingActions}
                   renderMessageHeaderStart={renderDraftHeaderStart}
+                  renderMessageHeaderActions={renderDraftHeaderActions}
                   renderMessageFooter={renderDraftFooter}
                   getMessageBubbleClassName={getDraftBubbleClassName}
                   renderEmptyState={renderDraftEmptyState}
@@ -4729,23 +6187,279 @@ export function EvalDashboard({
               </div>
             </div>
           ) : (
-            <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-              <MessageList
-                activeConversationId={`case:${displayCaseDetail.id}:${activeIteration?.run_index ?? "latest"}`}
-                messages={caseTranscript.messages}
-                streaming={false}
-                initialScrollPosition="top"
-                showAvatars={false}
-                parseUserTokens={false}
-                scrollContainerClassName="bg-transparent"
-                renderAssistantLeftAside={renderCaseLeftAside}
-                renderAssistantFloatingActions={renderCaseFloatingActions}
-                renderMessageHeaderStart={renderCaseHeaderStart}
-                renderMessageHeaderActions={renderCaseHeaderActions}
-                renderMessageFooter={renderCaseFooter}
-                getMessageBubbleClassName={getCaseBubbleClassName}
+            <>
+              {((promptError && !editingPromptKey) ||
+                activeFollowUp?.error ||
+                (activeFollowUp &&
+                  activeFollowUp.turns.length > 0 &&
+                  !selectedJobId)) && (
+                <div className="shrink-0 space-y-1.5 border-b border-bea-border bg-bea-card px-5 py-2">
+                  {promptError && !editingPromptKey && (
+                    <div className="alert alert-danger items-center justify-between gap-2 py-1.5 text-xs">
+                      <div className="flex items-start gap-2">
+                        <AlertTriangle
+                          className="mt-0.5 size-3.5 shrink-0"
+                          aria-hidden="true"
+                        />
+                        <span>{promptError}</span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setPromptError(null)}
+                        aria-label="Dismiss error"
+                        className="btn btn-sm btn-icon btn-ghost size-6 min-h-0"
+                      >
+                        <X className="size-3.5 shrink-0" aria-hidden="true" />
+                      </button>
+                    </div>
+                  )}
+
+                  {activeFollowUp?.error && (
+                    <div className="alert alert-danger items-center justify-between gap-2 py-1.5 text-xs">
+                      <div className="flex items-start gap-2">
+                        <AlertTriangle
+                          className="mt-0.5 size-3.5 shrink-0"
+                          aria-hidden="true"
+                        />
+                        <span>{activeFollowUp.error}</span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          updateFollowUpByCaseId(displayCaseDetail.id, (d) => ({
+                            ...d,
+                            error: null,
+                          }))
+                        }
+                        aria-label="Dismiss follow-up error"
+                        className="btn btn-sm btn-icon btn-ghost size-6 min-h-0"
+                      >
+                        <X className="size-3.5 shrink-0" aria-hidden="true" />
+                      </button>
+                    </div>
+                  )}
+
+                  {activeFollowUp &&
+                    activeFollowUp.turns.length > 0 &&
+                    !selectedJobId &&
+                    (() => {
+                      const followUpMissingCount =
+                        countDraftMissingExpectations(activeFollowUp);
+                      const canJudgeFollowUp =
+                        !activeFollowUp.streaming &&
+                        !activeFollowUp.judging &&
+                        followUpMissingCount === 0 &&
+                        !activeFollowUp.turns.some((t) => !t.raw_response);
+                      const canSaveFollowUp =
+                        !activeFollowUp.streaming &&
+                        !activeFollowUp.judging &&
+                        followUpMissingCount === 0;
+                      return (
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex min-w-0 flex-wrap items-center gap-2 text-xs">
+                            <span className="tag tag-warning py-0 text-[10px]">
+                              Live follow-up ({activeFollowUp.turns.length}{" "}
+                              {activeFollowUp.turns.length === 1
+                                ? "new turn"
+                                : "new turns"}
+                              )
+                            </span>
+                            {followUpMissingCount > 0 &&
+                              !activeFollowUp.streaming && (
+                                <span className="inline-flex items-center gap-1 text-solar-orange">
+                                  <AlertTriangle
+                                    className="size-3.5 shrink-0"
+                                    aria-hidden="true"
+                                  />
+                                  <span>
+                                    {followUpMissingCount}{" "}
+                                    {followUpMissingCount === 1
+                                      ? "turn missing expectation"
+                                      : "turns missing expectation"}
+                                  </span>
+                                </span>
+                              )}
+                            {activeFollowUp.review && (
+                              <span className="inline-flex min-w-0 items-center gap-1.5 text-bea-text-primary">
+                                <span
+                                  className={`tag py-0 text-[10px] ${
+                                    activeFollowUp.review.status === "PASS"
+                                      ? "tag-success"
+                                      : activeFollowUp.review.status === "PARTIAL"
+                                      ? "tag-warning"
+                                      : "tag-danger"
+                                  }`}
+                                >
+                                  {activeFollowUp.review.status || "PENDING"}
+                                  {typeof activeFollowUp.review.score === "number"
+                                    ? ` · ${activeFollowUp.review.score}`
+                                    : ""}
+                                </span>
+                                {activeFollowUp.review.comment && (
+                                  <span
+                                    className="line-clamp-1 max-w-md text-bea-text-secondary"
+                                    title={activeFollowUp.review.comment}
+                                  >
+                                    {activeFollowUp.review.comment}
+                                  </span>
+                                )}
+                              </span>
+                            )}
+                          </div>
+
+                          <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                            <button
+                              type="button"
+                              disabled={!canJudgeFollowUp}
+                              onClick={() =>
+                                void handleRunFollowUpJudge(displayCaseDetail.id)
+                              }
+                              title={
+                                followUpMissingCount > 0
+                                  ? "Fill in Expected Answer & Behavior for every new turn before running Judge"
+                                  : "Evaluate conversation + follow-up turns using LLM-as-a-Judge"
+                              }
+                              className={`btn btn-sm ${
+                                activeFollowUp.review
+                                  ? "btn-secondary"
+                                  : "btn-primary"
+                              }`}
+                            >
+                              {activeFollowUp.judging ? (
+                                <Loader2
+                                  className="size-3.5 shrink-0 animate-spin"
+                                  aria-hidden="true"
+                                />
+                              ) : (
+                                <Scale
+                                  className="size-3.5 shrink-0"
+                                  aria-hidden="true"
+                                />
+                              )}
+                              <span>
+                                {activeFollowUp.judging ? "Judging..." : "Judge"}
+                              </span>
+                            </button>
+
+                            <button
+                              type="button"
+                              disabled={!canSaveFollowUp}
+                              onClick={() =>
+                                void handleAppendFollowUpToCase(
+                                  displayCaseDetail.id
+                                )
+                              }
+                              title={`Append follow-up turns to ${displayCaseDetail.id}`}
+                              className={`btn btn-sm ${
+                                canSaveFollowUp ? "btn-solar" : "btn-secondary"
+                              }`}
+                            >
+                              <Save
+                                className="size-3.5 shrink-0"
+                                aria-hidden="true"
+                              />
+                              <span>Append to {displayCaseDetail.id}</span>
+                            </button>
+
+                            <button
+                              type="button"
+                              disabled={!canSaveFollowUp}
+                              onClick={() =>
+                                openSaveVariationModal(displayCaseDetail.id)
+                              }
+                              title={`Save ${displayCaseDetail.id} + follow-up turns as a new Eval Case`}
+                              className="btn btn-sm btn-secondary"
+                            >
+                              <Plus
+                                className="size-3.5 shrink-0"
+                                aria-hidden="true"
+                              />
+                              <span>Save as Variation...</span>
+                            </button>
+
+                            <button
+                              type="button"
+                              onClick={() =>
+                                handleResetFollowUpSession(displayCaseDetail.id)
+                              }
+                              title="Discard unsaved follow-up turns"
+                              aria-label="Discard follow-up turns"
+                              className="btn btn-sm btn-secondary text-solar-red hover:border-solar-red/50"
+                            >
+                              <Trash2
+                                className="size-3.5 shrink-0"
+                                aria-hidden="true"
+                              />
+                              <span>Discard</span>
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })()}
+                </div>
+              )}
+
+              <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+                <MessageList
+                  activeConversationId={`case:${displayCaseDetail.id}:${activeIteration?.run_index ?? "latest"}`}
+                  messages={caseTranscript.messages}
+                  streaming={Boolean(activeFollowUp?.streaming)}
+                  initialScrollPosition="top"
+                  showAvatars={false}
+                  parseUserTokens={false}
+                  scrollContainerClassName="bg-transparent"
+                  renderAssistantLeftAside={renderCaseLeftAside}
+                  renderAssistantFloatingActions={renderCaseFloatingActions}
+                  renderMessageHeaderStart={renderCaseHeaderStart}
+                  renderMessageHeaderActions={renderCaseHeaderActions}
+                  renderMessageFooter={renderCaseFooter}
+                  getMessageBubbleClassName={getCaseBubbleClassName}
+                />
+              </div>
+
+              <TargetAgentComposer
+                projectId={projectId}
+                suiteId={resolvedSuiteId}
+                streaming={Boolean(activeFollowUp?.streaming)}
+                hasEndpoint={Boolean(overview?.has_config)}
+                endpointLabel={activeEndpointLabel}
+                activeEnvLabel={activeEnv.toUpperCase()}
+                suiteName={activeSuite?.name}
+                turnsCount={activeFollowUp?.turns.length ?? 0}
+                disabled={!resolvedSuiteId || Boolean(selectedJobId)}
+                placeholder={
+                  selectedJobId
+                    ? "Return to Latest run snapshot to send live follow-up turns..."
+                    : "Send a follow-up turn or variation, drop/paste files, or @ for fixtures / gs:// URIs..."
+                }
+                attachments={activeFollowUp?.pendingAttachments || []}
+                onAttachmentsChange={(nextAtts) => {
+                  const cid = displayCaseDetail.id;
+                  setSavedCaseFollowUps((prev) => {
+                    const existing = prev[cid] || {
+                      ...createDraftCase([], []),
+                      draftId: cid,
+                      tags: displayCaseDetail.tags || [],
+                    };
+                    return {
+                      ...prev,
+                      [cid]: { ...existing, pendingAttachments: nextAtts },
+                    };
+                  });
+                }}
+                onSend={(question, atts) =>
+                  void handleSendFollowUpQuestion(
+                    displayCaseDetail.id,
+                    question,
+                    atts
+                  )
+                }
+                onStop={() => handleStopFollowUpStream(displayCaseDetail.id)}
+                onResetSession={() =>
+                  handleResetFollowUpSession(displayCaseDetail.id)
+                }
               />
-            </div>
+            </>
           )}
         </main>
       </div>
@@ -5390,165 +7104,188 @@ export function EvalDashboard({
           }
         }}
       />
-      {/* Save Draft Case to Eval Suite Modal */}
-      {promoteModalOpen && promotingDraft && (
-        <div
-          onClick={() => {
-            if (!promotingCase) setPromoteModalOpen(false);
-          }}
-          className="modal-backdrop"
-        >
-          <div
-            role="dialog"
-            aria-modal="true"
-            aria-label={`Save ${promotingDraft.draftId} as Eval Case`}
-            onClick={(e) => e.stopPropagation()}
-            className="modal-panel max-w-lg overflow-hidden p-0"
-          >
-            <div className="flex items-center justify-between gap-2 border-b border-bea-border px-5 py-3.5">
-              <div className="flex items-center gap-2">
-                <Save className="size-4 shrink-0 text-solar-red" aria-hidden="true" />
-                <h3 className="text-section-title">
-                  Save {promotingDraft.draftId} to Eval Cases
-                </h3>
-              </div>
-              <button
-                type="button"
-                disabled={promotingCase}
-                onClick={() => setPromoteModalOpen(false)}
-                aria-label="Close save modal"
-                className="btn btn-sm btn-icon btn-ghost"
-              >
-                <X className="size-4 shrink-0" aria-hidden="true" />
-              </button>
-            </div>
-
-            <form
-              onSubmit={(e) => void handlePromoteDraftCase(e)}
-              className="space-y-4 p-5"
+      {/* Save Draft Case or Saved-Case Variation to Eval Suite Modal */}
+      {promoteModalOpen &&
+        (promotingDraft ||
+          (promotingSavedCaseId && promotingFollowUp && displayCaseDetail)) &&
+        (() => {
+          const isVariation = Boolean(
+            promotingSavedCaseId && promotingFollowUp && displayCaseDetail
+          );
+          const modalTitle = isVariation
+            ? `Save ${promotingSavedCaseId} Variation to Eval Cases`
+            : `Save ${promotingDraft?.draftId || "Draft"} to Eval Cases`;
+          const turnCount = isVariation
+            ? combinedSavedTurns.length
+            : promotingDraft?.turns.length ?? 0;
+          const reviewSnapshot = isVariation
+            ? promotingFollowUp?.review
+            : promotingDraft?.review;
+          const closePromoteModal = () => {
+            setPromoteModalOpen(false);
+            setPromotingSavedCaseId("");
+          };
+          return (
+            <div
+              onClick={() => {
+                if (!promotingCase) closePromoteModal();
+              }}
+              className="modal-backdrop"
             >
-              <div className="space-y-1.5">
-                <label
-                  htmlFor="promote-case-id"
-                  className="block text-xs font-semibold text-bea-text-strong"
+              <div
+                role="dialog"
+                aria-modal="true"
+                aria-label={modalTitle}
+                onClick={(e) => e.stopPropagation()}
+                className="modal-panel max-w-lg overflow-hidden p-0"
+              >
+                <div className="flex items-center justify-between gap-2 border-b border-bea-border px-5 py-3.5">
+                  <div className="flex items-center gap-2">
+                    <Save
+                      className="size-4 shrink-0 text-solar-red"
+                      aria-hidden="true"
+                    />
+                    <h3 className="text-section-title">{modalTitle}</h3>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={promotingCase}
+                    onClick={closePromoteModal}
+                    aria-label="Close save modal"
+                    className="btn btn-sm btn-icon btn-ghost"
+                  >
+                    <X className="size-4 shrink-0" aria-hidden="true" />
+                  </button>
+                </div>
+
+                <form
+                  onSubmit={(e) => void handlePromoteDraftCase(e)}
+                  className="space-y-4 p-5"
                 >
-                  Case ID <span className="text-solar-red">*</span>
-                </label>
-                <input
-                  id="promote-case-id"
-                  type="text"
-                  required
-                  value={promoteCaseId}
-                  disabled={promotingCase}
-                  onChange={(e) => setPromoteCaseId(e.target.value)}
-                  placeholder="e.g. PG-001"
-                  className="input font-mono text-xs"
-                />
-                <p className="text-[11px] text-bea-text-secondary">
-                  Saves all {promotingDraft.turns.length}{" "}
-                  {promotingDraft.turns.length === 1 ? "turn" : "turns"} and
-                  their expectations into suite{" "}
-                  <span className="font-semibold text-bea-text-strong">
-                    {activeSuite?.name || resolvedSuiteId}
-                  </span>
-                  .
-                </p>
-              </div>
+                  <div className="space-y-1.5">
+                    <label
+                      htmlFor="promote-case-id"
+                      className="block text-xs font-semibold text-bea-text-strong"
+                    >
+                      Case ID <span className="text-solar-red">*</span>
+                    </label>
+                    <input
+                      id="promote-case-id"
+                      type="text"
+                      required
+                      value={promoteCaseId}
+                      disabled={promotingCase}
+                      onChange={(e) => setPromoteCaseId(e.target.value)}
+                      placeholder="e.g. PG-001"
+                      className="input font-mono text-xs"
+                    />
+                    <p className="text-[11px] text-bea-text-secondary">
+                      Saves all {turnCount}{" "}
+                      {turnCount === 1 ? "turn" : "turns"} and their expectations
+                      into suite{" "}
+                      <span className="font-semibold text-bea-text-strong">
+                        {activeSuite?.name || resolvedSuiteId}
+                      </span>
+                      .
+                    </p>
+                  </div>
 
-              <div className="space-y-1.5">
-                <label
-                  htmlFor="promote-tags"
-                  className="block text-xs font-semibold text-bea-text-strong"
-                >
-                  Tags (optional, comma-separated)
-                </label>
-                <input
-                  id="promote-tags"
-                  type="text"
-                  value={promoteTagsInput}
-                  disabled={promotingCase}
-                  onChange={(e) => setPromoteTagsInput(e.target.value)}
-                  placeholder="playground, regression"
-                  className="input text-xs"
-                />
-              </div>
+                  <div className="space-y-1.5">
+                    <label
+                      htmlFor="promote-tags"
+                      className="block text-xs font-semibold text-bea-text-strong"
+                    >
+                      Tags (optional, comma-separated)
+                    </label>
+                    <input
+                      id="promote-tags"
+                      type="text"
+                      value={promoteTagsInput}
+                      disabled={promotingCase}
+                      onChange={(e) => setPromoteTagsInput(e.target.value)}
+                      placeholder="playground, regression"
+                      className="input text-xs"
+                    />
+                  </div>
 
-              <label className="flex cursor-pointer items-center gap-2 text-xs text-bea-text-strong select-none">
-                <input
-                  type="checkbox"
-                  checked={promoteOverwrite}
-                  disabled={promotingCase}
-                  onChange={(e) => setPromoteOverwrite(e.target.checked)}
-                  className="checkbox"
-                />
-                <span>Overwrite if an eval case with this ID already exists</span>
-              </label>
-
-              {promotingDraft.review && (
-                <div className="alert alert-info py-2 text-xs">
-                  <Info className="mt-0.5 size-4 shrink-0 text-bea-blue" aria-hidden="true" />
-                  <span>
-                    Latest Judge result (
-                    <span className="font-mono font-semibold">
-                      {promotingDraft.review.status}
-                      {typeof promotingDraft.review.score === "number"
-                        ? ` · ${promotingDraft.review.score}`
-                        : ""}
+                  <label className="flex cursor-pointer items-center gap-2 text-xs text-bea-text-strong select-none">
+                    <input
+                      type="checkbox"
+                      checked={promoteOverwrite}
+                      disabled={promotingCase}
+                      onChange={(e) => setPromoteOverwrite(e.target.checked)}
+                      className="checkbox"
+                    />
+                    <span>
+                      Overwrite if an eval case with this ID already exists
                     </span>
-                    ) will be saved as an initial snapshot alongside the case.
-                  </span>
-                </div>
-              )}
+                  </label>
 
-              {promoteError && (
-                <div className="alert alert-danger py-2 text-xs">
-                  <AlertTriangle className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
-                  <span>{promoteError}</span>
-                </div>
-              )}
-
-              <div className="flex items-center justify-end gap-2 border-t border-bea-border pt-3">
-                <button
-                  type="button"
-                  disabled={promotingCase}
-                  onClick={() => setPromoteModalOpen(false)}
-                  className="btn btn-sm btn-secondary"
-                >
-                  <span>Cancel</span>
-                </button>
-                <button
-                  type="submit"
-                  disabled={promotingCase || !promoteCaseId.trim()}
-                  className="btn btn-sm btn-solar"
-                >
-                  {promotingCase ? (
-                    <Loader2 className="size-3.5 shrink-0 animate-spin" aria-hidden="true" />
-                  ) : (
-                    <Save className="size-3.5 shrink-0" aria-hidden="true" />
+                  {reviewSnapshot && (
+                    <div className="alert alert-info py-2 text-xs">
+                      <Info
+                        className="mt-0.5 size-4 shrink-0 text-bea-blue"
+                        aria-hidden="true"
+                      />
+                      <span>
+                        Latest Judge result (
+                        <span className="font-mono font-semibold">
+                          {reviewSnapshot.status}
+                          {typeof reviewSnapshot.score === "number"
+                            ? ` · ${reviewSnapshot.score}`
+                            : ""}
+                        </span>
+                        ) will be saved as an initial snapshot alongside the
+                        case.
+                      </span>
+                    </div>
                   )}
-                  <span>{promotingCase ? "Saving..." : "Save Eval Case"}</span>
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
-      )}
 
-      <CaseEditorModal
-        open={caseEditorOpen}
-        mode="edit"
-        projectId={projectId}
-        suiteId={resolvedSuiteId}
-        env={activeEnv}
-        initialCase={displayCaseDetail}
-        onClose={() => setCaseEditorOpen(false)}
-        onSaved={(savedId) => {
-          pendingJumpCaseIdRef.current = savedId;
-          setSelectedCaseId(savedId);
-          setCaseDetailVersion((v) => v + 1);
-          onRefresh();
-        }}
-      />
+                  {promoteError && (
+                    <div className="alert alert-danger py-2 text-xs">
+                      <AlertTriangle
+                        className="mt-0.5 size-4 shrink-0"
+                        aria-hidden="true"
+                      />
+                      <span>{promoteError}</span>
+                    </div>
+                  )}
+
+                  <div className="flex items-center justify-end gap-2 border-t border-bea-border pt-3">
+                    <button
+                      type="button"
+                      disabled={promotingCase}
+                      onClick={closePromoteModal}
+                      className="btn btn-sm btn-secondary"
+                    >
+                      <span>Cancel</span>
+                    </button>
+                    <button
+                      type="submit"
+                      disabled={promotingCase || !promoteCaseId.trim()}
+                      className="btn btn-sm btn-solar"
+                    >
+                      {promotingCase ? (
+                        <Loader2
+                          className="size-3.5 shrink-0 animate-spin"
+                          aria-hidden="true"
+                        />
+                      ) : (
+                        <Save
+                          className="size-3.5 shrink-0"
+                          aria-hidden="true"
+                        />
+                      )}
+                      <span>
+                        {promotingCase ? "Saving..." : "Save Eval Case"}
+                      </span>
+                    </button>
+                  </div>
+                </form>
+              </div>
+            </div>
+          );
+        })()}
     </section>
   );
 }

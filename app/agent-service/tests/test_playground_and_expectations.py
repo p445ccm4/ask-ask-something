@@ -691,7 +691,150 @@ def test_playground_attachments_preserved_through_chat_judge_and_promote(
         assert promote_resp.status_code == 200
         saved_case = promote_resp.json()["case"]
         assert saved_case["turns"][0]["attachments"][0]["fixture_id"] == fx["fixture_id"]
+
+        # GET /projects/{id}/eval/fixtures returns uploaded fixtures
+        fx_list_resp = client.get(f"/projects/{pid}/eval/fixtures")
+        assert fx_list_resp.status_code == 200
+        assert any(
+            item["fixture_id"] == fx["fixture_id"]
+            for item in fx_list_resp.json()["fixtures"]
+        )
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_patch_case_tags_attachments_assertions_and_promote_sort_order(
+    tmp_path: Path,
+) -> None:
+    client, pid, sid, _ = _seed_project_and_suite(tmp_path)
+
+    # Seed two cases so sort_order matters
+    post_resp = client.post(
+        f"/projects/{pid}/eval/suites/{sid}/cases",
+        json={
+            "cases": [
+                {
+                    "id": "C-FIRST",
+                    "sort_order": 0,
+                    "tags": ["smoke"],
+                    "turns": [
+                        {
+                            "question": "Check brief.png",
+                            "expected": "Summarize brief.png",
+                            "attachments": [{"name": "brief.png", "fixture_id": "fx_1"}],
+                            "assertions": {
+                                "required_tools": ["inspect_brief"],
+                                "require_html_preview": True,
+                            },
+                        },
+                        {
+                            "question": "Export deck",
+                            "expected": "Export .pptx",
+                            "assertions": {"require_pptx": True, "min_slides": 4},
+                        },
+                    ],
+                },
+                {
+                    "id": "C-SECOND",
+                    "sort_order": 1,
+                    "tags": ["regression"],
+                    "turns": [{"question": "Second Q", "expected": "Second Exp"}],
+                },
+            ]
+        },
+    )
+    assert post_resp.status_code == 200
+
+    # 1. Tag-only PATCH leaves turns, attachments, and assertions intact
+    tag_patch = client.patch(
+        f"/projects/{pid}/eval/suites/{sid}/cases/C-FIRST",
+        json={"tags": ["smoke", "multimodal"]},
+    )
+    assert tag_patch.status_code == 200
+    c1 = tag_patch.json()["case"]
+    assert c1["tags"] == ["smoke", "multimodal"]
+    assert len(c1["turns"]) == 2
+    assert c1["turns"][0]["attachments"][0]["fixture_id"] == "fx_1"
+    assert c1["turns"][0]["assertions"]["required_tools"] == ["inspect_brief"]
+    assert c1["turns"][1]["assertions"]["min_slides"] == 4
+
+    # 2. Updating expected on Turn 1 without sending attachments/assertions preserves them;
+    # sending explicit assertions={} clears assertions on Turn 2
+    turn_patch = client.patch(
+        f"/projects/{pid}/eval/suites/{sid}/cases/C-FIRST",
+        json={
+            "turns": [
+                {"turn": 1, "question": "Check brief.png v2", "expected": "New Exp 1"},
+                {
+                    "turn": 2,
+                    "question": "Export deck",
+                    "expected": "Export .pptx",
+                    "assertions": {},
+                },
+            ]
+        },
+    )
+    assert turn_patch.status_code == 200
+    c1_after = turn_patch.json()["case"]
+    assert c1_after["turns"][0]["question"] == "Check brief.png v2"
+    assert c1_after["turns"][0]["expected"] == "New Exp 1"
+    assert c1_after["turns"][0]["attachments"][0]["fixture_id"] == "fx_1"
+    assert c1_after["turns"][0]["assertions"]["require_html_preview"] is True
+    assert not c1_after["turns"][1].get("assertions")
+
+    # 3. Updating assertions explicitly updates them
+    assert_patch = client.patch(
+        f"/projects/{pid}/eval/suites/{sid}/cases/C-FIRST",
+        json={
+            "turns": [
+                {
+                    "turn": 1,
+                    "question": "Check brief.png v2",
+                    "expected": "New Exp 1",
+                    "attachments": [{"name": "brief.png", "fixture_id": "fx_1"}],
+                    "assertions": {
+                        "forbidden_tools": ["delete_slide"],
+                        "max_overlaps": 0,
+                    },
+                }
+            ]
+        },
+    )
+    assert assert_patch.status_code == 200
+    c1_asserted = assert_patch.json()["case"]
+    assert len(c1_asserted["turns"]) == 1
+    assert c1_asserted["turns"][0]["assertions"] == {
+        "forbidden_tools": ["delete_slide"],
+        "max_overlaps": 0,
+    }
+
+    # 4. Promote with overwrite=True preserves C-FIRST's original sort_order (0)
+    overwrite_resp = client.post(
+        f"/projects/{pid}/eval/suites/{sid}/playground/promote",
+        json={
+            "env": "dev",
+            "case_id": "C-FIRST",
+            "overwrite": True,
+            "tags": ["smoke", "multimodal"],
+            "turns": [
+                {
+                    "turn": 1,
+                    "question": "Check brief.png v2",
+                    "expected": "New Exp 1",
+                    "attachments": [{"name": "brief.png", "fixture_id": "fx_1"}],
+                },
+                {
+                    "turn": 2,
+                    "question": "Follow up turn",
+                    "expected": "Follow up exp",
+                },
+            ],
+        },
+    )
+    assert overwrite_resp.status_code == 200
+    promoted = overwrite_resp.json()["case"]
+    assert promoted["sort_order"] == 0
+    assert len(promoted["turns"]) == 2
+
 
