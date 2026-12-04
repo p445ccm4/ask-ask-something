@@ -13,7 +13,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import base64
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 import importlib.util
 import json
 import os
@@ -34,6 +34,7 @@ from .ask_workbench_db import (
     AskWorkbenchDB,
     _EVALUATED_STATUSES,
     infer_mime_type,
+    merge_expected_fields,
     normalize_attachments,
     slugify_id,
 )
@@ -764,13 +765,28 @@ def _build_request_body(
     return body
 
 
+def _coerce_tool_args(raw_args: Any) -> dict[str, Any]:
+    if isinstance(raw_args, dict):
+        return raw_args
+    if isinstance(raw_args, str):
+        try:
+            parsed = json.loads(raw_args)
+            if isinstance(parsed, dict):
+                return parsed
+        except json.JSONDecodeError:
+            pass
+        return {"raw": raw_args} if raw_args else {}
+    return {} if raw_args is None else {"value": raw_args}
+
+
 def _parse_json_payload(
     payload: Any,
     resp_cfg: dict[str, Any],
     answer_parts: list[str],
     sources: list[Any],
+    tool_events: list[dict[str, Any]] | None = None,
 ) -> str | None:
-    """Extract text, sources, and error from a single decoded JSON payload."""
+    """Extract text, sources, tool events, and error from a single decoded JSON payload."""
     text_field = str(resp_cfg.get("text_field") or "text")
     sources_field = str(resp_cfg.get("sources_field") or "sources")
     error_field = str(resp_cfg.get("error_field") or "error")
@@ -790,6 +806,40 @@ def _parse_json_payload(
             for src in src_val:
                 if src and src not in sources:
                     sources.append(src)
+
+        if tool_events is not None:
+            explicit_tools = payload.get("tool_events")
+            if isinstance(explicit_tools, list):
+                for tev in explicit_tools:
+                    if isinstance(tev, dict) and tev.get("name"):
+                        tool_events.append(tev)
+            choices = payload.get("choices")
+            if isinstance(choices, list):
+                for ch in choices:
+                    if not isinstance(ch, dict):
+                        continue
+                    msg_obj = ch.get("message") or ch.get("delta")
+                    if not isinstance(msg_obj, dict):
+                        continue
+                    tcs = msg_obj.get("tool_calls")
+                    if isinstance(tcs, list):
+                        for tc in tcs:
+                            if not isinstance(tc, dict):
+                                continue
+                            fn = tc.get("function") or {}
+                            name = fn.get("name") or tc.get("name")
+                            if not name:
+                                continue
+                            call_id = tc.get("id")
+                            tool_events.append(
+                                {
+                                    "type": "tool_call",
+                                    "id": str(call_id) if call_id else None,
+                                    "call_id": str(call_id) if call_id else None,
+                                    "name": str(name),
+                                    "args": _coerce_tool_args(fn.get("arguments") or tc.get("args")),
+                                }
+                            )
     else:
         answer_parts.append(str(payload))
     return stream_error
@@ -802,12 +852,13 @@ def _parse_adk_event(
     sources: list[Any],
     grounding_chunks: list[dict[str, Any]],
     *,
+    tool_events: list[dict[str, Any]] | None = None,
     tool_calls: list[dict[str, Any]] | None = None,
     state_deltas: list[dict[str, Any]] | None = None,
     artifact_deltas: list[dict[str, Any]] | None = None,
     authors: list[str] | None = None,
 ) -> str | None:
-    """Extract non-thought assistant text, tool calls, state deltas, sources, and errors from an ADK Event payload."""
+    """Extract non-thought assistant text, tool events/calls, state deltas, sources, and errors from an ADK Event payload."""
     if isinstance(payload, list):
         last_err: str | None = None
         for item in payload:
@@ -817,6 +868,7 @@ def _parse_adk_event(
                 final_parts,
                 sources,
                 grounding_chunks,
+                tool_events=tool_events,
                 tool_calls=tool_calls,
                 state_deltas=state_deltas,
                 artifact_deltas=artifact_deltas,
@@ -843,6 +895,7 @@ def _parse_adk_event(
             final_parts,
             sources,
             grounding_chunks,
+            tool_events=tool_events,
             tool_calls=tool_calls,
             state_deltas=state_deltas,
             artifact_deltas=artifact_deltas,
@@ -898,6 +951,44 @@ def _parse_adk_event(
                 for part in parts:
                     if not isinstance(part, dict):
                         continue
+                    if tool_events is not None:
+                        fc = part.get("functionCall") or part.get("function_call")
+                        if isinstance(fc, dict) and fc.get("name"):
+                            call_id = fc.get("id") or fc.get("call_id")
+                            ev_call: dict[str, Any] = {
+                                "type": "tool_call",
+                                "name": str(fc.get("name")),
+                                "args": _coerce_tool_args(fc.get("args")),
+                            }
+                            if call_id:
+                                ev_call["id"] = str(call_id)
+                                ev_call["call_id"] = str(call_id)
+                            tool_events.append(ev_call)
+                        fr = part.get("functionResponse") or part.get("function_response")
+                        if isinstance(fr, dict) and fr.get("name"):
+                            call_id = fr.get("id") or fr.get("call_id")
+                            resp_val = fr.get("response")
+                            resp_err = (
+                                str(resp_val.get("error"))
+                                if isinstance(resp_val, dict) and resp_val.get("error")
+                                else None
+                            )
+                            res_str = (
+                                resp_val
+                                if isinstance(resp_val, str)
+                                else (json.dumps(resp_val, ensure_ascii=False, indent=2) if resp_val is not None else "")
+                            )
+                            ev_res: dict[str, Any] = {
+                                "type": "tool_result",
+                                "name": str(fr.get("name")),
+                                "result": res_str,
+                            }
+                            if call_id:
+                                ev_res["id"] = str(call_id)
+                                ev_res["call_id"] = str(call_id)
+                            if resp_err:
+                                ev_res["error"] = resp_err
+                            tool_events.append(ev_res)
                     if part.get("thought") is True:
                         continue
                     fc = part.get("function_call") or part.get("functionCall")
@@ -1651,6 +1742,7 @@ async def execute_turn(
         adk_final_parts: list[str] = []
         sources: list[Any] = []
         grounding_chunks: list[dict[str, Any]] = []
+        tool_events: list[dict[str, Any]] = []
         tool_calls: list[dict[str, Any]] = []
         state_deltas: list[dict[str, Any]] = []
         artifact_deltas: list[dict[str, Any]] = []
@@ -1695,13 +1787,16 @@ async def execute_turn(
                             adk_final_parts,
                             sources,
                             grounding_chunks,
+                            tool_events=tool_events,
                             tool_calls=tool_calls,
                             state_deltas=state_deltas,
                             artifact_deltas=artifact_deltas,
                             authors=authors,
                         )
                     else:
-                        stream_error = _parse_json_payload(raw_json, resp_cfg, answer_parts, sources)
+                        stream_error = _parse_json_payload(
+                            raw_json, resp_cfg, answer_parts, sources, tool_events=tool_events
+                        )
             else:
                 async with client.stream(
                     "POST", endpoint_url, headers=headers, json=request_body
@@ -1742,13 +1837,20 @@ async def execute_turn(
                                         adk_final_parts,
                                         sources,
                                         grounding_chunks,
+                                        tool_events=tool_events,
                                         tool_calls=tool_calls,
                                         state_deltas=state_deltas,
                                         artifact_deltas=artifact_deltas,
                                         authors=authors,
                                     )
                                 else:
-                                    err = _parse_json_payload(payload, resp_cfg, answer_parts, sources)
+                                    err = _parse_json_payload(
+                                        payload,
+                                        resp_cfg,
+                                        answer_parts,
+                                        sources,
+                                        tool_events=tool_events,
+                                    )
                                 if err:
                                     stream_error = err
                             except json.JSONDecodeError:
@@ -1786,6 +1888,8 @@ async def execute_turn(
             "text": final_text,
             "sources": sources,
         }
+        if tool_events:
+            raw_response["tool_events"] = tool_events
         if grounding_chunks:
             raw_response["grounding_metadata"] = {"grounding_chunks": grounding_chunks}
         if tool_calls:
@@ -1820,8 +1924,10 @@ def _normalize_item_turns(item: dict[str, Any]) -> list[dict[str, Any]]:
                 continue
             if not q and atts:
                 q = f"[Attached {', '.join(a['name'] for a in atts)}]"
+            exp = merge_expected_fields(t)
             turn_obj: dict[str, Any] = {
                 "question": q,
+                "expected": exp,
                 "expected_answer": str(t.get("expected_answer") or ""),
                 "expected_behavior": str(t.get("expected_behavior") or ""),
             }
@@ -1837,8 +1943,10 @@ def _normalize_item_turns(item: dict[str, Any]) -> list[dict[str, Any]]:
     if q or atts:
         if not q and atts:
             q = f"[Attached {', '.join(a['name'] for a in atts)}]"
+        exp = merge_expected_fields(item)
         turn_obj = {
             "question": q,
+            "expected": exp,
             "expected_answer": str(item.get("expected_answer") or ""),
             "expected_behavior": str(item.get("expected_behavior") or ""),
         }
@@ -1955,6 +2063,7 @@ async def evaluate_turn_result(
         if rag_summary
         else json.dumps({"streamed_sources": sources}, ensure_ascii=False)
     )
+    unified_expected = merge_expected_fields(record)
 
     extra_sections: list[str] = []
 
@@ -2087,25 +2196,25 @@ async def evaluate_turn_result(
         )
 
     eval_prompt = f"""You are a strict Eval QA Evaluator for {agent_name}.
-Evaluate the following Eval conversation turn by comparing `actual_answer` (and its citations/grounding, tool calls, session logs, and inspected visual/file artifacts) against `expected_answer` and `expected_behavior`, taking into account any prior conversation history.
+Evaluate the following Eval conversation turn by comparing `actual_answer` (and its citations/grounding, tool calls, session logs, and inspected visual/file artifacts) against the unified `expectation`, taking into account any prior conversation history.
 
 {history_block}### Current Eval Turn to Evaluate
 - **ID**: {record.get("id")}
 - **Turn**: {record.get("turn", 1)}
 - **Question**: {record.get("question")}
-- **Expected Answer**: {record.get("expected_answer") or "(None specified - rely on Expected Behavior)"}
-- **Expected Behavior**: {record.get("expected_behavior") or "(None specified - rely on Expected Answer)"}
+- **Expectation (Expected Answer & Behavior)**:
+{unified_expected or "(None specified)"}
 - **Actual Answer**:
 {actual_answer}
 - **Retrieved Sources / Grounding Info**: {grounding_info}{multimodal_note}{extra_context_block}
 
 ### Core Evaluation Guidelines
 1. **Behavior Check (`behavior_check`)**:
-   - Verify `actual_answer` obeys all positive requirements and negative constraints in `expected_behavior` (language/tone, multi-turn context retention, citation formatting, tool invocation, refusal/scope rules, and no hallucinated or fabricated facts).
+   - Verify `actual_answer` obeys all positive behavioral requirements and negative constraints stated in `expectation` (language/tone, multi-turn context retention, citation formatting, tool invocation, refusal/scope rules, and no hallucinated or fabricated facts).
    - If Deterministic Assertions failed (`passed: false`), `behavior_check` should explain the failed assertion(s) and fail unless clearly excused.
    - Start with `"PASS - ..."` or `"FAIL - ..."`.
 2. **Answer Check (`answer_check`)**:
-   - Verify `actual_answer` (and any generated HTML/PPTX/image artifacts) conveys the core substance required by `expected_answer` (or `expected_behavior` when `expected_answer` is blank).
+   - Verify `actual_answer` (and any generated HTML/PPTX/image artifacts) conveys the core factual/functional substance required by `expectation`.
    - Start with `"PASS - ..."`, `"PARTIAL - ..."`, or `"FAIL - ..."`.
 3. **Overall Status (`status`) and Score (`score`)**:
    - `"PASS"` (`score`: `1.0`): Both `behavior_check` and `answer_check` are `PASS`.
@@ -2292,6 +2401,390 @@ def load_suite_eval_config(
     return cfg, domain_rubric
 
 
+async def _resolve_config_async(
+    config: dict[str, Any],
+    *,
+    explicit_token: str | None = None,
+    log_callback: Callable[[str], None] | None = None,
+) -> dict[str, Any]:
+    """Auto-detect and optionally resolve remote Gemini Enterprise / Agent Engine endpoints."""
+    resolved_cfg = _apply_endpoint_autodetect(config)
+    raw_endpoint = str(resolved_cfg.get("endpoint") or "").strip()
+    detected_target = detect_endpoint_target(raw_endpoint) if raw_endpoint else None
+    if detected_target and detected_target.needs_remote_resolution:
+        async def _fetch_access_token() -> str:
+            return await asyncio.to_thread(
+                get_gcloud_access_token,
+                explicit_token=explicit_token,
+                gcloud_account=(resolved_cfg.get("auth") or {}).get("gcloud_account"),
+            )
+
+        resolved_target = await resolve_endpoint_target_async(
+            raw_endpoint,
+            fetch_remote=True,
+            async_token_provider=_fetch_access_token,
+        )
+        resolved_cfg = dict(resolved_cfg)
+        resolved_cfg["endpoint"] = resolved_target.normalized_endpoint
+        auth_cfg_mut = dict(resolved_cfg.get("auth") or {})
+        req_cfg_mut = dict(resolved_cfg.get("request") or {})
+        resp_cfg_mut = dict(resolved_cfg.get("response") or {})
+        if str(auth_cfg_mut.get("mode") or "auto").lower() in ("auto", "none"):
+            auth_cfg_mut["mode"] = resolved_target.auth_mode
+        if str(req_cfg_mut.get("format") or "auto").lower() in ("auto", "gemini-contents"):
+            req_cfg_mut["format"] = resolved_target.request_format
+        if str(resp_cfg_mut.get("mode") or "auto").lower() in ("auto", "sse"):
+            resp_cfg_mut["mode"] = resolved_target.response_mode
+        if resolved_target.user_project and not auth_cfg_mut.get("user_project"):
+            auth_cfg_mut["user_project"] = resolved_target.user_project
+        resolved_cfg["auth"] = auth_cfg_mut
+        resolved_cfg["request"] = req_cfg_mut
+        resolved_cfg["response"] = resp_cfg_mut
+        if log_callback is not None:
+            log_callback(
+                f"Resolved Target: {resolved_target.label} -> {resolved_target.normalized_endpoint}"
+            )
+    return resolved_cfg
+
+
+async def stream_playground_turn(
+    *,
+    history_turns: list[dict[str, str]],
+    question: str,
+    config: dict[str, Any],
+    explicit_token: str | None = None,
+    session_id: str | None = None,
+    user_id: str | None = None,
+) -> AsyncIterator[dict[str, Any]]:
+    """Stream a single interactive Playground turn against the active suite's target agent."""
+    resolved_cfg = await _resolve_config_async(config, explicit_token=explicit_token)
+    endpoint_url = str(resolved_cfg["endpoint"])
+    auth_cfg = resolved_cfg.get("auth") or {}
+    auth_mode = str(auth_cfg.get("mode") or "none").lower()
+    req_cfg = resolved_cfg.get("request") or {}
+    req_format = str(req_cfg.get("format") or "gemini-contents").lower()
+    resp_cfg = resolved_cfg.get("response") or {}
+    resp_mode = str(resp_cfg.get("mode") or "sse").lower()
+    extra_headers = req_cfg.get("extra_headers") or {}
+    timeout_s = float(resolved_cfg.get("timeout_seconds") or DEFAULT_TIMEOUT_SECONDS)
+
+    use_adk_session = req_format == "adk-reasoning-engine" and bool(
+        req_cfg.get("create_session", True)
+    )
+    eff_user_id = str(
+        user_id or req_cfg.get("user_id") or f"ask-playground-{int(time.time())}"
+    )
+
+    timeout_cfg = httpx.Timeout(connect=30.0, read=timeout_s, write=30.0, pool=30.0)
+    async with httpx.AsyncClient(timeout=timeout_cfg) as http_client:
+        active_session_id = session_id.strip() if session_id and session_id.strip() else None
+        if use_adk_session and not active_session_id:
+            try:
+                active_session_id = await _create_adk_session(
+                    http_client,
+                    endpoint_url=endpoint_url,
+                    auth_cfg=auth_cfg,
+                    user_id=eff_user_id,
+                    explicit_token=explicit_token,
+                    extra_headers=extra_headers,
+                )
+            except Exception as exc:
+                err_msg = f"ADK create_session failed: {exc}"
+                yield {
+                    "type": "done",
+                    "session_id": None,
+                    "user_id": eff_user_id,
+                    "raw_response": {"text": "", "sources": [], "error": err_msg},
+                    "error": err_msg,
+                }
+                return
+
+        if active_session_id:
+            yield {
+                "type": "session",
+                "session_id": active_session_id,
+                "user_id": eff_user_id,
+            }
+
+        if resp_mode in ("json", "adk-json"):
+            exec_data = await execute_turn(
+                history_turns=history_turns,
+                question=question,
+                client=http_client,
+                config=resolved_cfg,
+                explicit_token=explicit_token,
+                max_retries=2,
+                session_id=active_session_id,
+                user_id=eff_user_id if req_format == "adk-reasoning-engine" else None,
+            )
+            raw_response = exec_data["raw_response"]
+            for tev in raw_response.get("tool_events") or []:
+                yield {"type": "tool_event", "event": tev}
+            if raw_response.get("sources"):
+                yield {"type": "sources", "sources": raw_response["sources"]}
+            if raw_response.get("text"):
+                yield {"type": "delta", "text": raw_response["text"]}
+            yield {
+                "type": "done",
+                "session_id": active_session_id,
+                "user_id": eff_user_id,
+                "raw_response": raw_response,
+                "error": exec_data.get("error"),
+            }
+            return
+
+        request_body = _build_request_body(
+            history_turns,
+            question,
+            req_cfg,
+            session_id=active_session_id,
+            user_id=eff_user_id if req_format == "adk-reasoning-engine" else None,
+        )
+
+        answer_parts: list[str] = []
+        adk_partial_parts: list[str] = []
+        adk_final_parts: list[str] = []
+        sources: list[Any] = []
+        grounding_chunks: list[dict[str, Any]] = []
+        tool_events: list[dict[str, Any]] = []
+        stream_error: str | None = None
+        saw_partial = False
+
+        for attempt in range(2):
+            answer_parts.clear()
+            adk_partial_parts.clear()
+            adk_final_parts.clear()
+            sources.clear()
+            grounding_chunks.clear()
+            tool_events.clear()
+            stream_error = None
+            saw_partial = False
+
+            try:
+                headers = {"Content-Type": "application/json"}
+                headers.update(
+                    await _build_auth_headers_async(auth_cfg, explicit_token=explicit_token)
+                )
+                if isinstance(extra_headers, dict):
+                    headers.update({str(k): str(v) for k, v in extra_headers.items()})
+
+                async with http_client.stream(
+                    "POST", endpoint_url, headers=headers, json=request_body
+                ) as response:
+                    if (
+                        response.status_code == 401
+                        and auth_mode in ("gcloud-id-token", "gcloud-access-token")
+                        and not explicit_token
+                        and attempt == 0
+                    ):
+                        await _build_auth_headers_async(
+                            auth_cfg, explicit_token=None, force_refresh=True
+                        )
+                        continue
+
+                    if response.status_code != 200:
+                        err_body = (await response.aread()).decode("utf-8", errors="replace")
+                        stream_error = f"HTTP {response.status_code}: {err_body.strip()}"
+                        break
+
+                    async for raw_line in response.aiter_lines():
+                        line = raw_line.strip()
+                        if not line or line.startswith(":"):
+                            continue
+                        if line.startswith("data:"):
+                            line = line[len("data:") :].strip()
+                            if not line or line == "[DONE]":
+                                continue
+
+                        prev_ans_len = len(answer_parts)
+                        prev_partial_len = len(adk_partial_parts)
+                        prev_final_len = len(adk_final_parts)
+                        prev_src_len = len(sources)
+                        prev_tool_len = len(tool_events)
+
+                        try:
+                            payload = json.loads(line)
+                            if resp_mode == "adk-stream":
+                                err = _parse_adk_event(
+                                    payload,
+                                    adk_partial_parts,
+                                    adk_final_parts,
+                                    sources,
+                                    grounding_chunks,
+                                    tool_events=tool_events,
+                                )
+                            else:
+                                err = _parse_json_payload(
+                                    payload,
+                                    resp_cfg,
+                                    answer_parts,
+                                    sources,
+                                    tool_events=tool_events,
+                                )
+                            if err:
+                                stream_error = err
+                        except json.JSONDecodeError:
+                            if resp_mode == "adk-stream":
+                                adk_final_parts.append(line)
+                            else:
+                                answer_parts.append(line)
+
+                        if len(tool_events) > prev_tool_len:
+                            for tev in tool_events[prev_tool_len:]:
+                                yield {"type": "tool_event", "event": tev}
+                        if len(sources) > prev_src_len:
+                            yield {"type": "sources", "sources": list(sources)}
+
+                        if resp_mode == "adk-stream":
+                            if len(adk_partial_parts) > prev_partial_len:
+                                saw_partial = True
+                                delta = "".join(adk_partial_parts[prev_partial_len:])
+                                if delta:
+                                    yield {"type": "delta", "text": delta}
+                            elif len(adk_final_parts) > prev_final_len and not saw_partial:
+                                chunk = "\n\n".join(
+                                    p.strip() for p in adk_final_parts[prev_final_len:] if p.strip()
+                                )
+                                if chunk:
+                                    prefix = "\n\n" if prev_final_len > 0 else ""
+                                    yield {"type": "delta", "text": prefix + chunk}
+                        elif len(answer_parts) > prev_ans_len:
+                            delta = "".join(answer_parts[prev_ans_len:])
+                            if delta:
+                                yield {"type": "delta", "text": delta}
+                    break
+            except Exception as exc:
+                stream_error = str(exc) or exc.__class__.__name__
+                break
+
+        if resp_mode == "adk-stream":
+            if adk_final_parts:
+                final_text = "\n\n".join(p.strip() for p in adk_final_parts if p.strip()).strip()
+            else:
+                final_text = "".join(adk_partial_parts).strip()
+        else:
+            final_text = "".join(answer_parts).strip()
+
+        raw_response: dict[str, Any] = {
+            "text": final_text,
+            "sources": sources,
+        }
+        if tool_events:
+            raw_response["tool_events"] = tool_events
+        if grounding_chunks:
+            raw_response["grounding_metadata"] = {"grounding_chunks": grounding_chunks}
+        if stream_error:
+            raw_response["error"] = stream_error
+
+        yield {
+            "type": "done",
+            "session_id": active_session_id,
+            "user_id": eff_user_id,
+            "raw_response": raw_response,
+            "error": stream_error,
+        }
+
+
+async def close_playground_session(
+    *,
+    config: dict[str, Any],
+    session_id: str,
+    user_id: str | None = None,
+    explicit_token: str | None = None,
+) -> None:
+    """Best-effort cleanup of an interactive ADK session created by Playground."""
+    clean_sid = (session_id or "").strip()
+    if not clean_sid:
+        return
+    resolved_cfg = await _resolve_config_async(config, explicit_token=explicit_token)
+    req_cfg = resolved_cfg.get("request") or {}
+    if str(req_cfg.get("format") or "").lower() != "adk-reasoning-engine":
+        return
+    eff_user_id = str(user_id or req_cfg.get("user_id") or "ask-eval-user")
+    async with httpx.AsyncClient(timeout=httpx.Timeout(15.0)) as http_client:
+        await _delete_adk_session(
+            http_client,
+            endpoint_url=str(resolved_cfg["endpoint"]),
+            auth_cfg=resolved_cfg.get("auth") or {},
+            user_id=eff_user_id,
+            session_id=clean_sid,
+            explicit_token=explicit_token,
+            extra_headers=req_cfg.get("extra_headers"),
+        )
+
+
+async def judge_conversation_turns(
+    *,
+    turns: list[dict[str, Any]],
+    agent_name: str,
+    judge_cfg: dict[str, Any],
+    domain_rubric: str = "",
+    case_id: str = "PLAYGROUND",
+) -> dict[str, Any]:
+    """Run LLM-as-a-Judge across pre-captured turns without re-calling the target agent."""
+    if not turns:
+        raise ValueError("At least one conversation turn is required for evaluation.")
+
+    normalized_records: list[dict[str, Any]] = []
+    for idx, t in enumerate(turns, 1):
+        if not isinstance(t, dict):
+            raise ValueError(f"Turn {idx} must be an object.")
+        question = str(t.get("question") or "").strip()
+        if not question:
+            raise ValueError(f"Turn {idx} is missing a question.")
+        expected = merge_expected_fields(t)
+        if not expected:
+            raise ValueError(
+                f"Turn {idx} is missing an Expectation. "
+                "Enter an expected answer or behavior before running LLM-as-a-Judge."
+            )
+        raw_resp = t.get("raw_response")
+        if not isinstance(raw_resp, dict):
+            raise ValueError(f"Turn {idx} does not have an assistant response to judge yet.")
+        normalized_records.append(
+            {
+                "turn": int(t.get("turn") or idx),
+                "question": question,
+                "expected": expected,
+                "expected_answer": str(t.get("expected_answer") or ""),
+                "expected_behavior": str(t.get("expected_behavior") or ""),
+                "raw_response": raw_resp,
+            }
+        )
+
+    await _get_judge_client_async(judge_cfg)
+    judge_rps = float(judge_cfg.get("rps") or 0.0)
+    judge_conc = int(judge_cfg.get("concurrency") or 0)
+    judge_limiter = _RateLimiter(judge_rps) if judge_rps > 0 else None
+    judge_semaphore = asyncio.Semaphore(max(1, judge_conc)) if judge_conc > 0 else None
+
+    async def _eval_one(idx: int, rec: dict[str, Any]) -> dict[str, Any]:
+        eval_input = dict(rec)
+        eval_input["id"] = f"{case_id} (Turn {rec['turn']})"
+        review = await evaluate_turn_result(
+            record=eval_input,
+            history=normalized_records[:idx],
+            agent_name=agent_name,
+            judge_cfg=judge_cfg,
+            domain_rubric=domain_rubric,
+            judge_semaphore=judge_semaphore,
+            judge_rate_limiter=judge_limiter,
+        )
+        out = dict(rec)
+        out["eval_review"] = review
+        out["uat_review"] = review
+        return out
+
+    judged_turns = await asyncio.gather(
+        *(_eval_one(i, rec) for i, rec in enumerate(normalized_records))
+    )
+    conv_review = _aggregate_conversation_review(list(judged_turns), evaluate=True)
+    return {
+        "eval_review": conv_review,
+        "turns": list(judged_turns),
+    }
+
+
 async def run_eval_batch(
     *,
     input_path: Path | None = None,
@@ -2373,39 +2866,9 @@ async def run_eval_batch(
         questions_data = questions_data[:limit]
 
     # Resolve auto-detected or Gemini Enterprise targets before launching concurrent workers
-    config = _apply_endpoint_autodetect(config)
-    raw_endpoint = str(config.get("endpoint") or "").strip()
-    detected_target = detect_endpoint_target(raw_endpoint) if raw_endpoint else None
-    if detected_target and detected_target.needs_remote_resolution:
-        async def _fetch_access_token() -> str:
-            return await asyncio.to_thread(
-                get_gcloud_access_token,
-                explicit_token=explicit_token,
-                gcloud_account=(config.get("auth") or {}).get("gcloud_account"),
-            )
-
-        resolved_target = await resolve_endpoint_target_async(
-            raw_endpoint,
-            fetch_remote=True,
-            async_token_provider=_fetch_access_token,
-        )
-        config = dict(config)
-        config["endpoint"] = resolved_target.normalized_endpoint
-        auth_cfg_mut = dict(config.get("auth") or {})
-        req_cfg_mut = dict(config.get("request") or {})
-        resp_cfg_mut = dict(config.get("response") or {})
-        if str(auth_cfg_mut.get("mode") or "auto").lower() in ("auto", "none"):
-            auth_cfg_mut["mode"] = resolved_target.auth_mode
-        if str(req_cfg_mut.get("format") or "auto").lower() in ("auto", "gemini-contents"):
-            req_cfg_mut["format"] = resolved_target.request_format
-        if str(resp_cfg_mut.get("mode") or "auto").lower() in ("auto", "sse"):
-            resp_cfg_mut["mode"] = resolved_target.response_mode
-        if resolved_target.user_project and not auth_cfg_mut.get("user_project"):
-            auth_cfg_mut["user_project"] = resolved_target.user_project
-        config["auth"] = auth_cfg_mut
-        config["request"] = req_cfg_mut
-        config["response"] = resp_cfg_mut
-        _emit(f"Resolved Target: {resolved_target.label} -> {resolved_target.normalized_endpoint}")
+    config = await _resolve_config_async(
+        config, explicit_token=explicit_token, log_callback=_emit
+    )
 
     # Validate auth and judge client upfront before launching concurrent workers
     await _build_auth_headers_async(config.get("auth") or {}, explicit_token=explicit_token)
@@ -2611,6 +3074,7 @@ async def run_eval_batch(
                             "turn": t_idx,
                             "question": question,
                             "raw_response": raw_response,
+                            "expected": turn["expected"],
                             "expected_answer": turn["expected_answer"],
                             "expected_behavior": turn["expected_behavior"],
                             "eval_review": dict(default_rev),

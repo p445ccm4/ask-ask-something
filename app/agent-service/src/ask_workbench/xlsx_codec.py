@@ -325,9 +325,15 @@ def parse_xlsx_cases(
         if col_rem and cells.get(col_rem):
             beh_parts.append(f"Remarks: {cells[col_rem].strip()}")
         expected_behavior = " | ".join(beh_parts)
+        expected_unified = (
+            f"{expected_answer}\n\n{expected_behavior}"
+            if (expected_answer and expected_behavior)
+            else (expected_answer or expected_behavior)
+        )
 
         turn_obj: dict[str, Any] = {
             "question": question,
+            "expected": expected_unified,
             "expected_answer": expected_answer,
             "expected_behavior": expected_behavior,
         }

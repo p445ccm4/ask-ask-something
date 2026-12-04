@@ -1,0 +1,557 @@
+from __future__ import annotations
+
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+from pathlib import Path
+import threading
+from typing import Any
+from urllib.parse import urlparse
+
+from fastapi.testclient import TestClient
+import httpx
+import pytest
+
+from ask_workbench import eval_runner
+from ask_workbench.ask_workbench_db import AskWorkbenchDB, merge_expected_fields
+from ask_workbench.config import Settings
+from ask_workbench.main import create_app
+
+
+def _seed_project_and_suite(
+    tmp_path: Path,
+    *,
+    endpoint: str = "https://example.run.app/chat",
+    req_format: str = "gemini-contents",
+    resp_mode: str = "sse",
+) -> tuple[TestClient, str, str, Path]:
+    dev_repo = tmp_path / "repo-dev"
+    dev_repo.mkdir(parents=True, exist_ok=True)
+    (dev_repo / ".git").mkdir(exist_ok=True)
+
+    settings = Settings(data_dir=tmp_path / "data")
+    app = create_app(settings)
+    client = TestClient(app)
+
+    proj_resp = client.post(
+        "/projects",
+        json={"name": "PlaygroundProj", "environments": {"dev": str(dev_repo)}},
+    )
+    assert proj_resp.status_code == 200
+    pid = proj_resp.json()["project"]["id"]
+
+    suite_resp = client.post(
+        f"/projects/{pid}/eval/suites",
+        json={
+            "env": "dev",
+            "name": "Playground Suite",
+            "config": {
+                "agent_name": "TestAgent",
+                "endpoint": endpoint,
+                "auth": {"mode": "none"},
+                "request": {"format": req_format},
+                "response": {"mode": resp_mode},
+            },
+            "rubric_md": "Be concise and accurate.",
+            "is_default": True,
+        },
+    )
+    assert suite_resp.status_code == 200
+    sid = suite_resp.json()["suite"]["id"]
+    return client, pid, sid, settings.data_dir / "ask_workbench.db"
+
+
+def test_merge_expected_fields_and_strict_case_validation(tmp_path: Path) -> None:
+    assert merge_expected_fields({"expected": "Unified text"}) == "Unified text"
+    # Authoritative empty "expected" overrides legacy fields
+    assert (
+        merge_expected_fields(
+            {"expected": "", "expected_answer": "Legacy A", "expected_behavior": "Legacy B"}
+        )
+        == ""
+    )
+    assert (
+        merge_expected_fields(
+            {"expected_answer": "18 days", "expected_behavior": "Cite HR handbook"}
+        )
+        == "18 days\n\nCite HR handbook"
+    )
+    assert merge_expected_fields({"expected_answer": "Only answer"}) == "Only answer"
+    assert merge_expected_fields({"expected_behavior": "Only behavior"}) == "Only behavior"
+
+    client, pid, sid, db_path = _seed_project_and_suite(tmp_path)
+
+    # POST /cases blocks missing/empty expectations (HTTP 400)
+    bad_post = client.post(
+        f"/projects/{pid}/eval/suites/{sid}/cases",
+        json={"cases": [{"id": "C-EMPTY", "turns": [{"question": "Hi?", "expected": ""}]}]},
+    )
+    assert bad_post.status_code == 400
+
+    bad_legacy_post = client.post(
+        f"/projects/{pid}/eval/suites/{sid}/cases",
+        json={
+            "cases": [
+                {
+                    "id": "C-EMPTY-2",
+                    "turns": [{"question": "Hi?", "expected_answer": "", "expected_behavior": ""}],
+                }
+            ]
+        },
+    )
+    assert bad_legacy_post.status_code == 400
+
+    # POST /cases succeeds with unified "expected"
+    good_post = client.post(
+        f"/projects/{pid}/eval/suites/{sid}/cases",
+        json={
+            "cases": [
+                {
+                    "id": "C-OK",
+                    "tags": ["smoke"],
+                    "turns": [
+                        {"question": "What is SLA?", "expected": "Response within 24 hours."},
+                        {"question": "Follow up?", "expected": "Escalates to Tier 2."},
+                    ],
+                }
+            ]
+        },
+    )
+    assert good_post.status_code == 200
+    assert good_post.json()["upserted_count"] == 1
+
+    detail = client.get(f"/projects/{pid}/eval/suites/{sid}/cases/C-OK").json()["case"]
+    assert detail["turns"][0]["expected"] == "Response within 24 hours."
+    assert detail["turns"][1]["expected"] == "Escalates to Tier 2."
+
+    # Legacy DB row auto-merges on read
+    db = AskWorkbenchDB(db_path)
+    db.upsert_cases(
+        sid,
+        [
+            {
+                "id": "C-LEGACY",
+                "turns": [
+                    {
+                        "question": "Legacy Q",
+                        "expected_answer": "Ans A",
+                        "expected_behavior": "Beh B",
+                    }
+                ],
+            }
+        ],
+    )
+    legacy_detail = client.get(f"/projects/{pid}/eval/suites/{sid}/cases/C-LEGACY").json()["case"]
+    assert legacy_detail["turns"][0]["expected"] == "Ans A\n\nBeh B"
+
+    # PATCH /cases/{id} rejects empty expectation with 400 and succeeds with valid update
+    bad_patch = client.patch(
+        f"/projects/{pid}/eval/suites/{sid}/cases/C-OK",
+        json={
+            "turns": [
+                {"question": "What is SLA?", "expected": "   "},
+                {"question": "Follow up?", "expected": "Escalates to Tier 2."},
+            ]
+        },
+    )
+    assert bad_patch.status_code == 400
+
+    good_patch = client.patch(
+        f"/projects/{pid}/eval/suites/{sid}/cases/C-OK",
+        json={
+            "turns": [
+                {"question": "What is SLA?", "expected": "Response within 12 hours."},
+                {"question": "Follow up?", "expected": "Escalates to Tier 2."},
+            ]
+        },
+    )
+    assert good_patch.status_code == 200
+    patched_case = good_patch.json()["case"]
+    assert patched_case["turns"][0]["expected"] == "Response within 12 hours."
+
+
+@pytest.mark.asyncio
+async def test_adk_tool_events_extracted_in_parse_and_execute_turn() -> None:
+    tool_events: list[dict[str, Any]] = []
+    partial_parts: list[str] = []
+    final_parts: list[str] = []
+    sources: list[Any] = []
+    grounding: list[dict[str, Any]] = []
+
+    sample_events = [
+        {
+            "author": "agent",
+            "content": {
+                "role": "model",
+                "parts": [
+                    {
+                        "functionCall": {
+                            "id": "call-1",
+                            "name": "search_slides",
+                            "args": {"query": "Q4 revenue"},
+                        }
+                    }
+                ],
+            },
+        },
+        {
+            "author": "agent",
+            "content": {
+                "role": "model",
+                "parts": [
+                    {
+                        "functionResponse": {
+                            "id": "call-1",
+                            "name": "search_slides",
+                            "response": {"hits": 3},
+                        }
+                    }
+                ],
+            },
+        },
+        {
+            "author": "agent",
+            "partial": False,
+            "content": {"role": "model", "parts": [{"text": "Found 3 slides."}]},
+        },
+    ]
+
+    eval_runner._parse_adk_event(
+        sample_events,
+        partial_parts,
+        final_parts,
+        sources,
+        grounding,
+        tool_events=tool_events,
+    )
+    assert len(tool_events) == 2
+    assert tool_events[0] == {
+        "type": "tool_call",
+        "name": "search_slides",
+        "args": {"query": "Q4 revenue"},
+        "id": "call-1",
+        "call_id": "call-1",
+    }
+    assert tool_events[1]["type"] == "tool_result"
+    assert tool_events[1]["name"] == "search_slides"
+    assert tool_events[1]["call_id"] == "call-1"
+    assert '"hits": 3' in tool_events[1]["result"]
+    assert final_parts == ["Found 3 slides."]
+
+    # Also verify execute_turn attaches raw_response.tool_events via HTTP ADK stream
+    class MockHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        def do_POST(self) -> None:
+            payload_bytes = "\n".join(
+                f"data: {json.dumps(ev)}" for ev in sample_events
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Length", str(len(payload_bytes)))
+            self.end_headers()
+            self.wfile.write(payload_bytes)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), MockHandler)
+    port = server.server_address[1]
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    try:
+        async with httpx.AsyncClient() as http_client:
+            res = await eval_runner.execute_turn(
+                history_turns=[],
+                question="Find Q4 slides",
+                client=http_client,
+                config={
+                    "endpoint": f"http://127.0.0.1:{port}/v1/reasoningEngines/1:streamQuery?alt=sse",
+                    "auth": {"mode": "none"},
+                    "request": {"format": "adk-reasoning-engine"},
+                    "response": {"mode": "adk-stream"},
+                },
+                session_id="sess-1",
+                user_id="tester",
+            )
+        raw = res["raw_response"]
+        assert raw["text"] == "Found 3 slides."
+        assert len(raw["tool_events"]) == 2
+        assert raw["tool_events"][0]["name"] == "search_slides"
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_playground_stream_session_judge_and_promote_flow(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    observed_calls: list[dict[str, Any]] = []
+    lock = threading.Lock()
+
+    class MockAgentServer(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length") or 0)
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            parsed = urlparse(self.path)
+            with lock:
+                observed_calls.append({"path": parsed.path, "body": body})
+
+            if parsed.path.endswith(":query"):
+                method = body.get("class_method")
+                if method == "create_session":
+                    data = json.dumps({"output": {"id": "pg-sess-42"}}).encode("utf-8")
+                elif method == "delete_session":
+                    data = json.dumps({"output": {}}).encode("utf-8")
+                else:
+                    data = json.dumps({}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+                return
+
+            events = [
+                {
+                    "author": "agent",
+                    "content": {
+                        "role": "model",
+                        "parts": [
+                            {
+                                "functionCall": {
+                                    "id": "fc-1",
+                                    "name": "lookup_policy",
+                                    "args": {"topic": "leave"},
+                                }
+                            }
+                        ],
+                    },
+                },
+                {
+                    "author": "agent",
+                    "content": {
+                        "role": "model",
+                        "parts": [
+                            {
+                                "functionResponse": {
+                                    "id": "fc-1",
+                                    "name": "lookup_policy",
+                                    "response": {"days": 18},
+                                }
+                            }
+                        ],
+                    },
+                },
+                {
+                    "author": "agent",
+                    "partial": True,
+                    "content": {"role": "model", "parts": [{"text": "You receive "}]},
+                },
+                {
+                    "author": "agent",
+                    "partial": True,
+                    "content": {"role": "model", "parts": [{"text": "18 days."}]},
+                },
+                {
+                    "author": "agent",
+                    "partial": False,
+                    "content": {
+                        "role": "model",
+                        "parts": [{"text": "You receive 18 days."}],
+                    },
+                    "grounding_metadata": {
+                        "grounding_chunks": [
+                            {"retrieved_context": {"title": "HR_Handbook.pdf"}}
+                        ]
+                    },
+                },
+            ]
+            body_bytes = "\n".join(f"data: {json.dumps(e)}" for e in events).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Length", str(len(body_bytes)))
+            self.end_headers()
+            self.wfile.write(body_bytes)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), MockAgentServer)
+    port = server.server_address[1]
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+
+    try:
+        client, pid, sid, _ = _seed_project_and_suite(
+            tmp_path,
+            endpoint=f"http://127.0.0.1:{port}/v1/projects/p/locations/us/reasoningEngines/1:streamQuery?alt=sse",
+            req_format="adk-reasoning-engine",
+            resp_mode="adk-stream",
+        )
+
+        # 1. Stream turn 1 via /playground/chat SSE endpoint
+        sse_events: list[dict[str, Any]] = []
+        with client.stream(
+            "POST",
+            f"/projects/{pid}/eval/suites/{sid}/playground/chat",
+            json={
+                "env": "dev",
+                "question": "How many annual leave days?",
+                "history": [],
+            },
+        ) as resp:
+            assert resp.status_code == 200
+            for raw_line in resp.iter_lines():
+                line = raw_line.strip()
+                if line.startswith("data:"):
+                    sse_events.append(json.loads(line[len("data:") :].strip()))
+
+        types = [e["type"] for e in sse_events]
+        assert "session" in types
+        assert "tool_event" in types
+        assert "sources" in types
+        assert "delta" in types
+        assert types[-1] == "done"
+
+        deltas = "".join(e["text"] for e in sse_events if e["type"] == "delta")
+        assert deltas == "You receive 18 days."
+
+        done_ev = sse_events[-1]
+        assert done_ev["session_id"] == "pg-sess-42"
+        raw_resp = done_ev["raw_response"]
+        assert raw_resp["text"] == "You receive 18 days."
+        assert raw_resp["sources"] == ["HR_Handbook.pdf"]
+        assert len(raw_resp["tool_events"]) == 2
+
+        # 2. Close session with DELETE query parameters
+        del_resp = client.delete(
+            f"/projects/{pid}/eval/suites/{sid}/playground/session",
+            params={"session_id": "pg-sess-42", "user_id": done_ev["user_id"], "env": "dev"},
+        )
+        assert del_resp.status_code == 200
+        assert any(
+            c["body"].get("class_method") == "delete_session"
+            and c["body"].get("input", {}).get("session_id") == "pg-sess-42"
+            for c in observed_calls
+        )
+
+        # 3. Judge blocks empty expectation (HTTP 400)
+        bad_judge = client.post(
+            f"/projects/{pid}/eval/suites/{sid}/playground/judge",
+            json={
+                "env": "dev",
+                "turns": [
+                    {
+                        "turn": 1,
+                        "question": "How many annual leave days?",
+                        "expected": "",
+                        "raw_response": raw_resp,
+                    }
+                ],
+            },
+        )
+        assert bad_judge.status_code == 400
+
+        # 4. Judge succeeds when expectations are non-empty (mock Gemini client/evaluator)
+        async def _fake_get_judge_client(_judge_cfg: dict[str, Any]) -> object:
+            return object()
+
+        async def _fake_eval_turn(
+            record: dict[str, Any], **kwargs: Any
+        ) -> dict[str, Any]:
+            return {
+                "status": "PASS",
+                "score": 1.0,
+                "behavior_check": "Called lookup_policy.",
+                "answer_check": f"Matched expectation: {record['expected']}",
+                "comment": "Looks great",
+            }
+
+        monkeypatch.setattr(eval_runner, "_get_judge_client_async", _fake_get_judge_client)
+        monkeypatch.setattr(eval_runner, "evaluate_turn_result", _fake_eval_turn)
+
+        good_judge = client.post(
+            f"/projects/{pid}/eval/suites/{sid}/playground/judge",
+            json={
+                "env": "dev",
+                "case_id": "PG-001",
+                "turns": [
+                    {
+                        "turn": 1,
+                        "question": "How many annual leave days?",
+                        "expected": "Must state 18 days from HR handbook.",
+                        "raw_response": raw_resp,
+                    }
+                ],
+            },
+        )
+        assert good_judge.status_code == 200
+        judged = good_judge.json()
+        assert judged["eval_review"]["status"] == "PASS"
+        assert judged["eval_review"]["score"] == 1.0
+        assert judged["turns"][0]["eval_review"]["status"] == "PASS"
+
+        # 5. Promote blocks empty expectation (HTTP 400)
+        bad_promote = client.post(
+            f"/projects/{pid}/eval/suites/{sid}/playground/promote",
+            json={
+                "env": "dev",
+                "case_id": "PG-001",
+                "turns": [
+                    {
+                        "turn": 1,
+                        "question": "How many annual leave days?",
+                        "expected": "   ",
+                        "raw_response": raw_resp,
+                    }
+                ],
+            },
+        )
+        assert bad_promote.status_code == 400
+
+        # 6. Promote succeeds and saves result snapshot + tool_events into SQLite
+        good_promote = client.post(
+            f"/projects/{pid}/eval/suites/{sid}/playground/promote",
+            json={
+                "env": "dev",
+                "case_id": "PG-001",
+                "tags": ["playground"],
+                "eval_review": judged["eval_review"],
+                "turns": judged["turns"],
+            },
+        )
+        assert good_promote.status_code == 200
+        promoted_case = good_promote.json()["case"]
+        assert promoted_case["id"] == "PG-001"
+        assert promoted_case["eval_review"]["status"] == "PASS"
+        assert len(promoted_case["turns"][0]["raw_response"]["tool_events"]) == 2
+        assert good_promote.json()["summary"]["pass_count"] == 1
+
+        # 7. Duplicate ID returns 409 unless overwrite=True
+        dup_promote = client.post(
+            f"/projects/{pid}/eval/suites/{sid}/playground/promote",
+            json={
+                "env": "dev",
+                "case_id": "PG-001",
+                "overwrite": False,
+                "turns": judged["turns"],
+            },
+        )
+        assert dup_promote.status_code == 409
+
+        overwrite_promote = client.post(
+            f"/projects/{pid}/eval/suites/{sid}/playground/promote",
+            json={
+                "env": "dev",
+                "case_id": "PG-001",
+                "overwrite": True,
+                "eval_review": judged["eval_review"],
+                "turns": judged["turns"],
+            },
+        )
+        assert overwrite_promote.status_code == 200
+
+        fetched = client.get(f"/projects/{pid}/eval/suites/{sid}/cases/PG-001")
+        assert fetched.status_code == 200
+        assert fetched.json()["case"]["eval_review"]["status"] == "PASS"
+    finally:
+        server.shutdown()
+        server.server_close()

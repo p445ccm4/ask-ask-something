@@ -37,7 +37,15 @@ from .deploy_service import (
 )
 from .endpoint_resolver import detect_endpoint_target, resolve_endpoint_target_async
 from .eval_runner import get_gcloud_access_token
-from .eval_service import EvalRunRequest, EvalService
+from .eval_service import (
+    EvalRunRequest,
+    EvalService,
+    PlaygroundChatRequest,
+    PlaygroundJudgeRequest,
+    PlaygroundPromoteRequest,
+    PlaygroundSessionDeleteRequest,
+    UpdateCaseTurnsRequest,
+)
 from .workspaces import ProjectEntry, ProjectRegistry, inspect_workspace_git
 
 logger = logging.getLogger(__name__)
@@ -739,6 +747,30 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    @app.patch("/projects/{project_id}/eval/suites/{suite_id}/cases/{case_id}")
+    async def update_eval_case_turns_endpoint(
+        project_id: str,
+        suite_id: str,
+        case_id: str,
+        req: UpdateCaseTurnsRequest,
+    ) -> dict[str, Any]:
+        def _run() -> dict[str, Any]:
+            entry = _get_project_or_404(project_id)
+            return eval_service.update_case_turns(
+                entry,
+                suite_id,
+                case_id,
+                turns=req.turns,
+                tags=req.tags,
+            )
+
+        try:
+            return await asyncio.to_thread(_run)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     @app.delete("/projects/{project_id}/eval/suites/{suite_id}/cases/{case_id}")
     async def delete_eval_case(
         project_id: str,
@@ -759,6 +791,99 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             return await asyncio.to_thread(_run)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/projects/{project_id}/eval/suites/{suite_id}/playground/chat")
+    async def playground_chat_stream(
+        project_id: str,
+        suite_id: str,
+        req: PlaygroundChatRequest,
+    ) -> StreamingResponse:
+        entry = await asyncio.to_thread(_get_project_or_404, project_id)
+        try:
+            await asyncio.to_thread(
+                eval_service._load_playground_suite, entry, suite_id, req.env
+            )
+            from . import eval_runner as _er
+
+            await asyncio.to_thread(_er.load_suite_eval_config, db, suite_id=suite_id)
+            if not (req.question or "").strip():
+                raise ValueError("Question must not be empty.")
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (ValueError, FileNotFoundError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        async def _gen() -> AsyncIterator[str]:
+            try:
+                async for ev in eval_service.stream_playground_turn(entry, suite_id, req):
+                    yield sse_format(ev)
+            except asyncio.CancelledError:
+                return
+            except Exception as exc:
+                yield sse_format({"type": "error", "detail": str(exc)})
+
+        return StreamingResponse(
+            _gen(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache, no-transform", "X-Accel-Buffering": "no"},
+        )
+
+    @app.delete("/projects/{project_id}/eval/suites/{suite_id}/playground/session")
+    async def close_playground_session_endpoint(
+        project_id: str,
+        suite_id: str,
+        session_id: str = Query(...),
+        user_id: str | None = Query(default=None),
+        env: EnvName | None = Query(default=None),
+    ) -> dict[str, Any]:
+        entry = await asyncio.to_thread(_get_project_or_404, project_id)
+        try:
+            return await eval_service.close_playground_session(
+                entry,
+                suite_id,
+                PlaygroundSessionDeleteRequest(
+                    session_id=session_id,
+                    user_id=user_id,
+                    env=env,
+                ),
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/projects/{project_id}/eval/suites/{suite_id}/playground/judge")
+    async def judge_playground_turns_endpoint(
+        project_id: str,
+        suite_id: str,
+        req: PlaygroundJudgeRequest,
+    ) -> dict[str, Any]:
+        entry = await asyncio.to_thread(_get_project_or_404, project_id)
+        try:
+            return await eval_service.judge_playground_turns(entry, suite_id, req)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/projects/{project_id}/eval/suites/{suite_id}/playground/promote")
+    async def promote_playground_case_endpoint(
+        project_id: str,
+        suite_id: str,
+        req: PlaygroundPromoteRequest,
+    ) -> dict[str, Any]:
+        def _run() -> dict[str, Any]:
+            entry = _get_project_or_404(project_id)
+            return eval_service.promote_playground_case(entry, suite_id, req)
+
+        try:
+            return await asyncio.to_thread(_run)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except FileExistsError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/projects/{project_id}/eval/inspect-xlsx")
     async def inspect_xlsx_upload(

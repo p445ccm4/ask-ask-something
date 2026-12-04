@@ -44,7 +44,30 @@ test("buildCaseTranscriptMarkdown includes status, turns, sources, and expectati
   assert.match(md, /Iteration\*\*: R2/);
   assert.match(md, /Employees receive 18 days/);
   assert.match(md, /`hr_policy\.pdf`/);
-  assert.match(md, /Expected Answer\*\*: 18 days/);
+  assert.match(md, /### Expectation\n18 days\n\nCite policy/);
+});
+
+test("buildCaseTranscriptMarkdown prefers unified expected when provided", () => {
+  const md = buildCaseTranscriptMarkdown({
+    id: "HR-02",
+    suite_id: "s1",
+    sort_order: 0,
+    turn_count: 1,
+    tags: [],
+    eval_review: { status: "PENDING" },
+    turns: [
+      {
+        turn: 1,
+        question: "Q?",
+        expected: "Unified expectation text",
+        expected_answer: "Old answer",
+      },
+    ],
+    job_id: null,
+    updated_at: null,
+  });
+  assert.match(md, /### Expectation\nUnified expectation text/);
+  assert.doesNotMatch(md, /Old answer/);
 });
 
 test("buildCaseExportJson produces valid JSON with case metadata and turns", () => {

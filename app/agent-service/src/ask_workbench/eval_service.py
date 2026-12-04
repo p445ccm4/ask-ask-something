@@ -14,7 +14,14 @@ from uuid import uuid4
 from pydantic import BaseModel, Field
 
 from . import eval_runner, xlsx_codec
-from .ask_workbench_db import VALID_ENVS, AskWorkbenchDB, EnvName, infer_mime_type, slugify_id
+from .ask_workbench_db import (
+    VALID_ENVS,
+    AskWorkbenchDB,
+    EnvName,
+    infer_mime_type,
+    merge_expected_fields,
+    slugify_id,
+)
 from .config import get_settings
 from .workspaces import ProjectEntry, WorkspaceEntry
 
@@ -55,6 +62,40 @@ class EvalRunRequest(BaseModel):
 
 
 UatRunRequest = EvalRunRequest
+
+
+class UpdateCaseTurnsRequest(BaseModel):
+    turns: list[dict[str, Any]] = Field(default_factory=list)
+    tags: list[str] | None = None
+
+
+class PlaygroundChatRequest(BaseModel):
+    question: str
+    history: list[dict[str, str]] = Field(default_factory=list)
+    session_id: str | None = None
+    user_id: str | None = None
+    env: EnvName | None = None
+
+
+class PlaygroundSessionDeleteRequest(BaseModel):
+    session_id: str
+    user_id: str | None = None
+    env: EnvName | None = None
+
+
+class PlaygroundJudgeRequest(BaseModel):
+    turns: list[dict[str, Any]] = Field(default_factory=list)
+    case_id: str = "PLAYGROUND"
+    env: EnvName | None = None
+
+
+class PlaygroundPromoteRequest(BaseModel):
+    case_id: str
+    turns: list[dict[str, Any]] = Field(default_factory=list)
+    eval_review: dict[str, Any] | None = None
+    tags: list[str] = Field(default_factory=list)
+    overwrite: bool = False
+    env: EnvName | None = None
 
 
 class EvalSummaryStats(BaseModel):
@@ -638,11 +679,253 @@ class EvalService:
         cases: list[dict[str, Any]],
         *,
         replace_all: bool = False,
+        validate_expectations: bool = True,
     ) -> int:
-        return self._db.upsert_cases(suite_id, cases, replace_all=replace_all)
+        return self._db.upsert_cases(
+            suite_id,
+            cases,
+            replace_all=replace_all,
+            validate_expectations=validate_expectations,
+        )
+
+    def update_case_turns(
+        self,
+        project_or_ws: ProjectEntry | WorkspaceEntry,
+        suite_id: str,
+        case_id: str,
+        *,
+        turns: list[dict[str, Any]],
+        tags: list[str] | None = None,
+    ) -> dict[str, Any]:
+        proj = _as_project(project_or_ws)
+        suite = self._db.get_suite(suite_id)
+        if suite["project_id"] != proj.id:
+            raise KeyError(f"Eval suite '{suite_id}' not found in project '{proj.id}'.")
+        existing = self._db.get_case_detail(suite_id, case_id)
+        canonical_id = str(existing["id"])
+        existing_turns = existing.get("turns") or []
+
+        if not turns:
+            raise ValueError(f"Case '{canonical_id}' must contain at least one turn.")
+
+        merged_case_turns: list[dict[str, Any]] = []
+        for idx, t in enumerate(turns, 1):
+            if not isinstance(t, dict):
+                raise ValueError(f"Turn {idx} must be an object.")
+            prev_t = existing_turns[idx - 1] if idx - 1 < len(existing_turns) else {}
+            q = str(t.get("question") or prev_t.get("question") or "").strip()
+            if not q:
+                raise ValueError(f"Case '{canonical_id}' Turn {idx} is missing a question.")
+            merged_case_turns.append(
+                {
+                    "question": q,
+                    "expected": merge_expected_fields(t),
+                }
+            )
+
+        self._db.upsert_cases(
+            suite_id,
+            [
+                {
+                    "id": canonical_id,
+                    "sort_order": existing.get("sort_order"),
+                    "tags": tags if tags is not None else existing.get("tags", []),
+                    "turns": merged_case_turns,
+                }
+            ],
+            replace_all=False,
+            validate_expectations=True,
+        )
+        return {
+            "ok": True,
+            "case": self._db.get_case_detail(suite_id, canonical_id),
+            "summary": self._db.get_suite_summary(suite_id),
+        }
 
     def delete_case(self, suite_id: str, case_id: str) -> bool:
         return self._db.delete_case(suite_id, case_id)
+
+    # ------------------------------------------------------------------
+    # Interactive Playground (Live Chat, Inline Expectations, Judge, Promote)
+    # ------------------------------------------------------------------
+    def _load_playground_suite(
+        self,
+        project_or_ws: ProjectEntry | WorkspaceEntry,
+        suite_id: str,
+        env: EnvName | str | None = None,
+    ) -> dict[str, Any]:
+        proj = _as_project(project_or_ws)
+        suite = self._db.get_suite(suite_id)
+        if suite["project_id"] != proj.id:
+            raise KeyError(f"Eval suite '{suite_id}' does not belong to project '{proj.name}'.")
+        if env and suite["env"] != str(env).lower():
+            raise KeyError(
+                f"Eval suite '{suite_id}' belongs to {suite['env'].upper()}, not {str(env).upper()}."
+            )
+        return suite
+
+    async def stream_playground_turn(
+        self,
+        project_or_ws: ProjectEntry | WorkspaceEntry,
+        suite_id: str,
+        req: PlaygroundChatRequest,
+    ) -> AsyncIterator[dict[str, Any]]:
+        question = (req.question or "").strip()
+        if not question:
+            raise ValueError("Question must not be empty.")
+        suite = await asyncio.to_thread(
+            self._load_playground_suite, project_or_ws, suite_id, req.env
+        )
+        runner_cfg, _ = eval_runner.load_suite_eval_config(
+            self._db, suite_id=suite["id"]
+        )
+        async for ev in eval_runner.stream_playground_turn(
+            history_turns=list(req.history),
+            question=question,
+            config=runner_cfg,
+            session_id=req.session_id,
+            user_id=req.user_id,
+        ):
+            yield ev
+
+    async def close_playground_session(
+        self,
+        project_or_ws: ProjectEntry | WorkspaceEntry,
+        suite_id: str,
+        req: PlaygroundSessionDeleteRequest,
+    ) -> dict[str, Any]:
+        suite = await asyncio.to_thread(
+            self._load_playground_suite, project_or_ws, suite_id, req.env
+        )
+        cfg = suite.get("config") or {}
+        if cfg.get("endpoint"):
+            runner_cfg, _ = eval_runner.load_suite_eval_config(
+                self._db, suite_id=suite["id"]
+            )
+            await eval_runner.close_playground_session(
+                config=runner_cfg,
+                session_id=req.session_id,
+                user_id=req.user_id,
+            )
+        return {"ok": True}
+
+    async def judge_playground_turns(
+        self,
+        project_or_ws: ProjectEntry | WorkspaceEntry,
+        suite_id: str,
+        req: PlaygroundJudgeRequest,
+    ) -> dict[str, Any]:
+        suite = await asyncio.to_thread(
+            self._load_playground_suite, project_or_ws, suite_id, req.env
+        )
+        cfg = suite.get("config") or {}
+        judge_cfg = cfg.get("judge") or {}
+        agent_name = str(cfg.get("agent_name") or suite.get("name") or "AI Agent")
+        domain_rubric = str(suite.get("rubric_md") or "")
+        return await eval_runner.judge_conversation_turns(
+            turns=req.turns,
+            agent_name=agent_name,
+            judge_cfg=judge_cfg,
+            domain_rubric=domain_rubric,
+            case_id=(req.case_id or "PLAYGROUND").strip() or "PLAYGROUND",
+        )
+
+    def promote_playground_case(
+        self,
+        project_or_ws: ProjectEntry | WorkspaceEntry,
+        suite_id: str,
+        req: PlaygroundPromoteRequest,
+    ) -> dict[str, Any]:
+        suite = self._load_playground_suite(project_or_ws, suite_id, req.env)
+        cid = (req.case_id or "").strip()
+        if not cid:
+            raise ValueError("Case ID is required.")
+
+        if not req.overwrite:
+            try:
+                self._db.get_case_detail(suite["id"], cid)
+                raise FileExistsError(
+                    f"Eval case '{cid}' already exists in this suite. "
+                    "Choose a different Case ID or enable overwrite."
+                )
+            except KeyError:
+                pass
+
+        if not req.turns:
+            raise ValueError("At least one turn is required to save an eval case.")
+
+        case_turns: list[dict[str, Any]] = []
+        result_turns: list[dict[str, Any]] = []
+        has_any_response = False
+
+        for idx, t in enumerate(req.turns, 1):
+            if not isinstance(t, dict):
+                raise ValueError(f"Turn {idx} must be an object.")
+            q = str(t.get("question") or "").strip()
+            if not q:
+                raise ValueError(f"Case '{cid}' Turn {idx} is missing a question.")
+            exp = merge_expected_fields(t)
+            if not exp:
+                raise ValueError(
+                    f"Case '{cid}' Turn {idx} is missing an Expectation. "
+                    "Enter an expected answer or behavior before saving."
+                )
+            case_turns.append({"question": q, "expected": exp})
+            raw_resp = t.get("raw_response")
+            if isinstance(raw_resp, dict):
+                has_any_response = True
+            rev = t.get("eval_review") or t.get("uat_review") or {"status": "PENDING_REVIEW"}
+            result_turns.append(
+                {
+                    "turn": int(t.get("turn") or idx),
+                    "question": q,
+                    "expected": exp,
+                    "raw_response": raw_resp,
+                    "eval_review": rev,
+                    "uat_review": rev,
+                }
+            )
+
+        self._db.upsert_cases(
+            suite["id"],
+            [
+                {
+                    "id": cid,
+                    "tags": list(req.tags or []),
+                    "turns": case_turns,
+                }
+            ],
+            replace_all=False,
+            validate_expectations=True,
+        )
+
+        if has_any_response or req.eval_review:
+            conv_rev = req.eval_review or eval_runner._aggregate_conversation_review(
+                result_turns,
+                evaluate=any(
+                    str((rt.get("eval_review") or {}).get("status", "")).upper()
+                    in ("PASS", "PARTIAL", "FAIL")
+                    for rt in result_turns
+                ),
+            )
+            self._db.record_case_result(
+                suite_id=suite["id"],
+                case_id=cid,
+                record={
+                    "id": cid,
+                    "eval_review": conv_rev,
+                    "uat_review": conv_rev,
+                    "turns": result_turns,
+                },
+                job_id=None,
+            )
+
+        return {
+            "ok": True,
+            "suite_id": suite["id"],
+            "case": self._db.get_case_detail(suite["id"], cid),
+            "summary": self._db.get_suite_summary(suite["id"]),
+        }
 
     # ------------------------------------------------------------------
     # Multimodal Fixtures (Uploaded Input Files for Eval Cases)

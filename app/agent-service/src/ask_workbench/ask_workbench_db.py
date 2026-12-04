@@ -22,6 +22,33 @@ def slugify_id(text: str, fallback: str = "item") -> str:
     return slug or fallback
 
 
+def merge_expected_fields(
+    item_or_expected: Any = None,
+    expected_answer: Any = None,
+    expected_behavior: Any = None,
+) -> str:
+    """Resolve unified `expected` string from a turn/case dict or explicit fields.
+
+    If a dict is passed and contains an explicit `"expected"` key, that value
+    is authoritative (allowing edits/clears without resurrecting legacy fields).
+    Otherwise legacy `"expected_answer"` and `"expected_behavior"` are joined.
+    """
+    if isinstance(item_or_expected, dict):
+        if "expected" in item_or_expected and item_or_expected["expected"] is not None:
+            return str(item_or_expected["expected"]).strip()
+        ans = str(item_or_expected.get("expected_answer") or "").strip()
+        beh = str(item_or_expected.get("expected_behavior") or "").strip()
+    else:
+        if item_or_expected is not None:
+            return str(item_or_expected).strip()
+        ans = str(expected_answer or "").strip()
+        beh = str(expected_behavior or "").strip()
+
+    if ans and beh:
+        return f"{ans}\n\n{beh}"
+    return ans or beh
+
+
 _MIME_BY_EXT: dict[str, str] = {
     ".png": "image/png",
     ".jpg": "image/jpeg",
@@ -123,10 +150,13 @@ def normalize_turns(raw_item: dict[str, Any]) -> list[dict[str, Any]]:
                 continue
             if not q and atts:
                 q = f"[Attached {', '.join(a['name'] for a in atts)}]"
+            exp = merge_expected_fields(t)
+            has_explicit_exp = "expected" in t and t["expected"] is not None
             turn_obj: dict[str, Any] = {
                 "question": q,
-                "expected_answer": str(t.get("expected_answer") or ""),
-                "expected_behavior": str(t.get("expected_behavior") or ""),
+                "expected": exp,
+                "expected_answer": "" if has_explicit_exp else str(t.get("expected_answer") or ""),
+                "expected_behavior": "" if has_explicit_exp else str(t.get("expected_behavior") or ""),
             }
             if atts:
                 turn_obj["attachments"] = atts
@@ -140,10 +170,13 @@ def normalize_turns(raw_item: dict[str, Any]) -> list[dict[str, Any]]:
     if q or atts:
         if not q and atts:
             q = f"[Attached {', '.join(a['name'] for a in atts)}]"
+        exp = merge_expected_fields(raw_item)
+        has_explicit_exp = "expected" in raw_item and raw_item["expected"] is not None
         turn_obj = {
             "question": q,
-            "expected_answer": str(raw_item.get("expected_answer") or ""),
-            "expected_behavior": str(raw_item.get("expected_behavior") or ""),
+            "expected": exp,
+            "expected_answer": "" if has_explicit_exp else str(raw_item.get("expected_answer") or ""),
+            "expected_behavior": "" if has_explicit_exp else str(raw_item.get("expected_behavior") or ""),
         }
         if atts:
             turn_obj["attachments"] = atts
@@ -151,6 +184,23 @@ def normalize_turns(raw_item: dict[str, Any]) -> list[dict[str, Any]]:
             turn_obj["assertions"] = dict(raw_item["assertions"])
         out.append(turn_obj)
     return out
+
+
+def validate_cases_expectations(cases: list[dict[str, Any]]) -> None:
+    """Validate that every turn in every case has a non-empty unified Expectation."""
+    for idx, item in enumerate(cases, 1):
+        cid = str(item.get("id") or item.get("case_id") or "").strip()
+        if not cid:
+            raise ValueError(f"Case #{idx} is missing a case ID.")
+        turns = normalize_turns(item)
+        if not turns:
+            raise ValueError(f"Case '{cid}' must contain at least one question turn.")
+        for t_idx, t in enumerate(turns, 1):
+            if not merge_expected_fields(t):
+                raise ValueError(
+                    f"Case '{cid}' Turn {t_idx} is missing an Expectation. "
+                    "Enter an expected answer or behavior before saving."
+                )
 
 
 class AskWorkbenchDB:
@@ -828,7 +878,10 @@ class AskWorkbenchDB:
         cases: list[dict[str, Any]],
         *,
         replace_all: bool = False,
+        validate_expectations: bool = False,
     ) -> int:
+        if validate_expectations:
+            validate_cases_expectations(cases)
         now = time.time()
         with self._connect() as conn:
             if not conn.execute("SELECT 1 FROM eval_suites WHERE id = ?", (suite_id,)).fetchone():
@@ -2307,19 +2360,32 @@ class AskWorkbenchDB:
                     res_turns_by_num[tnum] = tr
 
         if not case_turns and res_turns_by_num:
-            return [res_turns_by_num[k] for k in sorted(res_turns_by_num.keys())]
+            out_turns: list[dict[str, Any]] = []
+            for k in sorted(res_turns_by_num.keys()):
+                rt = dict(res_turns_by_num[k])
+                rt.setdefault("expected", merge_expected_fields(rt))
+                out_turns.append(rt)
+            return out_turns
 
         merged: list[dict[str, Any]] = []
         for idx, ct in enumerate(case_turns, 1):
             rt = res_turns_by_num.get(idx) or {}
             rev = rt.get("eval_review") or rt.get("uat_review") or {"status": "PENDING"}
+            exp_ans = ct.get("expected_answer") or rt.get("expected_answer") or ""
+            exp_beh = ct.get("expected_behavior") or rt.get("expected_behavior") or ""
+            unified_exp = (
+                merge_expected_fields(ct)
+                or merge_expected_fields(rt)
+                or merge_expected_fields(None, exp_ans, exp_beh)
+            )
             atts = ct.get("attachments") or rt.get("attachments")
             assertions = ct.get("assertions") or rt.get("assertions")
             item: dict[str, Any] = {
                 "turn": idx,
                 "question": ct.get("question") or rt.get("question") or "",
-                "expected_answer": ct.get("expected_answer") or rt.get("expected_answer") or "",
-                "expected_behavior": ct.get("expected_behavior") or rt.get("expected_behavior") or "",
+                "expected": unified_exp,
+                "expected_answer": exp_ans,
+                "expected_behavior": exp_beh,
                 "raw_response": rt.get("raw_response"),
                 "eval_review": rev,
                 "uat_review": rev,

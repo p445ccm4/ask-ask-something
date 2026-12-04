@@ -286,6 +286,7 @@ export interface EvalReview {
 export interface EvalTurnResult {
   turn: number;
   question: string;
+  expected?: string;
   expected_answer?: string;
   expected_behavior?: string;
   attachments?: EvalAttachment[];
@@ -294,6 +295,7 @@ export interface EvalTurnResult {
     text?: string;
     sources?: string[];
     error?: string;
+    tool_events?: import("@ag-workbench/types").ToolEvent[];
     tool_calls?: EvalToolCall[];
     authors?: string[];
     state_deltas?: Array<Record<string, unknown>>;
@@ -305,6 +307,54 @@ export interface EvalTurnResult {
   };
   eval_review?: EvalReview;
   uat_review?: EvalReview;
+}
+
+export interface PlaygroundTurn {
+  turn: number;
+  question: string;
+  expected: string;
+  expected_answer?: string;
+  expected_behavior?: string;
+  raw_response?: {
+    text?: string;
+    sources?: string[];
+    error?: string;
+    tool_events?: import("@ag-workbench/types").ToolEvent[];
+  };
+  eval_review?: EvalReview;
+  streaming?: boolean;
+  error?: string;
+}
+
+export type PlaygroundChatSseEvent =
+  | { type: "session"; session_id: string; user_id?: string }
+  | { type: "tool_event"; event: import("@ag-workbench/types").ToolEvent }
+  | { type: "sources"; sources: string[] }
+  | { type: "delta"; text: string }
+  | {
+      type: "done";
+      session_id?: string | null;
+      user_id?: string | null;
+      raw_response: {
+        text?: string;
+        sources?: string[];
+        error?: string;
+        tool_events?: import("@ag-workbench/types").ToolEvent[];
+      };
+      error?: string | null;
+    }
+  | { type: "error"; detail: string };
+
+export interface PlaygroundJudgeResponse {
+  eval_review: EvalReview;
+  turns: PlaygroundTurn[];
+}
+
+export interface PlaygroundPromoteResponse {
+  ok: boolean;
+  suite_id: string;
+  case: EvalCaseDetail;
+  summary: EvalSummaryStats;
 }
 
 export type EvalCaseStatus = "PASS" | "PARTIAL" | "FAIL" | "PENDING";

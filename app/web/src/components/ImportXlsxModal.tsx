@@ -377,6 +377,9 @@ export function ImportXlsxModal({
                 </div>
               ))}
             </div>
+            <p className="hint-text text-[11px]">
+              Non-empty Expected Answer, Expected Behavior, Expected Source, and Remarks values automatically merge into each turn&apos;s unified Expectation field.
+            </p>
 
             {/* Sample Row Preview */}
             {activeSheetDetail && activeSheetDetail.sample_rows.length > 0 && (
