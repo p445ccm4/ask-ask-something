@@ -1240,9 +1240,7 @@ export function EvalDashboard({
       const hasSources = Boolean(sources && sources.length > 0);
       const hasMultimodalPreview = Boolean(
         rawResp?.artifacts?.length ||
-          rawResp?.tool_calls?.length ||
           rawResp?.assertion_results?.checks?.length ||
-          rawResp?.state_deltas?.length ||
           rawResp?.verification_receipt
       );
       if (!hasSources && !hasMultimodalPreview) return null;
