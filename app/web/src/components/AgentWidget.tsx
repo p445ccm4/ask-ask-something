@@ -14,6 +14,11 @@ import {
   deriveBrowserIconStatus,
   type BrowserIconStatus,
 } from "@ag-workbench/utils/browserStatusIcon";
+import {
+  AgentWidgetLauncher,
+  WIDGET_STATUS_DOT_CLASS,
+  WIDGET_STATUS_LABEL,
+} from "@/components/AgentWidgetLauncher";
 import type { ProjectSummary } from "@/lib/types";
 
 export type WidgetSize = "compact" | "expanded";
@@ -34,20 +39,6 @@ interface AgentWidgetProps {
     "isChatVisible" | "onClearUnread" | "workspaceId" | "workspaceName"
   >;
 }
-
-const DOT_COLOR_CLASS: Record<BrowserIconStatus, string> = {
-  idle: "bg-bea-emerald",
-  running: "bg-solar-orange animate-pulse",
-  unread: "bg-solar-red",
-  failed: "bg-bea-burgundy",
-};
-
-const STATUS_LABEL: Record<BrowserIconStatus, string> = {
-  idle: "Ready",
-  running: "Running...",
-  unread: "New",
-  failed: "Error",
-};
 
 export function AgentWidget({
   project,
@@ -75,23 +66,21 @@ export function AgentWidget({
   const widgetTitle = `Ask${projectName}`;
 
   return (
-    <div className="fixed right-5 bottom-5 z-40 flex flex-col items-end">
-      {/* Minimized Launcher Pill */}
+    <div
+      className={`fixed bottom-5 z-40 flex flex-col items-end ${
+        isOpen ? "right-5" : "right-0"
+      }`}
+    >
+      {/* Minimized Right-Edge Launcher Tab */}
       {!isOpen && (
-        <button
-          type="button"
+        <AgentWidgetLauncher
+          title={widgetTitle}
+          status={iconStatus}
           onClick={() => {
             onOpen();
             onClearUnread();
           }}
-          title={`${widgetTitle} (${STATUS_LABEL[iconStatus]})`}
-          className="widget-shadow inline-flex cursor-pointer items-center gap-2 rounded-full border border-[var(--bea-border-strong)] bg-bea-card px-4 py-2.5 text-xs font-bold text-bea-text-strong transition hover:-translate-y-0.5 hover:border-solar-red"
-        >
-          <span
-            className={`size-2.5 shrink-0 rounded-full ${DOT_COLOR_CLASS[iconStatus]}`}
-          />
-          <span className="leading-none">{widgetTitle}</span>
-        </button>
+        />
       )}
 
       {/* Always-mounted AgentWorkbench container (hidden via CSS when minimized so drafts/scroll/single icon controller stay alive) */}
@@ -108,8 +97,8 @@ export function AgentWidget({
         <div className="flex items-center justify-between gap-2 border-b border-bea-border bg-bea-surface-subtle px-3.5 py-2">
           <div className="flex min-w-0 items-center gap-2">
             <span
-              className={`size-2.5 shrink-0 rounded-full ${DOT_COLOR_CLASS[iconStatus]}`}
-              title={`Status: ${STATUS_LABEL[iconStatus]}`}
+              className={`size-2.5 shrink-0 rounded-full ${WIDGET_STATUS_DOT_CLASS[iconStatus]}`}
+              title={`Status: ${WIDGET_STATUS_LABEL[iconStatus]}`}
             />
             <span className="truncate text-xs leading-none font-bold text-bea-text-strong">
               {widgetTitle}
