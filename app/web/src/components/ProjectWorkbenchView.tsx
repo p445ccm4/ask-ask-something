@@ -25,6 +25,7 @@ import {
 } from "@ag-workbench/utils/browserStatusIcon";
 import { clearWorkspaceSessionStorage } from "@ag-workbench/utils/workbenchStorage";
 import type { WidgetSize } from "@/components/AgentWidget";
+import { AgentWidgetLauncher } from "@/components/AgentWidgetLauncher";
 import { EvalDashboard } from "@/components/EvalDashboard";
 import { HeaderBar } from "@/components/HeaderBar";
 import type { ProjectConfigSavePayload } from "@/components/ProjectConfigForm";
@@ -85,20 +86,6 @@ const SuiteModal = dynamic(
   () => import("@/components/SuiteModal").then((mod) => mod.SuiteModal),
   { ssr: false }
 );
-
-const LAUNCHER_DOT_CLASS: Record<BrowserIconStatus, string> = {
-  idle: "bg-bea-emerald",
-  running: "bg-solar-orange animate-pulse",
-  unread: "bg-solar-red",
-  failed: "bg-bea-burgundy",
-};
-
-const LAUNCHER_STATUS_LABEL: Record<BrowserIconStatus, string> = {
-  idle: "Ready",
-  running: "Running...",
-  unread: "New",
-  failed: "Error",
-};
 
 const WORKBENCH_API_BASE = apiUrl("/api/workbench");
 const WIDGET_SIZE_STORAGE_KEY = "ag-widget-size";
@@ -1048,28 +1035,19 @@ export function ProjectWorkbenchView({
               }}
             />
           ) : (
-            <div className="fixed right-5 bottom-5 z-40 flex flex-col items-end">
-              <button
-                type="button"
+            <div className="fixed right-0 bottom-5 z-40 flex flex-col items-end">
+              <AgentWidgetLauncher
+                title={`Ask${activeProject.name}`}
+                status={launcherIconStatus}
                 onClick={() => {
                   setWidgetMounted(true);
                   setWidgetOpen(true);
                   wb.markActiveSessionRead();
                 }}
-                onMouseEnter={() => {
+                onPrefetch={() => {
                   void import("@/components/AgentWidget");
                 }}
-                onFocus={() => {
-                  void import("@/components/AgentWidget");
-                }}
-                title={`Ask${activeProject.name} (${LAUNCHER_STATUS_LABEL[launcherIconStatus]})`}
-                className="widget-shadow inline-flex cursor-pointer items-center gap-2 rounded-full border border-[var(--bea-border-strong)] bg-bea-card px-4 py-2.5 text-xs font-bold text-bea-text-strong transition hover:-translate-y-0.5 hover:border-solar-red"
-              >
-                <span
-                  className={`size-2.5 shrink-0 rounded-full ${LAUNCHER_DOT_CLASS[launcherIconStatus]}`}
-                />
-                <span className="leading-none">Ask{activeProject.name}</span>
-              </button>
+              />
             </div>
           )}
 
