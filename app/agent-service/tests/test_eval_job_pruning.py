@@ -106,42 +106,57 @@ async def test_eval_service_does_not_evict_finished_job_with_active_subscriber(
         pinned_job._subscribers.discard(sub_queue)
 
 
-async def test_eval_service_rejects_overlapping_run_and_supports_cancel(
+async def test_eval_service_allows_overlapping_runs_and_supports_cancel(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     svc, proj, suite = _setup_service(tmp_path)
     started = asyncio.Event()
-    release = asyncio.Event()
+    release_second = asyncio.Event()
+    call_count = 0
 
     async def _slow_run_eval_batch(**kwargs: Any) -> list[dict[str, Any]]:
+        nonlocal call_count
+        call_count += 1
+        idx = call_count
         cb = kwargs.get("log_callback")
         if cb:
             cb("running batch...")
         started.set()
-        await release.wait()
+        if idx == 1:
+            await asyncio.Future()
+        else:
+            await release_second.wait()
         return []
 
     monkeypatch.setattr(eval_runner, "run_eval_batch", _slow_run_eval_batch)
 
-    job = await svc.start_run_job(
+    job1 = await svc.start_run_job(
         proj,
         EvalRunRequest(suite_id=suite["id"], env="dev", runs=7),
     )
     await started.wait()
 
-    # Starting a second overlapping run on the same suite must fail fast
-    with pytest.raises(ValueError, match="already running"):
-        await svc.start_run_job(
-            proj,
-            EvalRunRequest(suite_id=suite["id"], env="dev", runs=3),
-        )
+    # Starting a second overlapping run on the same suite is now allowed
+    job2 = await svc.start_run_job(
+        proj,
+        EvalRunRequest(suite_id=suite["id"], env="dev", runs=3),
+    )
+    assert job2.job_id != job1.job_id
+    overview = svc.get_overview(proj, "dev", suite_id=suite["id"])
+    assert {j["job_id"] for j in overview["active_jobs"]} == {job1.job_id, job2.job_id}
 
-    cancel_res = svc.cancel_job(job.job_id)
+    cancel_res = svc.cancel_job(job1.job_id)
     assert cancel_res["ok"] is True
 
-    events = [ev async for ev in svc.stream_job(job.job_id)]
-    done_ev = next(ev for ev in events if ev.get("type") == "done")
-    assert done_ev["status"] == "cancelled"
-    assert job.status == "cancelled"
+    events1 = [ev async for ev in svc.stream_job(job1.job_id)]
+    done_ev1 = next(ev for ev in events1 if ev.get("type") == "done")
+    assert done_ev1["status"] == "cancelled"
+    assert job1.status == "cancelled"
+
+    release_second.set()
+    events2 = [ev async for ev in svc.stream_job(job2.job_id)]
+    done_ev2 = next(ev for ev in events2 if ev.get("type") == "done")
+    assert done_ev2["status"] == "completed"
+    assert job2.status == "completed"
 

@@ -30,6 +30,7 @@ export interface EvalRunSnapshot {
   status: EvalLiveJobStatus;
   runsRequested: number;
   caseIdsFilter: string;
+  triggeredBy: string;
   totalCases: number;
   totalIterations: number;
   completedIterations: number;
@@ -56,6 +57,7 @@ export interface EvalRunStore {
     suiteId: string;
     runsRequested?: number;
     caseIdsFilter?: string;
+    triggeredBy?: string;
     totalCases?: number;
   }) => void;
   seedFromMeta: (meta: EvalJobMeta | null | undefined) => void;
@@ -121,6 +123,7 @@ function emptySnapshot(): EvalRunSnapshot {
     status: "idle" as const,
     runsRequested: 1,
     caseIdsFilter: "",
+    triggeredBy: "",
     totalCases: 0,
     totalIterations: 0,
     completedIterations: 0,
@@ -216,6 +219,7 @@ export function createEvalRunStore(
     suiteId,
     runsRequested = 1,
     caseIdsFilter = "",
+    triggeredBy = "",
     totalCases = 0,
   }) => {
     const runs = Math.max(1, Math.floor(runsRequested || 1));
@@ -225,6 +229,7 @@ export function createEvalRunStore(
       status: "running",
       runsRequested: runs,
       caseIdsFilter,
+      triggeredBy: triggeredBy.trim(),
       totalCases,
       totalIterations: totalCases * runs,
       completedIterations: 0,
@@ -254,6 +259,7 @@ export function createEvalRunStore(
       status: normalizeRunStatus(meta.status),
       runsRequested: Math.max(1, meta.runs_requested || 1),
       caseIdsFilter: meta.case_ids_filter || "",
+      triggeredBy: meta.triggered_by || "",
       totalCases: meta.total_cases || 0,
       totalIterations: meta.total_iterations || 0,
       completedIterations: meta.completed_iterations || 0,
@@ -307,6 +313,7 @@ export function createEvalRunStore(
           status: nextStatus,
           runsRequested: Math.max(1, ev.runs_requested || 1),
           caseIdsFilter: ev.case_ids_filter || "",
+          triggeredBy: ev.triggered_by ?? state.triggeredBy ?? "",
           totalCases: ev.total_cases || 0,
           totalIterations: ev.total_iterations || 0,
           completedIterations: ev.completed_iterations || 0,

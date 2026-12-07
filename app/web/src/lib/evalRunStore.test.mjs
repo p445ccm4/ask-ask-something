@@ -249,3 +249,62 @@ test("createEvalRunStore prioritizes multi-run active stage per case", () => {
   assert.equal(prog.run_index, 2);
   store.dispose();
 });
+
+test("createEvalRunStore tracks triggeredBy across setStarting, seedFromMeta, and SSE snapshot", () => {
+  const store = createEvalRunStore({ flushMs: 0 });
+  assert.equal(store.getSnapshot().triggeredBy, "");
+
+  store.setStarting({
+    jobId: "eval_1",
+    suiteId: "suite_a",
+    triggeredBy: "alice",
+  });
+  assert.equal(store.getSnapshot().triggeredBy, "alice");
+
+  store.applyEvent({
+    type: "snapshot",
+    job_id: "eval_1",
+    suite_id: "suite_a",
+    status: "running",
+    runs_requested: 1,
+    case_ids_filter: "",
+    triggered_by: "alice",
+    total_cases: 1,
+    total_iterations: 1,
+    completed_iterations: 0,
+    started_at: 1000,
+    finished_at: null,
+    summary: {
+      total_cases: 1,
+      evaluated_cases: 0,
+      pass_count: 0,
+      partial_count: 0,
+      fail_count: 0,
+      total_score: 0,
+      score_pct: 0,
+      failing_ids: [],
+    },
+    active_cases: [],
+    live_turns: [],
+    case_results: [],
+  });
+  assert.equal(store.getSnapshot().triggeredBy, "alice");
+
+  store.seedFromMeta({
+    job_id: "eval_2",
+    suite_id: "suite_a",
+    status: "running",
+    runs_requested: 1,
+    case_ids_filter: "TC_1",
+    triggered_by: "bob",
+    total_cases: 1,
+    total_iterations: 1,
+    completed_iterations: 0,
+    started_at: 2000,
+    finished_at: null,
+    active_cases_count: 1,
+  });
+  assert.equal(store.getSnapshot().jobId, "eval_2");
+  assert.equal(store.getSnapshot().triggeredBy, "bob");
+  store.dispose();
+});
