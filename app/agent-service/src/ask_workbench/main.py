@@ -967,6 +967,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "suite_id": job.suite_id,
                 "env": job.env,
                 "runs_requested": job.runs_requested,
+                "triggered_by": job.triggered_by,
                 "command": job.command,
             }
         except KeyError as exc:

@@ -246,13 +246,18 @@ export function ProjectWorkbenchView({
   const [importXlsxOpen, setImportXlsxOpen] = useState(false);
 
   const [evalRunning, setEvalRunning] = useState(false);
+  const [startingRun, setStartingRun] = useState(false);
   const [activeJobId, setActiveJobId] = useState<string | null>(null);
   const streamingJobIdRef = useRef<string | null>(null);
+  const streamAbortRef = useRef<AbortController | null>(null);
+  const pendingNavJobIdRef = useRef<string>("");
   const [evalLogStore] = useState(() => createEvalLogStore());
   const [evalRunStore] = useState(() => createEvalRunStore());
 
   useEffect(() => {
     return () => {
+      streamAbortRef.current?.abort();
+      streamAbortRef.current = null;
       evalLogStore.dispose();
       evalRunStore.dispose();
     };
@@ -346,8 +351,12 @@ export function ProjectWorkbenchView({
           const data = (await res.json()) as EvalOverview;
           setOverview(data);
           setOverviewSuiteId(data.active_suite?.id || "");
-          if (data.active_job) {
-            evalRunStore.seedFromMeta(data.active_job);
+          const targetJobId = (jobId ?? selectedJobIdRef.current ?? "").trim();
+          const matchedActiveJob = targetJobId
+            ? (data.active_jobs || []).find((j) => j.job_id === targetJobId)
+            : undefined;
+          if (matchedActiveJob) {
+            evalRunStore.seedFromMeta(matchedActiveJob);
           }
           setOverviewVersion((v) => v + 1);
         }
@@ -391,6 +400,12 @@ export function ProjectWorkbenchView({
 
   useEffect(() => {
     if (!activeProject) return;
+    streamAbortRef.current?.abort();
+    streamAbortRef.current = null;
+    streamingJobIdRef.current = null;
+    pendingNavJobIdRef.current = "";
+    setActiveJobId(null);
+    setEvalRunning(false);
     evalLogStore.reset();
     evalRunStore.reset();
     setOverviewSuiteId("");
@@ -505,6 +520,12 @@ export function ProjectWorkbenchView({
       opts?: { resetLogs?: boolean }
     ) => {
       if (!jobId || streamingJobIdRef.current === jobId) return;
+      if (streamAbortRef.current) {
+        streamAbortRef.current.abort();
+        streamAbortRef.current = null;
+      }
+      const controller = new AbortController();
+      streamAbortRef.current = controller;
       streamingJobIdRef.current = jobId;
       setActiveJobId(jobId);
       setEvalRunning(true);
@@ -515,7 +536,8 @@ export function ProjectWorkbenchView({
       }
       try {
         const streamRes = await fetch(
-          apiUrl(`/api/eval/jobs/${encodeURIComponent(jobId)}/stream`)
+          apiUrl(`/api/eval/jobs/${encodeURIComponent(jobId)}/stream`),
+          { signal: controller.signal }
         );
         if (!streamRes.body) return;
         const reader = streamRes.body.getReader();
@@ -551,28 +573,14 @@ export function ProjectWorkbenchView({
                   body: `${activeProject?.name || projId} (${env.toUpperCase()}) · ${ev.status} (exit=${ev.exit_code})`,
                   tag: `eval:${projId}:${env}`,
                 });
-                const viewingOtherArchive = Boolean(
-                  selectedJobIdRef.current && selectedJobIdRef.current !== jobId
+                const currentSelectedJob = selectedJobIdRef.current;
+                // Scenario B: stay on ?job=<jobId> when finished so the user inspects that run's results.
+                await loadOverview(
+                  projId,
+                  env,
+                  chosenSuiteId,
+                  currentSelectedJob || ""
                 );
-                if (!viewingOtherArchive) {
-                  if (selectedJobIdRef.current === jobId) {
-                    router.replace(
-                      getProjectHref(projId, {
-                        env,
-                        suiteId: chosenSuiteId || undefined,
-                      }),
-                      { scroll: false }
-                    );
-                  }
-                  await loadOverview(projId, env, chosenSuiteId, "");
-                } else {
-                  await loadOverview(
-                    projId,
-                    env,
-                    chosenSuiteId,
-                    selectedJobIdRef.current
-                  );
-                }
                 await reloadProjects();
               }
             } catch {
@@ -580,14 +588,24 @@ export function ProjectWorkbenchView({
             }
           }
         }
+      } catch (err) {
+        if (
+          controller.signal.aborted ||
+          (err instanceof DOMException && err.name === "AbortError")
+        ) {
+          return;
+        }
       } finally {
         evalLogStore.flush();
         evalRunStore.flush();
-        if (streamingJobIdRef.current === jobId) {
-          streamingJobIdRef.current = null;
+        if (streamAbortRef.current === controller) {
+          streamAbortRef.current = null;
+          if (streamingJobIdRef.current === jobId) {
+            streamingJobIdRef.current = null;
+          }
+          setActiveJobId(null);
+          setEvalRunning(false);
         }
-        setActiveJobId(null);
-        setEvalRunning(false);
       }
     },
     [
@@ -596,34 +614,74 @@ export function ProjectWorkbenchView({
       evalRunStore,
       loadOverview,
       reloadProjects,
-      router,
       wb,
     ]
   );
 
-  // Reconnect automatically if overview reports an active running job for this suite
+  // URL-driven SSE attach & cleanup: join live stream only when ?job=<id> matches a running job in overview.active_jobs
   useEffect(() => {
-    const liveJob = overview?.active_job_id;
+    if (pendingNavJobIdRef.current) {
+      if (selectedJobId === pendingNavJobIdRef.current) {
+        pendingNavJobIdRef.current = "";
+      } else {
+        return;
+      }
+    }
+
+    const currentStoreJobId = evalRunStore.getSnapshot().jobId;
+    if (!selectedJobId) {
+      if (streamingJobIdRef.current || currentStoreJobId) {
+        streamAbortRef.current?.abort();
+        streamAbortRef.current = null;
+        streamingJobIdRef.current = null;
+        setActiveJobId(null);
+        setEvalRunning(false);
+        evalRunStore.reset();
+        evalLogStore.reset();
+      }
+      return;
+    }
+
     if (
-      liveJob &&
-      activeProjectId &&
-      streamingJobIdRef.current !== liveJob &&
-      overview?.active_suite?.id
+      (streamingJobIdRef.current && streamingJobIdRef.current !== selectedJobId) ||
+      (currentStoreJobId && currentStoreJobId !== selectedJobId)
     ) {
+      streamAbortRef.current?.abort();
+      streamAbortRef.current = null;
+      streamingJobIdRef.current = null;
+      setActiveJobId(null);
+      setEvalRunning(false);
+      evalRunStore.reset();
+      evalLogStore.reset();
+    }
+
+    const matchedLiveJob = (overview?.active_jobs || []).find(
+      (j) => j.job_id === selectedJobId && j.status === "running"
+    );
+    if (
+      matchedLiveJob &&
+      activeProjectId &&
+      streamingJobIdRef.current !== selectedJobId
+    ) {
+      evalRunStore.seedFromMeta(matchedLiveJob);
       void attachToJobStream(
-        liveJob,
+        selectedJobId,
         activeProjectId,
         activeEnv,
-        overview.active_suite.id,
+        matchedLiveJob.suite_id || overview?.active_suite?.id || activeSuiteId,
         { resetLogs: true }
       );
     }
   }, [
-    overview?.active_job_id,
+    selectedJobId,
+    overview?.active_jobs,
     overview?.active_suite?.id,
     activeProjectId,
     activeEnv,
+    activeSuiteId,
     attachToJobStream,
+    evalRunStore,
+    evalLogStore,
   ]);
 
   const handleCancelEvalRun = useCallback(
@@ -636,15 +694,24 @@ export function ProjectWorkbenchView({
           { method: "POST" }
         );
         if (res.ok) {
-          evalLogStore.pushImmediate(
-            `Cancellation requested for ${targetId}...`
-          );
+          if (targetId === streamingJobIdRef.current) {
+            evalLogStore.pushImmediate(
+              `Cancellation requested for ${targetId}...`
+            );
+          } else if (activeProjectIdRef.current) {
+            void loadOverview(
+              activeProjectIdRef.current,
+              activeEnvRef.current,
+              activeSuiteIdRef.current,
+              selectedJobIdRef.current
+            );
+          }
         }
       } catch {
         // ignore network error; stream closes when stopped
       }
     },
-    [activeJobId, evalLogStore]
+    [activeJobId, evalLogStore, loadOverview]
   );
 
   const handleStartEvalRun = async (req: {
@@ -652,8 +719,10 @@ export function ProjectWorkbenchView({
     case_ids?: string;
     turn?: number;
     runs?: number;
+    source_job_id?: string;
+    triggered_by?: string;
   }) => {
-    if (!activeProjectId) return;
+    if (!activeProjectId || startingRun) return;
     const chosenSuiteId = req.suite_id || activeSuiteId;
     const filterList = req.case_ids
       ? req.case_ids
@@ -664,26 +733,7 @@ export function ProjectWorkbenchView({
     const estimatedCases =
       filterList.length > 0 ? filterList.length : overview?.questions_count || 0;
 
-    if (selectedJobIdRef.current) {
-      router.replace(
-        getProjectHref(activeProjectId, {
-          env: activeEnv,
-          suiteId: chosenSuiteId || undefined,
-        }),
-        { scroll: false }
-      );
-    }
-
-    setEvalRunning(true);
-    evalRunStore.setStarting({
-      suiteId: chosenSuiteId,
-      runsRequested: req.runs ?? 1,
-      caseIdsFilter: req.case_ids || "",
-      totalCases: estimatedCases,
-    });
-    evalLogStore.reset([
-      `Starting Eval runner on ${activeProject?.name || activeProjectId} (${activeEnv.toUpperCase()})...`,
-    ]);
+    setStartingRun(true);
     try {
       const res = await fetch(
         apiUrl(`/api/projects/${encodeURIComponent(activeProjectId)}/eval/run`),
@@ -696,6 +746,8 @@ export function ProjectWorkbenchView({
             case_ids: req.case_ids || "",
             turn: req.turn,
             runs: req.runs ?? 1,
+            source_job_id: req.source_job_id || undefined,
+            triggered_by: req.triggered_by?.trim() || undefined,
           }),
         }
       );
@@ -714,20 +766,42 @@ export function ProjectWorkbenchView({
           body: `${activeProject?.name || activeProjectId} (${activeEnv.toUpperCase()}) · ${errDetail}`,
           tag: `eval:${activeProjectId}:${activeEnv}`,
         });
-        setEvalRunning(false);
         return;
       }
 
+      const newJobId = String(data.job_id || "").trim();
+      if (!newJobId) return;
+
+      streamAbortRef.current?.abort();
+      streamAbortRef.current = null;
+      streamingJobIdRef.current = null;
+      pendingNavJobIdRef.current = newJobId;
+      selectedJobIdRef.current = newJobId;
+
       evalRunStore.setStarting({
-        jobId: data.job_id,
+        jobId: newJobId,
         suiteId: chosenSuiteId,
         runsRequested: req.runs ?? 1,
         caseIdsFilter: req.case_ids || "",
+        triggeredBy: data.triggered_by || req.triggered_by || "",
         totalCases: estimatedCases,
       });
+      evalLogStore.reset([
+        `Starting Eval job ${newJobId} on ${activeProject?.name || activeProjectId} (${activeEnv.toUpperCase()})...`,
+      ]);
+
+      router.replace(
+        getProjectHref(activeProjectId, {
+          env: activeEnv,
+          suiteId: chosenSuiteId || undefined,
+          jobId: newJobId,
+        }),
+        { scroll: false }
+      );
+      setStartingRun(false);
 
       await attachToJobStream(
-        data.job_id,
+        newJobId,
         activeProjectId,
         activeEnv,
         chosenSuiteId
@@ -735,8 +809,8 @@ export function ProjectWorkbenchView({
     } catch {
       evalLogStore.flush();
       evalRunStore.flush();
-      setEvalRunning(false);
-      setActiveJobId(null);
+    } finally {
+      setStartingRun(false);
     }
   };
 
@@ -918,7 +992,9 @@ export function ProjectWorkbenchView({
             evalLogStore={evalLogStore}
             evalRunStore={evalRunStore}
             isEvalRunning={evalRunning}
+            isStartingRun={startingRun}
             onSelectSuite={(sid) => {
+              pendingNavJobIdRef.current = "";
               router.replace(
                 getProjectHref(activeProject.id, {
                   env: activeEnv,
@@ -928,6 +1004,7 @@ export function ProjectWorkbenchView({
               );
             }}
             onSelectJobId={(jid) => {
+              pendingNavJobIdRef.current = "";
               router.replace(
                 getProjectHref(activeProject.id, {
                   env: activeEnv,

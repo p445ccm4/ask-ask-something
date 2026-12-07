@@ -512,6 +512,7 @@ export interface EvalRunRecord {
   case_ids_filter?: string;
   pinned?: boolean;
   git_sha?: string;
+  triggered_by?: string;
   started_at: number;
   finished_at: number | null;
 }
@@ -545,6 +546,7 @@ export interface EvalJobMeta {
   status: string;
   runs_requested: number;
   case_ids_filter: string;
+  triggered_by?: string;
   total_cases: number;
   total_iterations: number;
   completed_iterations: number;
@@ -561,8 +563,7 @@ export interface EvalOverview {
   suites: EvalSuiteSummary[];
   active_suite: EvalActiveSuiteMeta | null;
   selected_job_id?: string | null;
-  active_job_id?: string | null;
-  active_job?: EvalJobMeta | null;
+  active_jobs?: EvalJobMeta[];
   has_config: boolean;
   has_questions: boolean;
   has_results: boolean;
@@ -662,6 +663,7 @@ export type EvalJobSseEvent =
       status: string;
       runs_requested: number;
       case_ids_filter: string;
+      triggered_by?: string;
       total_cases: number;
       total_iterations: number;
       completed_iterations: number;

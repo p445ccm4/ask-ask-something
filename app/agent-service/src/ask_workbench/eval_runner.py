@@ -2765,6 +2765,7 @@ async def run_eval_batch(
     domain_rubric: str = "",
     target_turn: int | None = None,
     from_results: Path | None = None,
+    source_job_id: str | None = None,
     adapter: Any = None,
     runs: int = 1,
     db: AskWorkbenchDB | None = None,
@@ -2797,7 +2798,9 @@ async def run_eval_batch(
     auto_created_run = False
     if resolved_db and suite_id:
         _, _, _, questions_data, db_cached = await asyncio.to_thread(
-            resolved_db.load_runner_inputs, suite_id
+            resolved_db.load_runner_inputs,
+            suite_id,
+            source_job_id=source_job_id,
         )
         # Only snapshot pre-run turns for explicit --turn N replay
         cached_turns_by_id = db_cached if (target_turn is not None and target_turn > 1) else {}
@@ -2944,7 +2947,12 @@ async def run_eval_batch(
                 replayed_turn_indices: set[int] = set()
                 cached_map = cached_turns_by_id.get(q_id, {})
 
-                adk_user_id = str(req_cfg.get("user_id") or f"ask-eval-{q_id}-r{run_idx}")
+                default_adk_user = (
+                    f"ask-eval-{job_id}-{q_id}-r{run_idx}"
+                    if job_id
+                    else f"ask-eval-{q_id}-r{run_idx}"
+                )
+                adk_user_id = str(req_cfg.get("user_id") or default_adk_user)
                 adk_session_id: str | None = None
                 session_error: str | None = None
                 sess_summary: dict[str, Any] = {}
@@ -3287,6 +3295,7 @@ async def run_eval_batch(
                             record=record,
                             job_id=job_id,
                             run_index=run_idx,
+                            preserve_evaluated_latest=not evaluate,
                         )
                     elif output_path:
                         run_ordered = [
@@ -3463,6 +3472,7 @@ def main() -> None:
     parser.add_argument("--id", type=str, default=None, help="Comma-separated case IDs to run (e.g. Q1,E003)")
     parser.add_argument("--turn", type=int, default=None, help="Run only up to turn N, replaying earlier turns from DB or --from-results")
     parser.add_argument("--from-results", type=Path, default=None, help="Prior results JSON for --turn replay")
+    parser.add_argument("--source-job-id", type=str, default=None, help="Prior job_id in DB to replay earlier turns from")
     parser.add_argument("--limit", type=int, default=None, help="Run only the first N test cases")
     parser.add_argument("--concurrency", "-c", type=int, default=None, help=f"Parallel workers (default: {DEFAULT_CONCURRENCY})")
     parser.add_argument("--project-id", type=str, default=None, help="GCP Project ID for Vertex AI judge")
@@ -3509,6 +3519,7 @@ def main() -> None:
             domain_rubric=domain_rubric,
             target_turn=args.turn,
             from_results=args.from_results,
+            source_job_id=args.source_job_id,
             adapter=adapter,
             runs=max(1, args.runs),
             db_path=args.db,
