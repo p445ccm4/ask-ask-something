@@ -278,6 +278,7 @@ export interface EvalTurnResult {
     verification_receipt?: Record<string, unknown>;
   };
   eval_review?: EvalReview;
+  expectation_edited?: boolean;
   streaming?: boolean;
 }
 
@@ -342,6 +343,9 @@ export interface EvalCaseSummary {
   score: number | null;
   notes: string;
   updated_at: number | null;
+  case_updated_at?: number | null;
+  eval_updated_at?: number | null;
+  has_edited_expectations?: boolean;
   job_id: string | null;
   runs_count?: number;
   run_pass_count?: number;
@@ -375,6 +379,9 @@ export interface EvalCaseDetail {
   turns: EvalTurnResult[];
   job_id: string | null;
   updated_at: number | null;
+  case_updated_at?: number | null;
+  eval_updated_at?: number | null;
+  has_edited_expectations?: boolean;
   runs_count?: number;
   run_pass_count?: number;
   run_partial_count?: number;
@@ -519,6 +526,7 @@ export interface EvalRunRecord {
 
 export interface EvalRunCompareCaseDiff {
   case_id: string;
+  first_question?: string;
   base_status: string;
   target_status: string;
   base_score: number | null;
@@ -528,6 +536,10 @@ export interface EvalRunCompareCaseDiff {
   target_runs: number;
   base_pass_count: number;
   target_pass_count: number;
+  base_run_statuses?: string[];
+  target_run_statuses?: string[];
+  base_notes?: string;
+  target_notes?: string;
 }
 
 export interface EvalRunCompareResult {
@@ -537,7 +549,11 @@ export interface EvalRunCompareResult {
   score_delta_pct: number;
   regressions: EvalRunCompareCaseDiff[];
   improvements: EvalRunCompareCaseDiff[];
+  only_in_base?: EvalRunCompareCaseDiff[];
+  only_in_target?: EvalRunCompareCaseDiff[];
   unchanged_count: number;
+  common_cases_count?: number;
+  scope_mismatch?: boolean;
 }
 
 export interface EvalJobMeta {

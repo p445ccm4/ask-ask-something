@@ -486,6 +486,20 @@ class EvalService:
     ) -> dict[str, Any]:
         proj = _as_project(project_or_ws)
         target_env = self._resolve_env(proj, env)
+        resolved_cfg = config
+        resolved_rubric = rubric_md
+        if not suite_id:
+            fallback_suite = self._db.get_default_or_first_suite(proj.id, target_env)
+            if fallback_suite:
+                fb_cfg = fallback_suite.get("config") or {}
+                if resolved_cfg is None:
+                    resolved_cfg = dict(fb_cfg)
+                elif not str(resolved_cfg.get("endpoint") or "").strip() and fb_cfg:
+                    merged_cfg = dict(fb_cfg)
+                    merged_cfg.update({k: v for k, v in resolved_cfg.items() if v not in (None, "")})
+                    resolved_cfg = merged_cfg
+                if (resolved_rubric is None or not resolved_rubric.strip()) and fallback_suite.get("rubric_md"):
+                    resolved_rubric = fallback_suite.get("rubric_md")
         return self._db.upsert_suite(
             proj.id,
             target_env,
@@ -493,8 +507,8 @@ class EvalService:
             suite_id=suite_id,
             slug=slug,
             description=description,
-            config=config,
-            rubric_md=rubric_md,
+            config=resolved_cfg,
+            rubric_md=resolved_rubric,
             excel_mapping=excel_mapping,
             is_default=is_default,
         )

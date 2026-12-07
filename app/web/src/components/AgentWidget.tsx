@@ -63,7 +63,7 @@ export function AgentWidget({
   }, [conversations, activeConversationId, sessionStates, workbenchProps.streaming]);
 
   const projectName = project?.name || "Project";
-  const widgetTitle = `Ask${projectName}`;
+  const widgetTitle = `AI Assistant · ${projectName}`;
 
   return (
     <div
@@ -74,7 +74,8 @@ export function AgentWidget({
       {/* Minimized Right-Edge Launcher Tab */}
       {!isOpen && (
         <AgentWidgetLauncher
-          title={widgetTitle}
+          title="AI Assistant"
+          tooltipTitle={widgetTitle}
           status={iconStatus}
           onClick={() => {
             onOpen();
@@ -122,9 +123,9 @@ export function AgentWidget({
               className="btn btn-sm btn-icon btn-ghost"
             >
               {widgetSize === "expanded" ? (
-                <Minimize2 className="size-3.5 shrink-0" />
+                <Minimize2 className="size-3.5 shrink-0" aria-hidden="true" />
               ) : (
-                <Maximize2 className="size-3.5 shrink-0" />
+                <Maximize2 className="size-3.5 shrink-0" aria-hidden="true" />
               )}
             </button>
             <button
@@ -134,7 +135,7 @@ export function AgentWidget({
               aria-label="Minimize widget"
               className="btn btn-sm btn-icon btn-ghost"
             >
-              <Minus className="size-3.5 shrink-0" />
+              <Minus className="size-3.5 shrink-0" aria-hidden="true" />
             </button>
           </div>
         </div>

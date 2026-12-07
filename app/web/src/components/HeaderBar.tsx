@@ -330,7 +330,7 @@ export function HeaderBar({
               <button
                 type="button"
                 onClick={onOpenConfig}
-                title="Configure project name, eval suite settings, repo paths, and endpoints"
+                title="Configure project name, test set settings, repo paths, and endpoints"
                 aria-label="Configure project"
                 className="btn btn-sm btn-icon btn-secondary"
               >

@@ -195,21 +195,24 @@ export function ImportXlsxModal({
       <form
         role="dialog"
         aria-modal="true"
-        aria-label={`Import Excel Eval Suite (${env.toUpperCase()})`}
+        aria-label={`Import Excel Test Set (${env.toUpperCase()})`}
         onClick={(e) => e.stopPropagation()}
         onSubmit={handleImport}
         className="modal-panel flex max-h-[92vh] max-w-3xl flex-col gap-3.5 overflow-y-auto p-6"
       >
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-2.5">
-            <FileSpreadsheet className="size-5 shrink-0 text-bea-emerald" />
+            <FileSpreadsheet
+              className="size-5 shrink-0 text-bea-emerald"
+              aria-hidden="true"
+            />
             <div>
               <h3 className="text-section-title leading-tight">
-                Import Excel (.xlsx) Eval Suite ({env.toUpperCase()})
+                Import Excel (.xlsx) Test Set ({env.toUpperCase()})
               </h3>
               <p className="hint-text">
                 Inspects columns, stores the template securely in workbench data,
-                and imports cases into SQLite DB.
+                and imports test cases into SQLite DB.
               </p>
             </div>
           </div>
@@ -217,23 +220,33 @@ export function ImportXlsxModal({
             type="button"
             onClick={onClose}
             disabled={importing}
+            title="Close modal"
             aria-label="Close modal"
             className="btn btn-sm btn-icon btn-ghost"
           >
-            <X className="size-4 shrink-0" />
+            <X className="size-4 shrink-0" aria-hidden="true" />
           </button>
         </div>
 
         {error && (
-          <div className="alert alert-danger text-xs">
-            <AlertTriangle className="mt-0.5 size-4 shrink-0" />
-            <span>{error}</span>
+          <div className="alert alert-danger items-start gap-3 text-xs">
+            <AlertTriangle className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
+            <span className="min-w-0 flex-1">{error}</span>
+            <button
+              type="button"
+              onClick={() => setError(null)}
+              title="Dismiss error"
+              aria-label="Dismiss error"
+              className="btn btn-sm btn-icon btn-ghost shrink-0"
+            >
+              <X className="size-3.5 shrink-0" aria-hidden="true" />
+            </button>
           </div>
         )}
 
         {/* File Picker */}
         <label className="flex cursor-pointer flex-col items-center justify-center gap-1.5 rounded-xl border-2 border-dashed border-bea-border bg-bea-canvas/55 px-4 py-5 text-center transition hover:border-solar-red">
-          <Upload className="size-5 shrink-0 text-solar-red" />
+          <Upload className="size-5 shrink-0 text-solar-red" aria-hidden="true" />
           <div className="text-xs font-bold text-bea-text-strong">
             {file ? file.name : "Choose an .xlsx workbook to inspect"}
           </div>
@@ -252,7 +265,7 @@ export function ImportXlsxModal({
 
         {inspectData && (
           <>
-            {/* Target Suite & Sheet Options */}
+            {/* Target Test Set & Sheet Options */}
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
               <div>
                 <label className="mb-1 block text-xs font-semibold text-bea-text-strong">
@@ -265,16 +278,16 @@ export function ImportXlsxModal({
                   }
                   className="select select-sm"
                 >
-                  <option value="new">Create New Eval Suite</option>
+                  <option value="new">Create New Test Set</option>
                   {activeSuiteId && (
-                    <option value="active">Update Active Suite</option>
+                    <option value="active">Update Active Test Set</option>
                   )}
                 </select>
               </div>
               {targetSuiteMode === "new" && (
                 <div>
                   <label className="mb-1 block text-xs font-semibold text-bea-text-strong">
-                    New Suite Name
+                    New Test Set Name
                   </label>
                   <input
                     type="text"
@@ -338,7 +351,7 @@ export function ImportXlsxModal({
                       onChange={(e) => setReplaceAll(e.target.checked)}
                       className="checkbox"
                     />
-                    Replace existing suite cases
+                    Replace existing test cases
                   </label>
                 </div>
               </div>
@@ -378,7 +391,7 @@ export function ImportXlsxModal({
               ))}
             </div>
             <p className="hint-text text-[11px]">
-              Non-empty Expected Answer, Expected Behavior, Expected Source, and Remarks values automatically merge into each turn&apos;s unified Expectation field.
+              Non-empty Expected Answer, Expected Behavior, Expected Source, and Remarks values automatically merge into each turn&apos;s Expected Answer field.
             </p>
 
             {/* Sample Row Preview */}
@@ -436,7 +449,7 @@ export function ImportXlsxModal({
           >
             <Upload className="size-3.5 shrink-0" aria-hidden="true" />
             <span>
-              {importing ? "Importing to SQLite..." : "Import Eval Cases"}
+              {importing ? "Importing..." : "Import Test Cases"}
             </span>
           </button>
         </div>

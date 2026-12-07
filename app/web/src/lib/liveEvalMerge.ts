@@ -194,6 +194,7 @@ export function mergeLiveCases(
         stddev_score: cs.stddev_score,
         is_flaky: cs.is_flaky,
         updated_at: cs.updated_at ?? c.updated_at,
+        has_edited_expectations: false,
         liveProgress: liveProgress ?? null,
       };
     }
@@ -215,6 +216,7 @@ export function mergeLiveCases(
         mean_score: null,
         stddev_score: 0,
         is_flaky: false,
+        has_edited_expectations: false,
         liveProgress: liveProgress ?? null,
       };
     }
@@ -273,6 +275,7 @@ function mergeTurnsWithLiveMap(
       eval_review:
         lt.eval_review ??
         bt.eval_review ?? { status: "PENDING", score: 0, notes: "" },
+      expectation_edited: false,
       streaming: Boolean(lt.streaming),
     });
   });
@@ -302,6 +305,7 @@ function mergeTurnsWithLiveMap(
         score: 0,
         notes: "",
       },
+      expectation_edited: false,
       streaming: Boolean(lt.streaming),
     });
   }
@@ -410,6 +414,7 @@ export function mergeLiveCaseDetail(
   return {
     ...detail,
     job_id: liveSnapshot.jobId ?? detail.job_id,
+    has_edited_expectations: nextSummary ? false : detail.has_edited_expectations,
     eval_review: nextSummary
       ? {
           status: nextSummary.status,

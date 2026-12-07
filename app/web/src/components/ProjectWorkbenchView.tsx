@@ -31,7 +31,6 @@ import { HeaderBar } from "@/components/HeaderBar";
 import type { ProjectConfigSavePayload } from "@/components/ProjectConfigForm";
 import { useProjects } from "@/components/ProjectsProvider";
 import { apiUrl } from "@/lib/basePath";
-import { createEvalLogStore } from "@/lib/evalLogStore";
 import { createEvalRunStore } from "@/lib/evalRunStore";
 import {
   EVAL_MENTION_PREFIXES,
@@ -251,17 +250,15 @@ export function ProjectWorkbenchView({
   const streamingJobIdRef = useRef<string | null>(null);
   const streamAbortRef = useRef<AbortController | null>(null);
   const pendingNavJobIdRef = useRef<string>("");
-  const [evalLogStore] = useState(() => createEvalLogStore());
   const [evalRunStore] = useState(() => createEvalRunStore());
 
   useEffect(() => {
     return () => {
       streamAbortRef.current?.abort();
       streamAbortRef.current = null;
-      evalLogStore.dispose();
       evalRunStore.dispose();
     };
-  }, [evalLogStore, evalRunStore]);
+  }, [evalRunStore]);
 
   const [widgetOpen, setWidgetOpen] = useState(false);
   const [widgetMounted, setWidgetMounted] = useState(false);
@@ -406,10 +403,9 @@ export function ProjectWorkbenchView({
     pendingNavJobIdRef.current = "";
     setActiveJobId(null);
     setEvalRunning(false);
-    evalLogStore.reset();
     evalRunStore.reset();
     setOverviewSuiteId("");
-  }, [activeProject?.id, activeEnv, evalLogStore, evalRunStore]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [activeProject?.id, activeEnv, evalRunStore]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
     if (!activeProject) return;
@@ -516,8 +512,7 @@ export function ProjectWorkbenchView({
       jobId: string,
       projId: string,
       env: EnvName,
-      chosenSuiteId: string,
-      opts?: { resetLogs?: boolean }
+      chosenSuiteId: string
     ) => {
       if (!jobId || streamingJobIdRef.current === jobId) return;
       if (streamAbortRef.current) {
@@ -529,11 +524,6 @@ export function ProjectWorkbenchView({
       streamingJobIdRef.current = jobId;
       setActiveJobId(jobId);
       setEvalRunning(true);
-      if (opts?.resetLogs) {
-        evalLogStore.reset([
-          `Attached to Eval job ${jobId} on ${activeProject?.name || projId} (${env.toUpperCase()})...`,
-        ]);
-      }
       try {
         const streamRes = await fetch(
           apiUrl(`/api/eval/jobs/${encodeURIComponent(jobId)}/stream`),
@@ -557,19 +547,10 @@ export function ProjectWorkbenchView({
             try {
               const ev = JSON.parse(line.slice(5).trim()) as EvalJobSseEvent;
               evalRunStore.applyEvent(ev);
-              if (ev.type === "log") {
-                evalLogStore.push(String(ev.line ?? ""));
-              } else if (ev.type === "error") {
-                const errMsg =
-                  ev.detail || ev.message || ev.line || "Eval stream error";
-                evalLogStore.pushImmediate(`ERROR: ${String(errMsg)}`);
-              } else if (ev.type === "done") {
-                evalLogStore.pushImmediate(
-                  `Finished (${ev.status}, exit=${ev.exit_code}).`
-                );
+              if (ev.type === "done") {
                 wb.notify({
                   title:
-                    ev.exit_code === 0 ? "Eval run passed" : "Eval run finished",
+                    ev.exit_code === 0 ? "Test run passed" : "Test run finished",
                   body: `${activeProject?.name || projId} (${env.toUpperCase()}) · ${ev.status} (exit=${ev.exit_code})`,
                   tag: `eval:${projId}:${env}`,
                 });
@@ -596,7 +577,6 @@ export function ProjectWorkbenchView({
           return;
         }
       } finally {
-        evalLogStore.flush();
         evalRunStore.flush();
         if (streamAbortRef.current === controller) {
           streamAbortRef.current = null;
@@ -610,7 +590,6 @@ export function ProjectWorkbenchView({
     },
     [
       activeProject?.name,
-      evalLogStore,
       evalRunStore,
       loadOverview,
       reloadProjects,
@@ -637,7 +616,6 @@ export function ProjectWorkbenchView({
         setActiveJobId(null);
         setEvalRunning(false);
         evalRunStore.reset();
-        evalLogStore.reset();
       }
       return;
     }
@@ -652,7 +630,6 @@ export function ProjectWorkbenchView({
       setActiveJobId(null);
       setEvalRunning(false);
       evalRunStore.reset();
-      evalLogStore.reset();
     }
 
     const matchedLiveJob = (overview?.active_jobs || []).find(
@@ -668,8 +645,7 @@ export function ProjectWorkbenchView({
         selectedJobId,
         activeProjectId,
         activeEnv,
-        matchedLiveJob.suite_id || overview?.active_suite?.id || activeSuiteId,
-        { resetLogs: true }
+        matchedLiveJob.suite_id || overview?.active_suite?.id || activeSuiteId
       );
     }
   }, [
@@ -681,7 +657,6 @@ export function ProjectWorkbenchView({
     activeSuiteId,
     attachToJobStream,
     evalRunStore,
-    evalLogStore,
   ]);
 
   const handleCancelEvalRun = useCallback(
@@ -693,25 +668,23 @@ export function ProjectWorkbenchView({
           apiUrl(`/api/eval/jobs/${encodeURIComponent(targetId)}/cancel`),
           { method: "POST" }
         );
-        if (res.ok) {
-          if (targetId === streamingJobIdRef.current) {
-            evalLogStore.pushImmediate(
-              `Cancellation requested for ${targetId}...`
-            );
-          } else if (activeProjectIdRef.current) {
-            void loadOverview(
-              activeProjectIdRef.current,
-              activeEnvRef.current,
-              activeSuiteIdRef.current,
-              selectedJobIdRef.current
-            );
-          }
+        if (
+          res.ok &&
+          targetId !== streamingJobIdRef.current &&
+          activeProjectIdRef.current
+        ) {
+          void loadOverview(
+            activeProjectIdRef.current,
+            activeEnvRef.current,
+            activeSuiteIdRef.current,
+            selectedJobIdRef.current
+          );
         }
       } catch {
         // ignore network error; stream closes when stopped
       }
     },
-    [activeJobId, evalLogStore, loadOverview]
+    [activeJobId, loadOverview]
   );
 
   const handleStartEvalRun = async (req: {
@@ -753,8 +726,11 @@ export function ProjectWorkbenchView({
       );
       const data = await res.json();
       if (!res.ok) {
-        const errDetail = data.detail || "Failed to start Eval run";
-        evalLogStore.pushImmediate(`ERROR: ${errDetail}`);
+        const errDetail = data.detail || "Failed to start test run";
+        evalRunStore.applyEvent({
+          type: "error",
+          detail: errDetail,
+        });
         evalRunStore.applyEvent({
           type: "done",
           status: "failed",
@@ -762,7 +738,7 @@ export function ProjectWorkbenchView({
           suite_id: chosenSuiteId,
         });
         wb.notify({
-          title: "Eval run failed to start",
+          title: "Test run failed to start",
           body: `${activeProject?.name || activeProjectId} (${activeEnv.toUpperCase()}) · ${errDetail}`,
           tag: `eval:${activeProjectId}:${activeEnv}`,
         });
@@ -786,9 +762,6 @@ export function ProjectWorkbenchView({
         triggeredBy: data.triggered_by || req.triggered_by || "",
         totalCases: estimatedCases,
       });
-      evalLogStore.reset([
-        `Starting Eval job ${newJobId} on ${activeProject?.name || activeProjectId} (${activeEnv.toUpperCase()})...`,
-      ]);
 
       router.replace(
         getProjectHref(activeProjectId, {
@@ -806,8 +779,11 @@ export function ProjectWorkbenchView({
         activeEnv,
         chosenSuiteId
       );
-    } catch {
-      evalLogStore.flush();
+    } catch (err) {
+      evalRunStore.applyEvent({
+        type: "error",
+        detail: err instanceof Error ? err.message : "Failed to start test run",
+      });
       evalRunStore.flush();
     } finally {
       setStartingRun(false);
@@ -989,7 +965,6 @@ export function ProjectWorkbenchView({
             overview={overview}
             overviewVersion={overviewVersion}
             loading={overviewLoading}
-            evalLogStore={evalLogStore}
             evalRunStore={evalRunStore}
             isEvalRunning={evalRunning}
             isStartingRun={startingRun}
@@ -1030,6 +1005,9 @@ export function ProjectWorkbenchView({
             jumpToCaseRequest={jumpToCaseRequest}
             onOpenCreateSuite={() =>
               setSuiteModalState({ open: true, mode: "create" })
+            }
+            onOpenEditSuite={(sid) =>
+              setSuiteModalState({ open: true, mode: "edit", suiteId: sid })
             }
             onOpenImportXlsx={() => setImportXlsxOpen(true)}
           />
@@ -1114,7 +1092,8 @@ export function ProjectWorkbenchView({
           ) : (
             <div className="fixed right-0 bottom-5 z-40 flex flex-col items-end">
               <AgentWidgetLauncher
-                title={`Ask${activeProject.name}`}
+                title="AI Assistant"
+                tooltipTitle={`AI Assistant · ${activeProject.name}`}
                 status={launcherIconStatus}
                 onClick={() => {
                   setWidgetMounted(true);
@@ -1149,6 +1128,12 @@ export function ProjectWorkbenchView({
               projectId={activeProject.id}
               env={activeEnv}
               suiteId={suiteModalState.suiteId}
+              defaultSuiteId={
+                overview?.suites.find((s) => s.is_default)?.id ||
+                overview?.active_suite?.id ||
+                null
+              }
+              defaultConfig={overview?.config || null}
               availableModels={wb.availableModels}
               onClose={() =>
                 setSuiteModalState((prev) => ({ ...prev, open: false }))

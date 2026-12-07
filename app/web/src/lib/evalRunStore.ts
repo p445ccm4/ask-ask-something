@@ -42,6 +42,7 @@ export interface EvalRunSnapshot {
   liveTurnsByKey: Record<string, Record<number, EvalLiveTurnState>>;
   caseResultsById: Record<string, EvalLiveCaseResultEntry>;
   lastCompletedCase: EvalCompletedCaseNotice | null;
+  errorMessage: string | null;
   bannerDismissed: boolean;
 }
 
@@ -135,6 +136,7 @@ function emptySnapshot(): EvalRunSnapshot {
     liveTurnsByKey: {},
     caseResultsById: {},
     lastCompletedCase: null,
+    errorMessage: null,
     bannerDismissed: false,
   });
 }
@@ -241,6 +243,7 @@ export function createEvalRunStore(
       liveTurnsByKey: {},
       caseResultsById: {},
       lastCompletedCase: null,
+      errorMessage: null,
       bannerDismissed: false,
     };
     schedulePublish(true);
@@ -325,6 +328,10 @@ export function createEvalRunStore(
           liveTurnsByKey: nextLiveTurns,
           caseResultsById: nextResults,
           lastCompletedCase: state.lastCompletedCase,
+          errorMessage:
+            nextStatus === "failed" && state.jobId === ev.job_id
+              ? state.errorMessage
+              : null,
           bannerDismissed: nextStatus === "running" ? false : state.bannerDismissed,
         };
         schedulePublish(true);
@@ -583,11 +590,13 @@ export function createEvalRunStore(
       }
 
       case "done": {
+        const nextStatus = normalizeRunStatus(ev.status);
         state = {
           ...state,
-          status: normalizeRunStatus(ev.status),
+          status: nextStatus,
           finishedAt: state.finishedAt ?? Date.now() / 1000,
           summary: ev.summary || state.summary,
+          errorMessage: nextStatus === "completed" ? null : state.errorMessage,
           caseProgressByKey: {},
           caseProgressByCase: {},
           liveTurnsByKey: {},
@@ -596,8 +605,19 @@ export function createEvalRunStore(
         return;
       }
 
+      case "error": {
+        const msg = String(
+          ev.detail || ev.message || ev.line || "Test run failed"
+        ).trim();
+        state = {
+          ...state,
+          errorMessage: msg || "Test run failed",
+        };
+        schedulePublish(true);
+        return;
+      }
+
       case "log":
-      case "error":
       default:
         return;
     }
