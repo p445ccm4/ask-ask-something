@@ -74,7 +74,7 @@ export const ActiveJobsPopover = React.memo(function ActiveJobsPopover({
           {activeJobs.length} running
         </span>
         <ChevronDown
-          className={`size-3 shrink-0 transition-transform ${
+          className={`size-3.5 shrink-0 transition-transform ${
             open ? "rotate-180" : ""
           }`}
           aria-hidden="true"
@@ -119,8 +119,8 @@ export const ActiveJobsPopover = React.memo(function ActiveJobsPopover({
                         {job.job_id}
                       </span>
                       {isWatching && (
-                        <span className="tag tag-info py-0 text-[10px]">
-                          Watching
+                        <span className="tag tag-brand py-0 text-[10px]">
+                          <span>Watching</span>
                         </span>
                       )}
                     </div>
@@ -132,7 +132,7 @@ export const ActiveJobsPopover = React.memo(function ActiveJobsPopover({
                   <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-bea-text-secondary">
                     {job.triggered_by && (
                       <span className="inline-flex items-center gap-1 text-bea-text-primary">
-                        <User className="size-3 shrink-0" aria-hidden="true" />
+                        <User className="size-3.5 shrink-0" aria-hidden="true" />
                         <span>{job.triggered_by}</span>
                       </span>
                     )}
@@ -160,18 +160,18 @@ export const ActiveJobsPopover = React.memo(function ActiveJobsPopover({
                           setOpen(false);
                           onWatchJob(job.job_id);
                         }}
-                        className="btn btn-sm btn-secondary h-6 min-h-0 px-2 text-[11px]"
+                        className="btn btn-sm btn-secondary"
                       >
-                        <Eye className="size-3 shrink-0" aria-hidden="true" />
+                        <Eye className="size-3.5 shrink-0" aria-hidden="true" />
                         <span>Watch</span>
                       </button>
                     )}
                     <button
                       type="button"
                       onClick={() => onCancelJob(job.job_id)}
-                      className="btn btn-sm btn-secondary h-6 min-h-0 px-2 text-[11px] text-solar-red hover:border-solar-red/50"
+                      className="btn btn-sm btn-secondary text-solar-red hover:border-solar-red/50"
                     >
-                      <Square className="size-3 shrink-0" aria-hidden="true" />
+                      <Square className="size-3.5 shrink-0" aria-hidden="true" />
                       <span>Cancel</span>
                     </button>
                   </div>

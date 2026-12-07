@@ -157,9 +157,9 @@ export const LiveRunBanner = React.memo(function LiveRunBanner({
           {snap.triggeredBy && (
             <span
               title={`Triggered by ${snap.triggeredBy}`}
-              className="inline-flex items-center gap-1 rounded border border-bea-border bg-bea-card px-1.5 py-0.5 text-[11px] font-medium text-bea-text-secondary"
+              className="tag tag-neutral py-0 text-[11px] font-medium"
             >
-              <User className="size-3 shrink-0" aria-hidden="true" />
+              <User className="size-3.5 shrink-0" aria-hidden="true" />
               <span>{snap.triggeredBy}</span>
             </span>
           )}

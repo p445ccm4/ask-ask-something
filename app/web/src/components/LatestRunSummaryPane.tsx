@@ -170,7 +170,7 @@ export const LatestRunSummaryPane = React.memo(function LatestRunSummaryPane({
         <div className="flex items-center gap-2">
           <div className="relative">
             <Search
-              className="pointer-events-none absolute top-1/2 left-2 size-3 -translate-y-1/2 text-bea-text-secondary"
+              className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-bea-text-secondary"
               aria-hidden="true"
             />
             <input
@@ -179,7 +179,7 @@ export const LatestRunSummaryPane = React.memo(function LatestRunSummaryPane({
               onChange={(e) => setSearch(e.target.value)}
               placeholder="Filter case or job..."
               aria-label="Filter latest results"
-              className="input input-sm h-7 w-40 pl-7 text-[11px]"
+              className="input input-sm w-44 pl-8 text-[11px]"
             />
           </div>
 
@@ -234,7 +234,7 @@ export const LatestRunSummaryPane = React.memo(function LatestRunSummaryPane({
                           title={`Inspect ${c.id} in Latest dashboard`}
                           className="link font-mono text-xs font-bold"
                         >
-                          {c.id}
+                          <span>{c.id}</span>
                         </button>
                       </td>
                       <td className="whitespace-nowrap">
@@ -258,10 +258,10 @@ export const LatestRunSummaryPane = React.memo(function LatestRunSummaryPane({
                             type="button"
                             onClick={() => onJumpToCase(c.id, c.job_id!)}
                             title={`Open ${c.id} inside run snapshot ${c.job_id}`}
-                            className="link inline-flex items-center gap-1 font-mono text-[11px]"
+                            className="link font-mono text-[11px]"
                           >
                             <span>{c.job_id}</span>
-                            <ArrowUpRight className="size-3 shrink-0" aria-hidden="true" />
+                            <ArrowUpRight className="size-3.5 shrink-0" aria-hidden="true" />
                           </button>
                         ) : (
                           <span className="text-[11px] text-bea-text-secondary">—</span>

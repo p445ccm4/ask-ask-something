@@ -3550,7 +3550,7 @@ export function EvalDashboard({
             {selectedRunRecord?.triggered_by && (
               <span className="inline-flex items-center gap-1 text-bea-text-secondary">
                 <span>·</span>
-                <User className="size-3 shrink-0" aria-hidden="true" />
+                <User className="size-3.5 shrink-0" aria-hidden="true" />
                 <span>{selectedRunRecord.triggered_by}</span>
               </span>
             )}
@@ -4484,7 +4484,7 @@ export function EvalDashboard({
                     )}
                     {selectedJobId && !(isViewingLiveRun && liveSnapshot.status === "running") && (
                       <span className="tag tag-neutral py-0 text-[10px]">
-                        Run snapshot
+                        <span>Run snapshot</span>
                       </span>
                     )}
                     {editingCaseTags && !selectedJobId && !isViewingLiveRun ? (
@@ -6912,7 +6912,7 @@ export function EvalDashboard({
                               <span className="inline-flex items-center gap-1 text-bea-text-primary">
                                 <span>·</span>
                                 <User
-                                  className="size-3 shrink-0"
+                                  className="size-3.5 shrink-0"
                                   aria-hidden="true"
                                 />
                                 <span>{r.triggered_by}</span>
