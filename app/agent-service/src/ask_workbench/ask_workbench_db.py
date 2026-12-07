@@ -8,13 +8,17 @@ import threading
 import time
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Iterator, Literal
+from typing import Any, Iterator, Literal, Mapping, Sequence
 
 EnvName = Literal["sbx", "dev", "uat", "prod"]
 VALID_ENVS: tuple[EnvName, ...] = ("sbx", "dev", "uat", "prod")
 
 _SLUG_RE = re.compile(r"[^a-z0-9]+")
 _EVALUATED_STATUSES = ("PASS", "PARTIAL", "FAIL")
+
+
+def parse_case_ids_filter(raw: str | None) -> set[str]:
+    return {s.strip() for s in str(raw or "").split(",") if s.strip()}
 
 
 def slugify_id(text: str, fallback: str = "item") -> str:
@@ -201,6 +205,190 @@ def validate_cases_expectations(cases: list[dict[str, Any]]) -> None:
                     f"Case '{cid}' Turn {t_idx} is missing an Expectation. "
                     "Enter an expected answer or behavior before saving."
                 )
+
+
+def aggregate_case_iterations(rows: Sequence[Mapping[str, Any] | sqlite3.Row]) -> dict[str, Any]:
+    """Compute per-case N-run summary statistics from iteration rows ordered by run_index."""
+    eval_rows = [
+        r for r in rows if str(r["status"] or "").upper() in _EVALUATED_STATUSES
+    ]
+    runs_count = len(rows)
+    evaluated_runs = len(eval_rows)
+    pass_cnt = sum(1 for r in eval_rows if str(r["status"]).upper() == "PASS")
+    partial_cnt = sum(1 for r in eval_rows if str(r["status"]).upper() == "PARTIAL")
+    fail_cnt = sum(1 for r in eval_rows if str(r["status"]).upper() == "FAIL")
+
+    if evaluated_runs > 0:
+        scores = [float(r["score"] or 0.0) for r in eval_rows]
+        mean_score = round(sum(scores) / len(scores), 4)
+        stddev_score = round(statistics.pstdev(scores), 4) if len(scores) > 1 else 0.0
+        if runs_count == 1:
+            agg_status = str(eval_rows[0]["status"]).upper()
+        elif pass_cnt == evaluated_runs:
+            agg_status = "PASS"
+        elif pass_cnt == 0 and partial_cnt == 0:
+            agg_status = "FAIL"
+        else:
+            agg_status = "PARTIAL"
+    else:
+        mean_score = 0.0
+        stddev_score = 0.0
+        agg_status = "PENDING"
+
+    is_flaky = evaluated_runs > 1 and 0 < pass_cnt < evaluated_runs
+    latest_row = rows[-1] if rows else None
+    if evaluated_runs > 1:
+        comment = (
+            f"{pass_cnt}/{evaluated_runs} runs passed "
+            f"(mean {round(mean_score * 100.0, 1)}%)"
+        )
+    elif latest_row is not None:
+        comment = str(latest_row["comment"] or "")
+    else:
+        comment = ""
+
+    return {
+        "status": agg_status,
+        "score": round(mean_score, 2) if evaluated_runs > 0 else None,
+        "mean_score": mean_score if evaluated_runs > 0 else None,
+        "stddev_score": stddev_score if evaluated_runs > 0 else 0.0,
+        "runs_count": runs_count,
+        "evaluated_runs": evaluated_runs,
+        "run_pass_count": pass_cnt,
+        "run_partial_count": partial_cnt,
+        "run_fail_count": fail_cnt,
+        "is_flaky": is_flaky,
+        "comment": comment,
+        "updated_at": max((float(r["updated_at"]) for r in rows if r["updated_at"] is not None), default=None),
+    }
+
+
+def compute_run_summary_from_rows(
+    job_id: str,
+    rows: Sequence[Mapping[str, Any] | sqlite3.Row],
+    *,
+    case_order: Mapping[str, int] | None = None,
+    runs_requested: int = 1,
+    target_ids: set[str] | None = None,
+) -> dict[str, Any]:
+    """Compute job-scoped summary metrics from iteration rows (DB or in-memory)."""
+    order_map = case_order or {}
+    by_case: dict[str, list[Any]] = {}
+    by_run: dict[int, list[Any]] = {}
+    for row in rows:
+        by_case.setdefault(str(row["case_id"]), []).append(row)
+        by_run.setdefault(int(row["run_index"]), []).append(row)
+
+    pass_cnt = 0
+    partial_cnt = 0
+    fail_cnt = 0
+    flaky_cnt = 0
+    pass_at_k_cnt = 0
+    pass_all_k_cnt = 0
+    failing_ids: list[str] = []
+    case_score_sum = 0.0
+    evaluated_cases = 0
+
+    ordered_cids = sorted(
+        by_case.keys(),
+        key=lambda cid: (order_map.get(cid, 10**9), cid),
+    )
+    for cid in ordered_cids:
+        agg = aggregate_case_iterations(by_case[cid])
+        if agg["evaluated_runs"] <= 0:
+            continue
+        evaluated_cases += 1
+        case_score_sum += float(agg["mean_score"] or 0.0)
+        st = agg["status"]
+        if st == "PASS":
+            pass_cnt += 1
+        elif st == "PARTIAL":
+            partial_cnt += 1
+            failing_ids.append(cid)
+        elif st == "FAIL":
+            fail_cnt += 1
+            failing_ids.append(cid)
+        if agg["is_flaky"]:
+            flaky_cnt += 1
+        if agg["run_pass_count"] >= 1:
+            pass_at_k_cnt += 1
+        if agg["run_pass_count"] == agg["evaluated_runs"]:
+            pass_all_k_cnt += 1
+
+    per_run: list[dict[str, Any]] = []
+    run_pcts: list[float] = []
+    all_eval_scores: list[float] = []
+    for r_idx in sorted(by_run.keys()):
+        r_rows = by_run[r_idx]
+        eval_r = [
+            r for r in r_rows if str(r["status"] or "").upper() in _EVALUATED_STATUSES
+        ]
+        r_eval_cnt = len(eval_r)
+        r_pass = sum(1 for r in eval_r if str(r["status"]).upper() == "PASS")
+        r_partial = sum(1 for r in eval_r if str(r["status"]).upper() == "PARTIAL")
+        r_fail = sum(1 for r in eval_r if str(r["status"]).upper() == "FAIL")
+        r_scores = [float(r["score"] or 0.0) for r in eval_r]
+        all_eval_scores.extend(r_scores)
+        r_score_sum = round(sum(r_scores), 2)
+        r_pct = round((r_score_sum / r_eval_cnt) * 100.0, 1) if r_eval_cnt else 0.0
+        if r_eval_cnt:
+            run_pcts.append(r_pct)
+        per_run.append(
+            {
+                "run_index": r_idx,
+                "evaluated_cases": r_eval_cnt,
+                "pass_count": r_pass,
+                "partial_count": r_partial,
+                "fail_count": r_fail,
+                "total_score": r_score_sum,
+                "score_pct": r_pct,
+            }
+        )
+
+    mean_score_pct = (
+        round((sum(all_eval_scores) / len(all_eval_scores)) * 100.0, 1)
+        if all_eval_scores
+        else 0.0
+    )
+    stddev_score_pct = (
+        round(statistics.pstdev(run_pcts), 2) if len(run_pcts) > 1 else 0.0
+    )
+    pass_at_k_pct = (
+        round((pass_at_k_cnt / evaluated_cases) * 100.0, 1) if evaluated_cases else 0.0
+    )
+    pass_all_k_pct = (
+        round((pass_all_k_cnt / evaluated_cases) * 100.0, 1) if evaluated_cases else 0.0
+    )
+
+    if target_ids:
+        matched_targets = {cid for cid in order_map if cid in target_ids} | set(by_case.keys())
+        total_cases = len(matched_targets) or len(target_ids)
+    else:
+        total_cases = len(order_map) or len(by_case)
+
+    return {
+        "job_id": job_id,
+        "total_cases": total_cases,
+        "evaluated_cases": evaluated_cases,
+        "pass_count": pass_cnt,
+        "partial_count": partial_cnt,
+        "fail_count": fail_cnt,
+        "flaky_count": flaky_cnt,
+        "total_score": round(case_score_sum, 2),
+        "score_pct": mean_score_pct,
+        "mean_score_pct": mean_score_pct,
+        "stddev_score_pct": stddev_score_pct,
+        "pass_at_k_count": pass_at_k_cnt,
+        "pass_at_k_pct": pass_at_k_pct,
+        "pass_all_k_count": pass_all_k_cnt,
+        "pass_all_k_pct": pass_all_k_pct,
+        "runs_requested": max(1, int(runs_requested)),
+        "completed_runs": len(per_run),
+        "completed_iterations": len(rows),
+        "per_run": per_run,
+        "failing_ids": failing_ids,
+        "updated_at": max((float(r["updated_at"]) for r in rows if r["updated_at"] is not None), default=None),
+    }
 
 
 class AskWorkbenchDB:
@@ -944,62 +1132,10 @@ class AskWorkbenchDB:
                 "DELETE FROM eval_cases WHERE suite_id = ? AND case_id = ?",
                 (suite_id, case_id),
             )
-            return cur.rowcount > 0
 
     def _aggregate_case_iterations(self, rows: list[sqlite3.Row]) -> dict[str, Any]:
         """Compute per-case N-run summary statistics from eval_run_results rows ordered by run_index."""
-        eval_rows = [
-            r for r in rows if str(r["status"] or "").upper() in _EVALUATED_STATUSES
-        ]
-        runs_count = len(rows)
-        evaluated_runs = len(eval_rows)
-        pass_cnt = sum(1 for r in eval_rows if str(r["status"]).upper() == "PASS")
-        partial_cnt = sum(1 for r in eval_rows if str(r["status"]).upper() == "PARTIAL")
-        fail_cnt = sum(1 for r in eval_rows if str(r["status"]).upper() == "FAIL")
-
-        if evaluated_runs > 0:
-            scores = [float(r["score"] or 0.0) for r in eval_rows]
-            mean_score = round(sum(scores) / len(scores), 4)
-            stddev_score = round(statistics.pstdev(scores), 4) if len(scores) > 1 else 0.0
-            if runs_count == 1:
-                agg_status = str(eval_rows[0]["status"]).upper()
-            elif pass_cnt == evaluated_runs:
-                agg_status = "PASS"
-            elif pass_cnt == 0 and partial_cnt == 0:
-                agg_status = "FAIL"
-            else:
-                agg_status = "PARTIAL"
-        else:
-            mean_score = 0.0
-            stddev_score = 0.0
-            agg_status = "PENDING"
-
-        is_flaky = evaluated_runs > 1 and 0 < pass_cnt < evaluated_runs
-        latest_row = rows[-1] if rows else None
-        if evaluated_runs > 1:
-            comment = (
-                f"{pass_cnt}/{evaluated_runs} runs passed "
-                f"(mean {round(mean_score * 100.0, 1)}%)"
-            )
-        elif latest_row is not None:
-            comment = str(latest_row["comment"] or "")
-        else:
-            comment = ""
-
-        return {
-            "status": agg_status,
-            "score": round(mean_score, 2) if evaluated_runs > 0 else None,
-            "mean_score": mean_score if evaluated_runs > 0 else None,
-            "stddev_score": stddev_score if evaluated_runs > 0 else 0.0,
-            "runs_count": runs_count,
-            "evaluated_runs": evaluated_runs,
-            "run_pass_count": pass_cnt,
-            "run_partial_count": partial_cnt,
-            "run_fail_count": fail_cnt,
-            "is_flaky": is_flaky,
-            "comment": comment,
-            "updated_at": max((float(r["updated_at"]) for r in rows), default=None),
-        }
+        return aggregate_case_iterations(rows)
 
     def compute_run_summary(
         self, job_id: str, suite_id: str | None = None
@@ -1007,21 +1143,20 @@ class AskWorkbenchDB:
         """Compute job-scoped summary metrics across all (run_index, case_id) iterations."""
         with self._connect() as conn:
             run_row = conn.execute(
-                "SELECT suite_id, runs_requested FROM eval_runs WHERE job_id = ?",
+                "SELECT suite_id, runs_requested, case_ids_filter FROM eval_runs WHERE job_id = ?",
                 (job_id,),
             ).fetchone()
             resolved_suite = suite_id or (run_row["suite_id"] if run_row else None)
             runs_requested = max(1, int(run_row["runs_requested"] or 1)) if run_row else 1
+            target_ids = parse_case_ids_filter(run_row["case_ids_filter"]) if run_row else set()
 
-            total_suite_cases = 0
             case_order: dict[str, int] = {}
             if resolved_suite:
                 for crow in conn.execute(
                     "SELECT case_id, sort_order FROM eval_cases WHERE suite_id = ? ORDER BY sort_order ASC, case_id ASC",
                     (resolved_suite,),
                 ).fetchall():
-                    total_suite_cases += 1
-                    case_order[crow["case_id"]] = int(crow["sort_order"])
+                    case_order[str(crow["case_id"])] = int(crow["sort_order"])
 
             rows = conn.execute(
                 """
@@ -1033,116 +1168,13 @@ class AskWorkbenchDB:
                 (job_id,),
             ).fetchall()
 
-            by_case: dict[str, list[sqlite3.Row]] = {}
-            by_run: dict[int, list[sqlite3.Row]] = {}
-            for row in rows:
-                by_case.setdefault(str(row["case_id"]), []).append(row)
-                by_run.setdefault(int(row["run_index"]), []).append(row)
-
-            pass_cnt = 0
-            partial_cnt = 0
-            fail_cnt = 0
-            flaky_cnt = 0
-            pass_at_k_cnt = 0
-            pass_all_k_cnt = 0
-            failing_ids: list[str] = []
-            case_score_sum = 0.0
-            evaluated_cases = 0
-
-            ordered_cids = sorted(
-                by_case.keys(),
-                key=lambda cid: (case_order.get(cid, 10**9), cid),
+            return compute_run_summary_from_rows(
+                job_id,
+                rows,
+                case_order=case_order,
+                runs_requested=runs_requested,
+                target_ids=target_ids or None,
             )
-            for cid in ordered_cids:
-                agg = self._aggregate_case_iterations(by_case[cid])
-                if agg["evaluated_runs"] <= 0:
-                    continue
-                evaluated_cases += 1
-                case_score_sum += float(agg["mean_score"] or 0.0)
-                st = agg["status"]
-                if st == "PASS":
-                    pass_cnt += 1
-                elif st == "PARTIAL":
-                    partial_cnt += 1
-                    failing_ids.append(cid)
-                elif st == "FAIL":
-                    fail_cnt += 1
-                    failing_ids.append(cid)
-                if agg["is_flaky"]:
-                    flaky_cnt += 1
-                if agg["run_pass_count"] >= 1:
-                    pass_at_k_cnt += 1
-                if agg["run_pass_count"] == agg["evaluated_runs"]:
-                    pass_all_k_cnt += 1
-
-            per_run: list[dict[str, Any]] = []
-            run_pcts: list[float] = []
-            all_eval_scores: list[float] = []
-            for r_idx in sorted(by_run.keys()):
-                r_rows = by_run[r_idx]
-                eval_r = [
-                    r for r in r_rows if str(r["status"] or "").upper() in _EVALUATED_STATUSES
-                ]
-                r_eval_cnt = len(eval_r)
-                r_pass = sum(1 for r in eval_r if str(r["status"]).upper() == "PASS")
-                r_partial = sum(1 for r in eval_r if str(r["status"]).upper() == "PARTIAL")
-                r_fail = sum(1 for r in eval_r if str(r["status"]).upper() == "FAIL")
-                r_scores = [float(r["score"] or 0.0) for r in eval_r]
-                all_eval_scores.extend(r_scores)
-                r_score_sum = round(sum(r_scores), 2)
-                r_pct = round((r_score_sum / r_eval_cnt) * 100.0, 1) if r_eval_cnt else 0.0
-                if r_eval_cnt:
-                    run_pcts.append(r_pct)
-                per_run.append(
-                    {
-                        "run_index": r_idx,
-                        "evaluated_cases": r_eval_cnt,
-                        "pass_count": r_pass,
-                        "partial_count": r_partial,
-                        "fail_count": r_fail,
-                        "total_score": r_score_sum,
-                        "score_pct": r_pct,
-                    }
-                )
-
-            mean_score_pct = (
-                round((sum(all_eval_scores) / len(all_eval_scores)) * 100.0, 1)
-                if all_eval_scores
-                else 0.0
-            )
-            stddev_score_pct = (
-                round(statistics.pstdev(run_pcts), 2) if len(run_pcts) > 1 else 0.0
-            )
-            pass_at_k_pct = (
-                round((pass_at_k_cnt / evaluated_cases) * 100.0, 1) if evaluated_cases else 0.0
-            )
-            pass_all_k_pct = (
-                round((pass_all_k_cnt / evaluated_cases) * 100.0, 1) if evaluated_cases else 0.0
-            )
-
-            return {
-                "job_id": job_id,
-                "total_cases": total_suite_cases or len(by_case),
-                "evaluated_cases": evaluated_cases,
-                "pass_count": pass_cnt,
-                "partial_count": partial_cnt,
-                "fail_count": fail_cnt,
-                "flaky_count": flaky_cnt,
-                "total_score": round(case_score_sum, 2),
-                "score_pct": mean_score_pct,
-                "mean_score_pct": mean_score_pct,
-                "stddev_score_pct": stddev_score_pct,
-                "pass_at_k_count": pass_at_k_cnt,
-                "pass_at_k_pct": pass_at_k_pct,
-                "pass_all_k_count": pass_all_k_cnt,
-                "pass_all_k_pct": pass_all_k_pct,
-                "runs_requested": runs_requested,
-                "completed_runs": len(per_run),
-                "completed_iterations": len(rows),
-                "per_run": per_run,
-                "failing_ids": failing_ids,
-                "updated_at": max((float(r["updated_at"]) for r in rows), default=None),
-            }
 
     def get_suite_summary(
         self, suite_id: str, *, job_id: str | None = None
@@ -1464,7 +1496,7 @@ class AskWorkbenchDB:
             for rr in run_res_rows:
                 by_case.setdefault(str(rr["case_id"]), []).append(rr)
 
-            is_targeted = bool(str(run_row["case_ids_filter"] or "").strip())
+            target_ids = parse_case_ids_filter(run_row["case_ids_filter"])
             allowed_statuses: set[str] | None = None
             raw_tokens = [tok.strip().upper() for tok in (status or "ALL").split(",") if tok.strip()]
             if raw_tokens and "ALL" not in raw_tokens:
@@ -1479,7 +1511,7 @@ class AskWorkbenchDB:
             for crow in case_rows:
                 cid = str(crow["case_id"])
                 iters = by_case.get(cid, [])
-                if is_targeted and not iters:
+                if target_ids and cid not in target_ids and not iters:
                     continue
 
                 if tf_upper == "MULTI" and int(crow["turn_count"]) <= 1:

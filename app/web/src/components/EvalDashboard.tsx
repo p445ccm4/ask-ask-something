@@ -6,6 +6,7 @@ import React, {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
 } from "react";
 import {
   AlertTriangle,
@@ -62,6 +63,8 @@ import {
   EvalLogViewer,
 } from "@/components/EvalLogViewer";
 import { ExpectationCommentCard } from "@/components/ExpectationCommentCard";
+import { LiveLogDrawer } from "@/components/LiveLogDrawer";
+import { LiveRunBanner } from "@/components/LiveRunBanner";
 import { TargetAgentComposer } from "@/components/TargetAgentComposer";
 import { apiUrl } from "@/lib/basePath";
 import {
@@ -82,6 +85,7 @@ import {
 } from "@/lib/draftCases";
 import { detectEndpointTarget } from "@/lib/endpointTarget";
 import type { EvalLogStore } from "@/lib/evalLogStore";
+import type { EvalRunStore } from "@/lib/evalRunStore";
 import {
   formatRelativeTime,
   formatRunDateTime,
@@ -92,6 +96,13 @@ import {
   turnsToChatMessages,
   type EvalTranscriptTurn,
 } from "@/lib/evalTranscriptAdapter";
+import {
+  formatCaseProgressBadge,
+  getLiveSummaryOrFallback,
+  mergeLiveCaseDetail,
+  mergeLiveCases,
+  type LiveMergedEvalCaseSummary,
+} from "@/lib/liveEvalMerge";
 import type {
   ChatMessage,
   EnvName,
@@ -122,6 +133,7 @@ interface EvalDashboardProps {
   overviewVersion: number;
   loading: boolean;
   evalLogStore: EvalLogStore;
+  evalRunStore: EvalRunStore;
   isEvalRunning: boolean;
   onSelectSuite: (suiteId: string) => void;
   onSelectJobId?: (jobId: string) => void;
@@ -314,6 +326,7 @@ export function EvalDashboard({
   overviewVersion,
   loading,
   evalLogStore,
+  evalRunStore,
   isEvalRunning,
   onSelectSuite,
   onSelectJobId,
@@ -326,6 +339,18 @@ export function EvalDashboard({
   onOpenCreateSuite,
   onOpenImportXlsx,
 }: EvalDashboardProps) {
+  const liveSnapshot = useSyncExternalStore(
+    evalRunStore.subscribe,
+    evalRunStore.getSnapshot,
+    evalRunStore.getSnapshot
+  );
+  const [viewPriorDuringRun, setViewPriorDuringRun] = useState(false);
+  const [liveDrawerOpen, setLiveDrawerOpen] = useState(false);
+
+  useEffect(() => {
+    setViewPriorDuringRun(false);
+  }, [activeJobId]);
+
   const handleSelectLiveStream = useCallback(() => {
     setSelectedHistoricalRun(null);
   }, []);
@@ -479,9 +504,28 @@ export function EvalDashboard({
   const [importingLegacy, setImportingLegacy] = useState(false);
   const [legacyMessage, setLegacyMessage] = useState<string | null>(null);
 
-  const summary = overview?.summary;
   const activeSuite = overview?.active_suite || null;
   const resolvedSuiteId = activeSuite?.id || activeSuiteId || "";
+
+  const runningJobId =
+    activeJobId ||
+    (liveSnapshot.status === "running" ? liveSnapshot.jobId : null);
+  const liveJobMatchesSuite = Boolean(
+    (isEvalRunning || liveSnapshot.status === "running") &&
+      (!liveSnapshot.suiteId ||
+        !resolvedSuiteId ||
+        liveSnapshot.suiteId === resolvedSuiteId)
+  );
+  const isViewingLiveRun = Boolean(
+    liveJobMatchesSuite && !selectedJobId && !viewPriorDuringRun
+  );
+  const effectiveJobId =
+    selectedJobId || (isViewingLiveRun && runningJobId ? runningJobId : "");
+  const summary = getLiveSummaryOrFallback(
+    liveSnapshot,
+    overview?.summary,
+    isViewingLiveRun
+  );
 
   const toggleStatusFilter = useCallback((st: StatusValue) => {
     setStatusFilters((prev) => {
@@ -627,6 +671,7 @@ export function EvalDashboard({
     setEditingPromptKey(null);
     setEditingPromptText("");
     setPromptError(null);
+    setSelectedIterRun(null);
   }, [selectedCaseId]);
 
   // Debounce case search
@@ -657,7 +702,7 @@ export function EvalDashboard({
           offset: String(offset),
         });
         if (debouncedSearch) params.set("search", debouncedSearch);
-        if (selectedJobId) params.set("job_id", selectedJobId);
+        if (effectiveJobId) params.set("job_id", effectiveJobId);
         const res = await fetch(
           apiUrl(
             `/api/projects/${encodeURIComponent(
@@ -696,7 +741,7 @@ export function EvalDashboard({
       projectId,
       resolvedSuiteId,
       activeEnv,
-      selectedJobId,
+      effectiveJobId,
       statusFilters,
       turnFilter,
       sortBy,
@@ -727,7 +772,7 @@ export function EvalDashboard({
     setDetailLoading(true);
     setDetailError(null);
     const params = new URLSearchParams({ env: activeEnv });
-    if (selectedJobId) params.set("job_id", selectedJobId);
+    if (effectiveJobId) params.set("job_id", effectiveJobId);
     fetch(
       apiUrl(
         `/api/projects/${encodeURIComponent(
@@ -746,16 +791,20 @@ export function EvalDashboard({
         if (!active) return;
         setCaseDetail(detail);
         const iters = detail.iterations || [];
-        if (iters.length > 0) {
-          const firstFail = iters.find(
-            (it) =>
-              it.eval_review?.status === "FAIL" ||
-              it.eval_review?.status === "PARTIAL"
-          );
-          setSelectedIterRun(firstFail ? firstFail.run_index : iters[0].run_index);
-        } else {
-          setSelectedIterRun(null);
-        }
+        setSelectedIterRun((curr) => {
+          if (curr !== null && iters.some((it) => it.run_index === curr)) {
+            return curr;
+          }
+          if (iters.length > 0) {
+            const firstFail = iters.find(
+              (it) =>
+                it.eval_review?.status === "FAIL" ||
+                it.eval_review?.status === "PARTIAL"
+            );
+            return firstFail ? firstFail.run_index : iters[0].run_index;
+          }
+          return curr;
+        });
       })
       .catch((err) => {
         if (active) setDetailError(err instanceof Error ? err.message : String(err));
@@ -772,10 +821,31 @@ export function EvalDashboard({
     selectedCaseId,
     isDraftSelected,
     activeEnv,
-    selectedJobId,
+    effectiveJobId,
     overviewVersion,
     caseDetailVersion,
   ]);
+
+  // Debounced detail refresh when the currently inspected case finishes an iteration during a live run
+  useEffect(() => {
+    if (
+      !isViewingLiveRun ||
+      !selectedCaseId ||
+      !liveSnapshot.lastCompletedCase
+    ) {
+      return;
+    }
+    if (
+      liveSnapshot.lastCompletedCase.caseId.toLowerCase() !==
+      selectedCaseId.toLowerCase()
+    ) {
+      return;
+    }
+    const t = setTimeout(() => {
+      setCaseDetailVersion((v) => v + 1);
+    }, 120);
+    return () => clearTimeout(t);
+  }, [isViewingLiveRun, selectedCaseId, liveSnapshot.lastCompletedCase]);
 
   const handleLoadHistoricalRun = async (run: EvalRunRecord) => {
     setLoadingRunLogs(true);
@@ -1019,20 +1089,30 @@ export function EvalDashboard({
     (turnFilter !== "ALL" ? 1 : 0) +
     (sortBy !== "ORDER" ? 1 : 0);
 
-  const activeCaseSummary = useMemo(
-    () =>
-      selectedCaseId
-        ? cases.find((c) => c.id === selectedCaseId) ||
-          overview?.cases?.find((c) => c.id === selectedCaseId) ||
-          null
-        : null,
-    [selectedCaseId, cases, overview?.cases]
+  const displayCases = useMemo(
+    () => mergeLiveCases(cases, liveSnapshot, isViewingLiveRun),
+    [cases, liveSnapshot, isViewingLiveRun]
   );
 
-  const displayCaseDetail = useMemo(
+  const activeCaseSummary = useMemo<LiveMergedEvalCaseSummary | null>(() => {
+    if (!selectedCaseId) return null;
+    const fromPage = displayCases.find((c) => c.id === selectedCaseId);
+    if (fromPage) return fromPage;
+    if (!isViewingLiveRun && !selectedJobId) {
+      return overview?.cases?.find((c) => c.id === selectedCaseId) || null;
+    }
+    return null;
+  }, [selectedCaseId, displayCases, isViewingLiveRun, selectedJobId, overview?.cases]);
+
+  const rawDisplayCaseDetail = useMemo(
     () =>
       selectedCaseId && caseDetail?.id === selectedCaseId ? caseDetail : null,
     [selectedCaseId, caseDetail]
+  );
+
+  const displayCaseDetail = useMemo(
+    () => mergeLiveCaseDetail(rawDisplayCaseDetail, liveSnapshot, isViewingLiveRun),
+    [rawDisplayCaseDetail, liveSnapshot, isViewingLiveRun]
   );
 
   const isCaseHeroActive = Boolean(selectedCaseId) && !activeDraft;
@@ -1043,10 +1123,13 @@ export function EvalDashboard({
   );
 
   const triageCasesSource = useMemo(() => {
+    if (isViewingLiveRun || selectedJobId) {
+      return displayCases;
+    }
     const ovCases = overview?.cases;
     if (ovCases && ovCases.length > 0) return ovCases;
-    return cases;
-  }, [overview?.cases, cases]);
+    return displayCases;
+  }, [isViewingLiveRun, selectedJobId, displayCases, overview?.cases]);
 
   const needsAttentionCases = useMemo(() => {
     const filtered = triageCasesSource.filter((c) => {
@@ -1989,6 +2072,7 @@ export function EvalDashboard({
           ? caseDraftAssertions[turnNumber]
           : baseAssertions;
       const saveInfo = caseSaveState[turnNumber];
+      const canEditTurn = !selectedJobId && !isViewingLiveRun;
       return (
         <ExpectationCommentCard
           turnNumber={turnNumber}
@@ -1996,11 +2080,11 @@ export function EvalDashboard({
           originalExpectation={baseExpected}
           assertions={draftAssertions}
           originalAssertions={baseAssertions}
-          editable={!selectedJobId}
+          editable={canEditTurn}
           expanded={true}
           onToggleExpand={() => toggleTurnExpectation(turnNumber)}
           onChangeExpectation={
-            !selectedJobId
+            canEditTurn
               ? (val) => {
                   setCaseDraftExpectations((prev) => ({
                     ...prev,
@@ -2018,7 +2102,7 @@ export function EvalDashboard({
               : undefined
           }
           onChangeAssertions={
-            !selectedJobId
+            canEditTurn
               ? (nextAssertions) => {
                   setCaseDraftAssertions((prev) => ({
                     ...prev,
@@ -2036,7 +2120,7 @@ export function EvalDashboard({
               : undefined
           }
           onSaveExpectation={
-            !selectedJobId
+            canEditTurn
               ? () => void handleSaveCaseTurnExpectation(turnNumber)
               : undefined
           }
@@ -2057,6 +2141,7 @@ export function EvalDashboard({
       caseDraftAssertions,
       caseSaveState,
       selectedJobId,
+      isViewingLiveRun,
       toggleTurnExpectation,
       handleSaveCaseTurnExpectation,
     ]
@@ -2153,8 +2238,9 @@ export function EvalDashboard({
       const trRev =
         turn.eval_review ||
         ("uat_review" in turn ? turn.uat_review : undefined);
+      const isTurnStreaming = "streaming" in turn && Boolean(turn.streaming);
       const st = (trRev?.status || (isFollowUp ? "" : "PENDING")).toUpperCase();
-      const hasStatusTag = Boolean(st);
+      const hasStatusTag = Boolean(st) && !(isTurnStreaming && st === "PENDING");
       const tagClass =
         st === "PASS"
           ? "tag-success"
@@ -2167,7 +2253,9 @@ export function EvalDashboard({
         <>
           <Bot
             className={`size-3.5 shrink-0 ${
-              st === "PASS"
+              isTurnStreaming
+                ? "animate-pulse text-solar-orange"
+                : st === "PASS"
                 ? "text-bea-emerald"
                 : st === "PARTIAL"
                 ? "text-solar-orange"
@@ -2180,6 +2268,12 @@ export function EvalDashboard({
           <span className="font-semibold text-bea-text-strong">
             Assistant · Turn {turnNumber}
           </span>
+          {isTurnStreaming && (
+            <span className="tag tag-warning py-0 text-[10px]">
+              <span className="size-1.5 animate-pulse rounded-full bg-solar-orange" />
+              <span>Streaming</span>
+            </span>
+          )}
           {hasStatusTag && (
             <span className={`tag py-0 text-[10px] ${tagClass}`}>
               {st}
@@ -2204,12 +2298,13 @@ export function EvalDashboard({
         ? `followup:${caseId}:${turnNumber}`
         : `case:${caseId}:${turnNumber}`;
       const canDeleteSavedTurn = visibleTurns.length > 1;
+      const readOnlyCase = Boolean(selectedJobId || isViewingLiveRun);
 
-      if (selectedJobId && !isFollowUp) return null;
+      if (readOnlyCase && !isFollowUp) return null;
 
       return (
         <>
-          {!selectedJobId && (
+          {!readOnlyCase && (
             <>
               <button
                 type="button"
@@ -2262,7 +2357,6 @@ export function EvalDashboard({
               type="button"
               disabled={isEvalRunning}
               onClick={() => {
-                setLogsModalOpen(true);
                 onStartRun({
                   suite_id: resolvedSuiteId,
                   case_ids: displayCaseDetail.id,
@@ -2285,6 +2379,7 @@ export function EvalDashboard({
       displayCaseDetail,
       visibleTurns.length,
       selectedJobId,
+      isViewingLiveRun,
       savingPrompt,
       activeFollowUp?.streaming,
       editingPromptKey,
@@ -3378,7 +3473,7 @@ export function EvalDashboard({
   const triggerExportDownload = (type: "csv" | "xlsx") => {
     if (!projectId || !resolvedSuiteId) return;
     const params = new URLSearchParams({ env: activeEnv });
-    const effectiveJob = selectedJobId || summary?.job_id || "";
+    const effectiveJob = effectiveJobId || summary?.job_id || "";
     if (effectiveJob) params.set("job_id", effectiveJob);
     if (type === "xlsx" && selectedIterRun && selectedIterRun > 1) {
       params.set("run_index", String(selectedIterRun));
@@ -3401,7 +3496,7 @@ export function EvalDashboard({
   const triggerCaseExport = (format: "csv" | "md" | "json") => {
     if (!displayCaseDetail || !projectId || !resolvedSuiteId) return;
     const effectiveJob =
-      selectedJobId || displayCaseDetail.job_id || summary?.job_id || "";
+      effectiveJobId || displayCaseDetail.job_id || summary?.job_id || "";
     const suiteSlug = sanitizeFilenamePart(resolvedSuiteId, "suite");
     const caseSlug = sanitizeFilenamePart(displayCaseDetail.id, "case");
     const iterSuffix =
@@ -3463,6 +3558,36 @@ export function EvalDashboard({
 
   return (
     <section className="flex min-h-0 flex-1 flex-col overflow-hidden">
+      {/* LIVE EVAL RUN BANNER & COLLAPSIBLE LOG DRAWER */}
+      <LiveRunBanner
+        evalRunStore={evalRunStore}
+        resolvedSuiteId={resolvedSuiteId}
+        selectedJobId={selectedJobId}
+        viewPriorDuringRun={viewPriorDuringRun}
+        onToggleViewPrior={() => setViewPriorDuringRun((prev) => !prev)}
+        liveDrawerOpen={liveDrawerOpen}
+        onToggleLiveDrawer={() => setLiveDrawerOpen((prev) => !prev)}
+        onCancelRun={(jid) => onCancelRun?.(jid)}
+        onOpenHistoryModal={() => {
+          setSelectedHistoricalRun(null);
+          setHistoryTab("logs");
+          setLogsModalOpen(true);
+        }}
+      />
+      <LiveLogDrawer
+        open={liveDrawerOpen}
+        evalLogStore={evalLogStore}
+        isEvalRunning={isEvalRunning}
+        jobId={runningJobId || liveSnapshot.jobId}
+        onClose={() => setLiveDrawerOpen(false)}
+        onOpenFullHistory={() => {
+          setLiveDrawerOpen(false);
+          setSelectedHistoricalRun(null);
+          setHistoryTab("logs");
+          setLogsModalOpen(true);
+        }}
+      />
+
       {/* ARCHIVED RUN SNAPSHOT BANNER */}
       {selectedJobId && (
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-bea-blue/30 bg-bea-blue/10 px-5 py-1.5 text-xs">
@@ -4171,9 +4296,6 @@ export function EvalDashboard({
                         }
                         onClick={() => {
                           setRunMenuOpen(false);
-                          setHistoryTab("logs");
-                          setSelectedHistoricalRun(null);
-                          setLogsModalOpen(true);
                           onStartRun({
                             suite_id: resolvedSuiteId,
                             runs: suiteRunCount,
@@ -4202,9 +4324,6 @@ export function EvalDashboard({
                         }
                         onClick={() => {
                           setRunMenuOpen(false);
-                          setHistoryTab("logs");
-                          setSelectedHistoricalRun(null);
-                          setLogsModalOpen(true);
                           onStartRun({
                             suite_id: resolvedSuiteId,
                             case_ids: failingIds.join(","),
@@ -4366,12 +4485,22 @@ export function EvalDashboard({
                         Flaky
                       </span>
                     )}
+                    {isViewingLiveRun && activeCaseSummary?.liveProgress && (
+                      <span className="tag tag-warning py-0 font-mono text-[10px]">
+                        <span className="size-1.5 animate-pulse rounded-full bg-solar-orange" />
+                        <span>
+                          {formatCaseProgressBadge(
+                            activeCaseSummary.liveProgress
+                          )}
+                        </span>
+                      </span>
+                    )}
                     {selectedJobId && (
                       <span className="tag tag-neutral py-0 text-[10px]">
                         Archived snapshot
                       </span>
                     )}
-                    {editingCaseTags && !selectedJobId ? (
+                    {editingCaseTags && !selectedJobId && !isViewingLiveRun ? (
                       <form
                         onSubmit={(e) => {
                           e.preventDefault();
@@ -4439,7 +4568,7 @@ export function EvalDashboard({
                             {tag}
                           </span>
                         ))}
-                        {displayCaseDetail && !selectedJobId && (
+                        {displayCaseDetail && !selectedJobId && !isViewingLiveRun && (
                           <button
                             type="button"
                             onClick={() => {
@@ -4734,9 +4863,6 @@ export function EvalDashboard({
                           disabled={isEvalRunning}
                           onClick={() => {
                             setDetailRunMenuOpen(false);
-                            setSelectedHistoricalRun(null);
-                            setHistoryTab("logs");
-                            setLogsModalOpen(true);
                             onStartRun({
                               suite_id: resolvedSuiteId,
                               case_ids: displayCaseDetail.id,
@@ -4904,8 +5030,18 @@ export function EvalDashboard({
                         const itStatus = (
                           it.eval_review?.status || "PENDING"
                         ).toUpperCase();
+                        const isLiveIter = Boolean(it.live_stage) && itStatus === "PENDING";
                         const isCurrent =
                           (activeIteration?.run_index ?? 1) === it.run_index;
+                        const iterBadge = isLiveIter
+                          ? it.live_stage === "running_turn"
+                            ? it.total_turns
+                              ? `T${it.current_turn || 1}/${it.total_turns}`
+                              : `T${it.current_turn || 1}`
+                            : it.live_stage === "judging"
+                            ? "Judging"
+                            : "Live"
+                          : null;
                         return (
                           <button
                             key={it.run_index}
@@ -4913,23 +5049,31 @@ export function EvalDashboard({
                             role="tab"
                             aria-selected={isCurrent}
                             onClick={() => setSelectedIterRun(it.run_index)}
-                            title={`Run #${it.run_index}: ${itStatus}${
-                              typeof it.eval_review?.score === "number"
+                            title={`Run #${it.run_index}: ${isLiveIter ? iterBadge : itStatus}${
+                              !isLiveIter && typeof it.eval_review?.score === "number"
                                 ? ` (${it.eval_review.score})`
                                 : ""
                             }`}
                             className="tab-item px-2.5 py-1 font-mono text-xs"
                           >
                             <span
-                              className={`size-1.5 shrink-0 rounded-full ${getStatusDotClass(
-                                itStatus
-                              )}`}
+                              className={`size-1.5 shrink-0 rounded-full ${
+                                isLiveIter
+                                  ? "animate-pulse bg-solar-orange"
+                                  : getStatusDotClass(itStatus)
+                              }`}
                             />
                             <span>R{it.run_index}</span>
-                            {typeof it.eval_review?.score === "number" && (
-                              <span className="text-[11px] opacity-75">
-                                {it.eval_review.score}
+                            {iterBadge ? (
+                              <span className="text-[10px] font-semibold text-solar-orange">
+                                {iterBadge}
                               </span>
+                            ) : (
+                              typeof it.eval_review?.score === "number" && (
+                                <span className="text-[11px] opacity-75">
+                                  {it.eval_review.score}
+                                </span>
+                              )
                             )}
                           </button>
                         );
@@ -5277,11 +5421,11 @@ export function EvalDashboard({
 
               {/* Scrollable Case List (Unsaved Drafts at top, then Saved SQLite Cases) */}
               <div className="flex-1 space-y-2 overflow-y-auto p-3">
-                {casesLoading && cases.length === 0 && filteredDraftCases.length === 0 ? (
+                {casesLoading && displayCases.length === 0 && filteredDraftCases.length === 0 ? (
                   <div className="py-10 text-center text-xs text-bea-text-secondary">
                     Loading eval cases...
                   </div>
-                ) : filteredDraftCases.length === 0 && cases.length === 0 ? (
+                ) : filteredDraftCases.length === 0 && displayCases.length === 0 ? (
                   <div className="card border-dashed p-4 text-center text-xs text-bea-text-secondary">
                     No matching eval cases.
                   </div>
@@ -5361,8 +5505,21 @@ export function EvalDashboard({
                       );
                     })}
 
-                    {cases.map((c) => {
+                    {displayCases.map((c) => {
                       const isSelected = c.id === selectedCaseId;
+                      const liveProg = c.liveProgress;
+                      const liveBadge = liveProg
+                        ? formatCaseProgressBadge(liveProg)
+                        : "";
+                      const isQueuedLive =
+                        isViewingLiveRun &&
+                        !liveProg &&
+                        (c.status || "PENDING").toUpperCase() === "PENDING" &&
+                        liveSnapshot.status === "running";
+                      const multiRunTotal =
+                        isViewingLiveRun && liveSnapshot.runsRequested > 1
+                          ? liveSnapshot.runsRequested
+                          : c.runs_count || 0;
                       return (
                         <button
                           key={c.id}
@@ -5381,23 +5538,44 @@ export function EvalDashboard({
                           className={`flex w-full cursor-pointer flex-col gap-1.5 rounded-xl border p-3 text-left transition ${
                             isSelected
                               ? "border-solar-red border-l-4 bg-bea-card shadow-xs"
+                              : liveProg
+                              ? "border-solar-orange/60 bg-bea-card hover:border-solar-red/60"
                               : "border-bea-border bg-bea-card hover:border-solar-orange/60"
                           }`}
                         >
                           <div className="flex items-center justify-between gap-2">
-                            <div className="flex min-w-0 items-center gap-2">
+                            <div className="flex min-w-0 items-center gap-1.5">
                               <span
-                                title={`Status: ${c.status || "PENDING"}`}
-                                className={`size-2 shrink-0 rounded-full ${getStatusDotClass(
-                                  c.status
-                                )}`}
+                                title={
+                                  liveProg
+                                    ? `Running: ${liveBadge}`
+                                    : `Status: ${c.status || "PENDING"}`
+                                }
+                                className={`size-2 shrink-0 rounded-full ${
+                                  liveProg
+                                    ? "animate-pulse bg-solar-orange"
+                                    : getStatusDotClass(c.status)
+                                }`}
                               />
                               <span className="truncate font-mono text-xs font-bold text-bea-text-strong">
                                 {c.id}
                               </span>
+                              {liveBadge ? (
+                                <span className="tag tag-warning shrink-0 py-0 font-mono text-[10px]">
+                                  {liveBadge}
+                                </span>
+                              ) : isQueuedLive ? (
+                                <span className="tag tag-neutral shrink-0 py-0 text-[10px]">
+                                  Queued
+                                </span>
+                              ) : multiRunTotal > 1 && (c.runs_count || 0) > 0 ? (
+                                <span className="shrink-0 font-mono text-[10px] text-bea-text-secondary tabular-nums">
+                                  {c.runs_count}/{multiRunTotal}
+                                </span>
+                              ) : null}
                             </div>
                             <span
-                              className={`font-mono text-sm font-extrabold tabular-nums ${getCaseScoreToneClass(
+                              className={`shrink-0 font-mono text-sm font-extrabold tabular-nums ${getCaseScoreToneClass(
                                 c.score,
                                 c.status
                               )}`}
@@ -5575,6 +5753,12 @@ export function EvalDashboard({
                       <span className="tag tag-neutral py-0 font-mono text-[10px] uppercase">
                         <span>{activeEnv}</span>
                       </span>
+                      {isViewingLiveRun && (
+                        <span className="tag tag-info py-0 text-[10px]">
+                          <span className="size-1.5 animate-pulse rounded-full bg-bea-blue" />
+                          <span>Live Eval</span>
+                        </span>
+                      )}
                       {selectedJobId && (
                         <span className="tag tag-neutral py-0 text-[10px]">
                           <span>Archived snapshot</span>
@@ -5600,9 +5784,6 @@ export function EvalDashboard({
                           type="button"
                           disabled={isEvalRunning}
                           onClick={() => {
-                            setSelectedHistoricalRun(null);
-                            setHistoryTab("logs");
-                            setLogsModalOpen(true);
                             onStartRun({
                               suite_id: resolvedSuiteId,
                               case_ids: failingIds.join(","),
@@ -5625,9 +5806,6 @@ export function EvalDashboard({
                           type="button"
                           disabled={isEvalRunning || !overview?.has_questions}
                           onClick={() => {
-                            setSelectedHistoricalRun(null);
-                            setHistoryTab("logs");
-                            setLogsModalOpen(true);
                             onStartRun({
                               suite_id: resolvedSuiteId,
                               runs: suiteRunCount,
@@ -6006,34 +6184,33 @@ export function EvalDashboard({
                   {evaluatedCases === 0 && needsAttentionCases.length === 0 ? (
                     <div className="space-y-3 p-6 text-center">
                       <p className="text-muted text-xs">
-                        No evaluation results recorded yet for this suite. Run
-                        an evaluation to populate triage metrics and identify
-                        failing cases.
+                        {isViewingLiveRun && liveSnapshot.status === "running"
+                          ? "Evaluation is running — waiting for live case verdicts and triage results..."
+                          : "No evaluation results recorded yet for this suite. Run an evaluation to populate triage metrics and identify failing cases."}
                       </p>
-                      {overview?.has_config && overview?.has_questions && (
-                        <div className="flex justify-center">
-                          <button
-                            type="button"
-                            disabled={isEvalRunning}
-                            onClick={() => {
-                              setSelectedHistoricalRun(null);
-                              setHistoryTab("logs");
-                              setLogsModalOpen(true);
-                              onStartRun({
-                                suite_id: resolvedSuiteId,
-                                runs: suiteRunCount,
-                              });
-                            }}
-                            className="btn btn-sm btn-primary"
-                          >
-                            <Play
-                              className="size-3.5 shrink-0"
-                              aria-hidden="true"
-                            />
-                            <span>Run Initial Evaluation</span>
-                          </button>
-                        </div>
-                      )}
+                      {overview?.has_config &&
+                        overview?.has_questions &&
+                        !(isViewingLiveRun && liveSnapshot.status === "running") && (
+                          <div className="flex justify-center">
+                            <button
+                              type="button"
+                              disabled={isEvalRunning}
+                              onClick={() => {
+                                onStartRun({
+                                  suite_id: resolvedSuiteId,
+                                  runs: suiteRunCount,
+                                });
+                              }}
+                              className="btn btn-sm btn-primary"
+                            >
+                              <Play
+                                className="size-3.5 shrink-0"
+                                aria-hidden="true"
+                              />
+                              <span>Run Initial Evaluation</span>
+                            </button>
+                          </div>
+                        )}
                     </div>
                   ) : failCount + partialCount === 0 &&
                     needsAttentionCases.length === 0 ? (
@@ -6387,7 +6564,12 @@ export function EvalDashboard({
                 <MessageList
                   activeConversationId={`case:${displayCaseDetail.id}:${activeIteration?.run_index ?? "latest"}`}
                   messages={caseTranscript.messages}
-                  streaming={Boolean(activeFollowUp?.streaming)}
+                  streaming={Boolean(
+                    activeFollowUp?.streaming ||
+                      combinedSavedTurns.some(
+                        (t) => "streaming" in t && t.streaming
+                      )
+                  )}
                   initialScrollPosition="top"
                   showAvatars={false}
                   parseUserTokens={false}
@@ -6410,11 +6592,15 @@ export function EvalDashboard({
                 activeEnvLabel={activeEnv.toUpperCase()}
                 suiteName={activeSuite?.name}
                 turnsCount={activeFollowUp?.turns.length ?? 0}
-                disabled={!resolvedSuiteId || Boolean(selectedJobId)}
+                disabled={
+                  !resolvedSuiteId || Boolean(selectedJobId) || isViewingLiveRun
+                }
                 placeholder={
                   selectedJobId
                     ? "Return to Latest run snapshot to send live follow-up turns..."
-                    : "Send a follow-up turn or variation, drop/paste files, or @ for fixtures / gs:// URIs..."
+                    : isViewingLiveRun
+                      ? "Wait for live eval run to finish (or view prior latest) to send follow-up turns..."
+                      : "Send a follow-up turn or variation, drop/paste files, or @ for fixtures / gs:// URIs..."
                 }
                 attachments={activeFollowUp?.pendingAttachments || []}
                 onAttachmentsChange={(nextAtts) => {
@@ -6724,22 +6910,33 @@ export function EvalDashboard({
 
                             <button
                               type="button"
-                              disabled={r.status === "running"}
                               onClick={() => {
-                                onSelectJobId?.(
-                                  isViewingSnapshot ? "" : r.job_id
-                                );
+                                if (
+                                  r.status === "running" &&
+                                  r.job_id === runningJobId
+                                ) {
+                                  setViewPriorDuringRun(false);
+                                  onSelectJobId?.("");
+                                } else {
+                                  onSelectJobId?.(
+                                    isViewingSnapshot ? "" : r.job_id
+                                  );
+                                }
                                 setLogsModalOpen(false);
                               }}
                               title={
                                 isViewingSnapshot
                                   ? "Snapshot loaded in dashboard (click to return to latest)"
-                                  : `Load snapshot ${r.job_id} in dashboard`
+                                  : r.status === "running"
+                                    ? `View live run ${r.job_id} in dashboard`
+                                    : `Load snapshot ${r.job_id} in dashboard`
                               }
                               aria-label={
                                 isViewingSnapshot
                                   ? `Unload snapshot ${r.job_id}`
-                                  : `Load snapshot ${r.job_id}`
+                                  : r.status === "running"
+                                    ? `View live run ${r.job_id}`
+                                    : `Load snapshot ${r.job_id}`
                               }
                               className={`btn btn-sm btn-icon h-7 min-h-0 w-7 transition-opacity ${
                                 isViewingSnapshot

@@ -307,6 +307,7 @@ export interface EvalTurnResult {
   };
   eval_review?: EvalReview;
   uat_review?: EvalReview;
+  streaming?: boolean;
 }
 
 export interface PlaygroundTurn {
@@ -389,6 +390,9 @@ export interface EvalCaseIteration {
   eval_review: EvalReview;
   turns: EvalTurnResult[];
   updated_at: number | null;
+  live_stage?: string | null;
+  current_turn?: number | null;
+  total_turns?: number | null;
 }
 
 export interface EvalCaseDetail {
@@ -467,6 +471,8 @@ export interface EvalSummaryStats {
   pass_all_k_count?: number;
   pass_all_k_pct?: number;
   runs_requested?: number;
+  completed_runs?: number;
+  completed_iterations?: number;
   per_run?: EvalPerRunStat[];
   failing_ids: string[];
   updated_at?: number | null;
@@ -563,6 +569,20 @@ export interface EvalRunCompareResult {
   unchanged_count: number;
 }
 
+export interface EvalJobMeta {
+  job_id: string;
+  suite_id: string;
+  status: string;
+  runs_requested: number;
+  case_ids_filter: string;
+  total_cases: number;
+  total_iterations: number;
+  completed_iterations: number;
+  started_at: number | null;
+  finished_at: number | null;
+  active_cases_count: number;
+}
+
 export interface EvalOverview {
   project_id: string;
   project_name: string;
@@ -572,6 +592,7 @@ export interface EvalOverview {
   active_suite: EvalActiveSuiteMeta | null;
   selected_job_id?: string | null;
   active_job_id?: string | null;
+  active_job?: EvalJobMeta | null;
   has_config: boolean;
   has_questions: boolean;
   has_results: boolean;
@@ -604,3 +625,156 @@ export interface InspectXlsxResponse {
   details: InspectXlsxSheetDetail[];
   suggested_mapping: Record<string, unknown>;
 }
+
+export interface EvalCaseProgress {
+  case_id: string;
+  run_index: number;
+  total_runs: number;
+  case_index: number;
+  total_cases: number;
+  stage: "started" | "running_turn" | "judging" | string;
+  current_turn?: number | null;
+  total_turns?: number | null;
+  started_at?: number | null;
+}
+
+export interface EvalLiveTurnState {
+  case_id: string;
+  run_index: number;
+  turn: number;
+  question: string;
+  expected?: string;
+  expected_answer?: string;
+  expected_behavior?: string;
+  attachments?: EvalAttachment[];
+  text: string;
+  sources: string[];
+  tool_events: import("@ag-workbench/types").ToolEvent[];
+  error?: string | null;
+  eval_review?: EvalReview | null;
+  streaming: boolean;
+}
+
+export interface EvalLiveIterationReview {
+  case_id: string;
+  run_index: number;
+  status: EvalCaseStatus;
+  score: number;
+  comment: string;
+  updated_at: number;
+}
+
+export interface EvalLiveCaseSummaryResult {
+  status: EvalCaseStatus;
+  score: number | null;
+  comment: string;
+  runs_count: number;
+  run_pass_count: number;
+  run_partial_count: number;
+  run_fail_count: number;
+  mean_score: number | null;
+  stddev_score: number;
+  is_flaky: boolean;
+  updated_at: number | null;
+}
+
+export interface EvalLiveCaseResultEntry {
+  case_id: string;
+  case_summary: EvalLiveCaseSummaryResult;
+  iterations: EvalLiveIterationReview[];
+}
+
+export type EvalJobSseEvent =
+  | {
+      type: "snapshot";
+      job_id: string;
+      suite_id: string;
+      status: string;
+      runs_requested: number;
+      case_ids_filter: string;
+      total_cases: number;
+      total_iterations: number;
+      completed_iterations: number;
+      started_at: number | null;
+      finished_at: number | null;
+      summary: EvalSummaryStats;
+      active_cases: EvalCaseProgress[];
+      live_turns: EvalLiveTurnState[];
+      case_results: EvalLiveCaseResultEntry[];
+    }
+  | { type: "log"; line: string }
+  | ({ type: "case_progress" } & EvalCaseProgress)
+  | {
+      type: "turn_started";
+      case_id: string;
+      run_index: number;
+      turn: number;
+      total_turns: number;
+      question: string;
+      expected?: string;
+      expected_answer?: string;
+      expected_behavior?: string;
+      attachments?: EvalAttachment[];
+    }
+  | {
+      type: "turn_delta";
+      case_id: string;
+      run_index: number;
+      turn: number;
+      delta: string;
+      offset: number;
+    }
+  | {
+      type: "turn_tool_event";
+      case_id: string;
+      run_index: number;
+      turn: number;
+      event: import("@ag-workbench/types").ToolEvent;
+    }
+  | {
+      type: "turn_sources";
+      case_id: string;
+      run_index: number;
+      turn: number;
+      sources: string[];
+    }
+  | {
+      type: "turn_reset";
+      case_id: string;
+      run_index: number;
+      turn: number;
+    }
+  | {
+      type: "turn_completed";
+      case_id: string;
+      run_index: number;
+      turn: number;
+      text: string;
+      sources: string[];
+      tool_events: import("@ag-workbench/types").ToolEvent[];
+      error?: string | null;
+      eval_review?: EvalReview | null;
+    }
+  | {
+      type: "case_result";
+      case_id: string;
+      run_index: number;
+      total_runs: number;
+      completed_iterations: number;
+      case_summary: EvalLiveCaseSummaryResult;
+      iteration_review: EvalLiveIterationReview;
+      summary: EvalSummaryStats;
+    }
+  | {
+      type: "done";
+      status: string;
+      exit_code: number | null;
+      suite_id: string;
+      summary?: EvalSummaryStats;
+    }
+  | {
+      type: "error";
+      detail?: string;
+      message?: string;
+      line?: string;
+    };

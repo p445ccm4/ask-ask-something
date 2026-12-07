@@ -31,6 +31,7 @@ import type { ProjectConfigSavePayload } from "@/components/ProjectConfigForm";
 import { useProjects } from "@/components/ProjectsProvider";
 import { apiUrl } from "@/lib/basePath";
 import { createEvalLogStore } from "@/lib/evalLogStore";
+import { createEvalRunStore } from "@/lib/evalRunStore";
 import {
   EVAL_MENTION_PREFIXES,
   buildKnownEvalMentions,
@@ -55,6 +56,7 @@ import {
 import type {
   EnvName,
   EvalCaseSummary,
+  EvalJobSseEvent,
   EvalOverview,
   WorkspaceGitInfo,
 } from "@/lib/types";
@@ -260,12 +262,14 @@ export function ProjectWorkbenchView({
   const [activeJobId, setActiveJobId] = useState<string | null>(null);
   const streamingJobIdRef = useRef<string | null>(null);
   const [evalLogStore] = useState(() => createEvalLogStore());
+  const [evalRunStore] = useState(() => createEvalRunStore());
 
   useEffect(() => {
     return () => {
       evalLogStore.dispose();
+      evalRunStore.dispose();
     };
-  }, [evalLogStore]);
+  }, [evalLogStore, evalRunStore]);
 
   const [widgetOpen, setWidgetOpen] = useState(false);
   const [widgetMounted, setWidgetMounted] = useState(false);
@@ -355,13 +359,16 @@ export function ProjectWorkbenchView({
           const data = (await res.json()) as EvalOverview;
           setOverview(data);
           setOverviewSuiteId(data.active_suite?.id || "");
+          if (data.active_job) {
+            evalRunStore.seedFromMeta(data.active_job);
+          }
           setOverviewVersion((v) => v + 1);
         }
       } finally {
         setOverviewLoading(false);
       }
     },
-    []
+    [evalRunStore]
   );
 
   const loadAllGitDiffs = useCallback(
@@ -398,8 +405,9 @@ export function ProjectWorkbenchView({
   useEffect(() => {
     if (!activeProject) return;
     evalLogStore.reset();
+    evalRunStore.reset();
     setOverviewSuiteId("");
-  }, [activeProject?.id, activeEnv, evalLogStore]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [activeProject?.id, activeEnv, evalLogStore, evalRunStore]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
     if (!activeProject) return;
@@ -538,7 +546,8 @@ export function ProjectWorkbenchView({
             const line = frame.trim();
             if (!line.startsWith("data:")) continue;
             try {
-              const ev = JSON.parse(line.slice(5).trim());
+              const ev = JSON.parse(line.slice(5).trim()) as EvalJobSseEvent;
+              evalRunStore.applyEvent(ev);
               if (ev.type === "log") {
                 evalLogStore.push(String(ev.line ?? ""));
               } else if (ev.type === "error") {
@@ -555,14 +564,28 @@ export function ProjectWorkbenchView({
                   body: `${activeProject?.name || projId} (${env.toUpperCase()}) · ${ev.status} (exit=${ev.exit_code})`,
                   tag: `eval:${projId}:${env}`,
                 });
-                router.replace(
-                  getProjectHref(projId, {
-                    env,
-                    suiteId: chosenSuiteId || undefined,
-                  }),
-                  { scroll: false }
+                const viewingOtherArchive = Boolean(
+                  selectedJobIdRef.current && selectedJobIdRef.current !== jobId
                 );
-                await loadOverview(projId, env, chosenSuiteId, "");
+                if (!viewingOtherArchive) {
+                  if (selectedJobIdRef.current === jobId) {
+                    router.replace(
+                      getProjectHref(projId, {
+                        env,
+                        suiteId: chosenSuiteId || undefined,
+                      }),
+                      { scroll: false }
+                    );
+                  }
+                  await loadOverview(projId, env, chosenSuiteId, "");
+                } else {
+                  await loadOverview(
+                    projId,
+                    env,
+                    chosenSuiteId,
+                    selectedJobIdRef.current
+                  );
+                }
                 await reloadProjects();
               }
             } catch {
@@ -572,6 +595,7 @@ export function ProjectWorkbenchView({
         }
       } finally {
         evalLogStore.flush();
+        evalRunStore.flush();
         if (streamingJobIdRef.current === jobId) {
           streamingJobIdRef.current = null;
         }
@@ -579,7 +603,15 @@ export function ProjectWorkbenchView({
         setEvalRunning(false);
       }
     },
-    [activeProject?.name, evalLogStore, loadOverview, reloadProjects, router, wb]
+    [
+      activeProject?.name,
+      evalLogStore,
+      evalRunStore,
+      loadOverview,
+      reloadProjects,
+      router,
+      wb,
+    ]
   );
 
   // Reconnect automatically if overview reports an active running job for this suite
@@ -636,7 +668,32 @@ export function ProjectWorkbenchView({
   }) => {
     if (!activeProjectId) return;
     const chosenSuiteId = req.suite_id || activeSuiteId;
+    const filterList = req.case_ids
+      ? req.case_ids
+          .split(",")
+          .map((s) => s.trim())
+          .filter(Boolean)
+      : [];
+    const estimatedCases =
+      filterList.length > 0 ? filterList.length : overview?.questions_count || 0;
+
+    if (selectedJobIdRef.current) {
+      router.replace(
+        getProjectHref(activeProjectId, {
+          env: activeEnv,
+          suiteId: chosenSuiteId || undefined,
+        }),
+        { scroll: false }
+      );
+    }
+
     setEvalRunning(true);
+    evalRunStore.setStarting({
+      suiteId: chosenSuiteId,
+      runsRequested: req.runs ?? 1,
+      caseIdsFilter: req.case_ids || "",
+      totalCases: estimatedCases,
+    });
     evalLogStore.reset([
       `Starting Eval runner on ${activeProject?.name || activeProjectId} (${activeEnv.toUpperCase()})...`,
     ]);
@@ -659,6 +716,12 @@ export function ProjectWorkbenchView({
       if (!res.ok) {
         const errDetail = data.detail || "Failed to start Eval run";
         evalLogStore.pushImmediate(`ERROR: ${errDetail}`);
+        evalRunStore.applyEvent({
+          type: "done",
+          status: "failed",
+          exit_code: -1,
+          suite_id: chosenSuiteId,
+        });
         wb.notify({
           title: "Eval run failed to start",
           body: `${activeProject?.name || activeProjectId} (${activeEnv.toUpperCase()}) · ${errDetail}`,
@@ -668,6 +731,14 @@ export function ProjectWorkbenchView({
         return;
       }
 
+      evalRunStore.setStarting({
+        jobId: data.job_id,
+        suiteId: chosenSuiteId,
+        runsRequested: req.runs ?? 1,
+        caseIdsFilter: req.case_ids || "",
+        totalCases: estimatedCases,
+      });
+
       await attachToJobStream(
         data.job_id,
         activeProjectId,
@@ -676,6 +747,7 @@ export function ProjectWorkbenchView({
       );
     } catch {
       evalLogStore.flush();
+      evalRunStore.flush();
       setEvalRunning(false);
       setActiveJobId(null);
     }
@@ -857,6 +929,7 @@ export function ProjectWorkbenchView({
             overviewVersion={overviewVersion}
             loading={overviewLoading}
             evalLogStore={evalLogStore}
+            evalRunStore={evalRunStore}
             isEvalRunning={evalRunning}
             onSelectSuite={(sid) => {
               router.replace(

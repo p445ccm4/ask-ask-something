@@ -18,9 +18,12 @@ from .ask_workbench_db import (
     VALID_ENVS,
     AskWorkbenchDB,
     EnvName,
+    aggregate_case_iterations,
+    compute_run_summary_from_rows,
     infer_mime_type,
     merge_expected_fields,
     normalize_attachments,
+    parse_case_ids_filter,
     slugify_id,
 )
 from .config import get_settings
@@ -133,17 +136,42 @@ class EvalJob:
     suite_id: str
     command: list[str]
     runs_requested: int = 1
+    case_ids_filter: str = ""
+    total_cases: int = 0
+    target_case_ids: list[str] = field(default_factory=list)
+    case_order: dict[str, int] = field(default_factory=dict)
     status: str = "running"  # running, completed, failed, cancelled, interrupted
     exit_code: int | None = None
     started_at: float = field(default_factory=time.time)
     finished_at: float | None = None
     lines: list[str] = field(default_factory=list)
+    active_cases: dict[tuple[str, int], dict[str, Any]] = field(default_factory=dict)
+    live_turns: dict[tuple[str, int], dict[int, dict[str, Any]]] = field(default_factory=dict)
+    _iter_reviews: dict[str, dict[int, dict[str, Any]]] = field(default_factory=dict, repr=False)
+    completed_iterations: int = 0
+    latest_summary: dict[str, Any] | None = None
     _subscribers: set[asyncio.Queue[dict[str, Any]]] = field(default_factory=set)
     _task: asyncio.Task[None] | None = field(default=None, repr=False)
 
     def publish(self, event: dict[str, Any]) -> None:
         for q in list(self._subscribers):
             q.put_nowait(event)
+
+    def to_meta(self) -> dict[str, Any]:
+        runs = max(1, int(self.runs_requested))
+        return {
+            "job_id": self.job_id,
+            "suite_id": self.suite_id,
+            "status": self.status,
+            "runs_requested": runs,
+            "case_ids_filter": self.case_ids_filter,
+            "total_cases": self.total_cases,
+            "total_iterations": self.total_cases * runs,
+            "completed_iterations": self.completed_iterations,
+            "started_at": self.started_at,
+            "finished_at": self.finished_at,
+            "active_cases_count": len(self.active_cases),
+        }
 
 
 UatJob = EvalJob
@@ -512,6 +540,7 @@ class EvalService:
                 "active_suite": None,
                 "selected_job_id": None,
                 "active_job_id": None,
+                "active_job": None,
                 "has_config": False,
                 "has_questions": False,
                 "has_results": False,
@@ -568,6 +597,7 @@ class EvalService:
             },
             "selected_job_id": selected_job,
             "active_job_id": active_job.job_id if active_job else None,
+            "active_job": active_job.to_meta() if active_job else None,
             "has_config": bool(cfg.get("endpoint")),
             "has_questions": summary_raw["total_cases"] > 0,
             "has_results": summary_raw["evaluated_cases"] > 0,
@@ -617,6 +647,128 @@ class EvalService:
         res["suite_id"] = suite["id"]
         return res
 
+    @staticmethod
+    def _overlay_live_case_detail(detail: dict[str, Any], job: EvalJob) -> dict[str, Any]:
+        canonical_cid = str(detail.get("id") or "")
+        cid_lower = canonical_cid.lower()
+        base_turns = detail.get("turns") if isinstance(detail.get("turns"), list) else []
+        existing_iters = [
+            dict(it) for it in (detail.get("iterations") or []) if isinstance(it, dict)
+        ]
+        iter_by_run: dict[int, dict[str, Any]] = {
+            int(it.get("run_index") or 1): it for it in existing_iters
+        }
+
+        live_run_indices: set[int] = set()
+        for c_key, r_idx in list(job.live_turns.keys()):
+            if c_key.lower() == cid_lower:
+                live_run_indices.add(r_idx)
+        for c_key, r_idx in list(job.active_cases.keys()):
+            if c_key.lower() == cid_lower:
+                live_run_indices.add(r_idx)
+
+        if not live_run_indices:
+            return detail
+
+        for r_idx in sorted(live_run_indices):
+            t_map: dict[int, dict[str, Any]] = {}
+            for (c_key, ri), val in list(job.live_turns.items()):
+                if c_key.lower() == cid_lower and ri == r_idx:
+                    t_map = dict(val)
+                    break
+            active_info: dict[str, Any] | None = None
+            for (c_key, ri), val in list(job.active_cases.items()):
+                if c_key.lower() == cid_lower and ri == r_idx:
+                    active_info = dict(val)
+                    break
+
+            existing = iter_by_run.get(r_idx)
+            if existing and active_info is None:
+                continue
+
+            merged_turns: list[dict[str, Any]] = []
+            seen_t: set[int] = set()
+            for bt in base_turns:
+                if not isinstance(bt, dict):
+                    continue
+                t_num = int(bt.get("turn") or (len(merged_turns) + 1))
+                seen_t.add(t_num)
+                live_t = t_map.get(t_num)
+                if live_t:
+                    raw_r: dict[str, Any] = {
+                        "text": str(live_t.get("text") or ""),
+                        "sources": list(live_t.get("sources") or []),
+                    }
+                    if live_t.get("tool_events"):
+                        raw_r["tool_events"] = list(live_t["tool_events"])
+                    if live_t.get("error"):
+                        raw_r["error"] = live_t["error"]
+                    merged_turns.append(
+                        {
+                            **bt,
+                            "turn": t_num,
+                            "raw_response": raw_r,
+                            "eval_review": dict(
+                                live_t.get("eval_review")
+                                or bt.get("eval_review")
+                                or {"status": "PENDING", "score": 0.0, "comment": ""}
+                            ),
+                            "streaming": bool(live_t.get("streaming")),
+                        }
+                    )
+                else:
+                    merged_turns.append(dict(bt))
+
+            for t_num in sorted(t_map.keys()):
+                if t_num in seen_t:
+                    continue
+                live_t = t_map[t_num]
+                raw_r = {
+                    "text": str(live_t.get("text") or ""),
+                    "sources": list(live_t.get("sources") or []),
+                }
+                if live_t.get("tool_events"):
+                    raw_r["tool_events"] = list(live_t["tool_events"])
+                if live_t.get("error"):
+                    raw_r["error"] = live_t["error"]
+                merged_turns.append(
+                    {
+                        "turn": t_num,
+                        "question": str(live_t.get("question") or ""),
+                        "expected": str(live_t.get("expected") or ""),
+                        "expected_answer": str(live_t.get("expected_answer") or ""),
+                        "expected_behavior": str(live_t.get("expected_behavior") or ""),
+                        "attachments": list(live_t.get("attachments") or []),
+                        "raw_response": raw_r,
+                        "eval_review": dict(
+                            live_t.get("eval_review")
+                            or {"status": "PENDING", "score": 0.0, "comment": ""}
+                        ),
+                        "streaming": bool(live_t.get("streaming")),
+                    }
+                )
+
+            iter_by_run[r_idx] = {
+                "run_index": r_idx,
+                "eval_review": (
+                    dict(existing["eval_review"])
+                    if existing
+                    else {"status": "PENDING", "score": 0.0, "comment": ""}
+                ),
+                "turns": merged_turns,
+                "updated_at": time.time(),
+                "live_stage": active_info.get("stage") if active_info else None,
+                "current_turn": active_info.get("current_turn") if active_info else None,
+                "total_turns": active_info.get("total_turns") if active_info else len(merged_turns),
+            }
+
+        sorted_iters = [iter_by_run[k] for k in sorted(iter_by_run.keys())]
+        out = dict(detail)
+        out["iterations"] = sorted_iters
+        if sorted_iters:
+            out["turns"] = sorted_iters[0]["turns"]
+        return out
+
     def get_case_detail(
         self,
         project_or_ws: ProjectEntry | WorkspaceEntry,
@@ -634,11 +786,15 @@ class EvalService:
             raise KeyError(
                 f"No eval suite found in {target_env.upper()} environment of project '{proj.name}'."
             )
+        clean_job_id = job_id.strip() if job_id and job_id.strip() else None
         detail = self._db.get_case_detail(
             suite["id"],
             case_id,
-            job_id=job_id.strip() if job_id and job_id.strip() else None,
+            job_id=clean_job_id,
         )
+        live_job = self._jobs.get(clean_job_id) if clean_job_id else None
+        if live_job is not None and live_job.suite_id == suite["id"] and live_job.status == "running":
+            detail = self._overlay_live_case_detail(detail, live_job)
         return {
             "found_in": "sqlite",
             "env": target_env,
@@ -1360,7 +1516,9 @@ class EvalService:
         proj = _as_project(project_or_ws)
         job_id = f"eval_{uuid4().hex[:10]}"
 
-        def _prepare_and_create() -> tuple[EnvName, dict[str, Any], dict[str, Any], str, list[str]]:
+        def _prepare_and_create() -> tuple[
+            EnvName, dict[str, Any], dict[str, Any], str, list[str], list[str], dict[str, int]
+        ]:
             target_env, suite, runner_cfg, domain_rubric, cmd, git_sha = self._prepare_run(
                 proj, req, job_id=job_id
             )
@@ -1378,10 +1536,42 @@ class EvalService:
                 config_snapshot=runner_cfg,
                 rubric_snapshot_md=domain_rubric,
             )
-            return target_env, suite, runner_cfg, domain_rubric, cmd
+            _, _, _, questions_data, _ = self._db.load_runner_inputs(suite["id"])
+            if req.case_ids and req.case_ids.strip():
+                allowed_ids = parse_case_ids_filter(req.case_ids)
+                questions_data = [
+                    q for q in questions_data if str(q.get("id")) in allowed_ids
+                ]
+            if req.limit is not None and req.limit > 0:
+                questions_data = questions_data[: req.limit]
+            target_case_ids = [str(q.get("id")) for q in questions_data if q.get("id")]
+            case_order = {cid: idx for idx, cid in enumerate(target_case_ids)}
+            return (
+                target_env,
+                suite,
+                runner_cfg,
+                domain_rubric,
+                cmd,
+                target_case_ids,
+                case_order,
+            )
 
-        target_env, suite, runner_cfg, domain_rubric, cmd = await asyncio.to_thread(
-            _prepare_and_create
+        (
+            target_env,
+            suite,
+            runner_cfg,
+            domain_rubric,
+            cmd,
+            target_case_ids,
+            case_order,
+        ) = await asyncio.to_thread(_prepare_and_create)
+
+        initial_summary = compute_run_summary_from_rows(
+            job_id,
+            [],
+            case_order=case_order,
+            runs_requested=req.runs,
+            target_ids=set(target_case_ids) if target_case_ids else None,
         )
 
         job = EvalJob(
@@ -1391,6 +1581,11 @@ class EvalService:
             suite_id=suite["id"],
             command=cmd,
             runs_requested=req.runs,
+            case_ids_filter=req.case_ids.strip(),
+            total_cases=len(target_case_ids),
+            target_case_ids=target_case_ids,
+            case_order=case_order,
+            latest_summary=initial_summary,
         )
         self._jobs[job_id] = job
         job._task = asyncio.create_task(
@@ -1427,6 +1622,70 @@ class EvalService:
         )
         return summary
 
+    def _build_job_snapshot(self, job: EvalJob) -> dict[str, Any]:
+        all_rows = [
+            row
+            for m in job._iter_reviews.values()
+            for k in sorted(m.keys())
+            for row in (m[k],)
+        ]
+        target_set = (
+            set(job.target_case_ids)
+            if job.target_case_ids
+            else (parse_case_ids_filter(job.case_ids_filter) or None)
+        )
+        summary = job.latest_summary or compute_run_summary_from_rows(
+            job.job_id,
+            all_rows,
+            case_order=job.case_order,
+            runs_requested=job.runs_requested,
+            target_ids=target_set,
+        )
+        active_cases = [dict(v) for v in job.active_cases.values()]
+        live_turns: list[dict[str, Any]] = []
+        for (cid, r_idx), t_map in job.live_turns.items():
+            for t_num in sorted(t_map.keys()):
+                entry = dict(t_map[t_num])
+                entry["case_id"] = cid
+                entry["run_index"] = r_idx
+                entry["turn"] = t_num
+                live_turns.append(entry)
+        case_results: list[dict[str, Any]] = []
+        ordered_cids = sorted(
+            job._iter_reviews.keys(),
+            key=lambda cid: (job.case_order.get(cid, 10**9), cid),
+        )
+        for cid in ordered_cids:
+            m = job._iter_reviews[cid]
+            iters = [m[k] for k in sorted(m.keys())]
+            agg = aggregate_case_iterations(iters)
+            case_results.append(
+                {
+                    "case_id": cid,
+                    "case_summary": agg,
+                    "iterations": iters,
+                }
+            )
+        runs = max(1, int(job.runs_requested))
+        total_cases = job.total_cases or int(summary.get("total_cases") or 0)
+        return {
+            "type": "snapshot",
+            "job_id": job.job_id,
+            "suite_id": job.suite_id,
+            "status": job.status,
+            "runs_requested": runs,
+            "case_ids_filter": job.case_ids_filter,
+            "total_cases": total_cases,
+            "total_iterations": total_cases * runs,
+            "completed_iterations": job.completed_iterations,
+            "started_at": job.started_at,
+            "finished_at": job.finished_at,
+            "summary": summary,
+            "active_cases": active_cases,
+            "live_turns": live_turns,
+            "case_results": case_results,
+        }
+
     async def _execute_job(
         self,
         job: EvalJob,
@@ -1437,6 +1696,7 @@ class EvalService:
         seq = 0
         log_buffer: list[tuple[int, str]] = []
         buffer_lock = asyncio.Lock()
+        pending_deltas: dict[tuple[str, int, int], list[str]] = {}
         done_flag = False
 
         def _append_log(raw_msg: str) -> None:
@@ -1448,6 +1708,37 @@ class EvalService:
                 log_buffer.append((seq, line))
                 job.publish({"type": "log", "line": line})
 
+        def _flush_pending_deltas(only_case_run: tuple[str, int] | None = None) -> None:
+            if not pending_deltas:
+                return
+            keys = (
+                [k for k in pending_deltas if k[0] == only_case_run[0] and k[1] == only_case_run[1]]
+                if only_case_run is not None
+                else list(pending_deltas.keys())
+            )
+            for key in keys:
+                chunks = pending_deltas.pop(key, None)
+                if not chunks or not job._subscribers:
+                    continue
+                joined = "".join(chunks)
+                if not joined:
+                    continue
+                cid, r_idx, t_num = key
+                cur_text = str(
+                    (job.live_turns.get((cid, r_idx), {}).get(t_num) or {}).get("text") or ""
+                )
+                offset = max(0, len(cur_text) - len(joined))
+                job.publish(
+                    {
+                        "type": "turn_delta",
+                        "case_id": cid,
+                        "run_index": r_idx,
+                        "turn": t_num,
+                        "delta": joined,
+                        "offset": offset,
+                    }
+                )
+
         async def _flush_logs() -> None:
             async with buffer_lock:
                 if not log_buffer:
@@ -1457,10 +1748,234 @@ class EvalService:
             await asyncio.to_thread(self._db.append_run_logs_batch, job.job_id, batch)
 
         async def _periodic_flusher() -> None:
+            tick = 0
             while not done_flag:
-                await asyncio.sleep(0.25)
-                if log_buffer:
+                await asyncio.sleep(0.12)
+                tick += 1
+                _flush_pending_deltas()
+                if tick % 2 == 0 and log_buffer:
                     await _flush_logs()
+
+        def _on_progress(ev: dict[str, Any]) -> None:
+            cid = str(ev.get("case_id") or "")
+            r_idx = int(ev.get("run_index") or 1)
+            job.active_cases[(cid, r_idx)] = dict(ev)
+            job.publish({"type": "case_progress", **ev})
+
+        def _on_turn_event(ev: dict[str, Any]) -> None:
+            ev_type = str(ev.get("type") or "")
+            cid = str(ev.get("case_id") or "")
+            r_idx = int(ev.get("run_index") or 1)
+            t_num = int(ev.get("turn") or 1)
+            turn_map = job.live_turns.setdefault((cid, r_idx), {})
+
+            if ev_type == "turn_started":
+                turn_map[t_num] = {
+                    "turn": t_num,
+                    "question": str(ev.get("question") or ""),
+                    "expected": str(ev.get("expected") or ""),
+                    "expected_answer": str(ev.get("expected_answer") or ""),
+                    "expected_behavior": str(ev.get("expected_behavior") or ""),
+                    "attachments": list(ev.get("attachments") or []),
+                    "text": "",
+                    "tool_events": [],
+                    "sources": [],
+                    "streaming": True,
+                }
+                if job._subscribers:
+                    job.publish(
+                        {
+                            "type": "turn_started",
+                            "case_id": cid,
+                            "run_index": r_idx,
+                            "turn": t_num,
+                            "total_turns": int(ev.get("total_turns") or 1),
+                            "question": turn_map[t_num]["question"],
+                            "expected": turn_map[t_num]["expected"],
+                            "expected_answer": turn_map[t_num]["expected_answer"],
+                            "expected_behavior": turn_map[t_num]["expected_behavior"],
+                            "attachments": turn_map[t_num]["attachments"],
+                        }
+                    )
+            elif ev_type == "turn_reset":
+                pending_deltas.pop((cid, r_idx, t_num), None)
+                entry = turn_map.setdefault(
+                    t_num,
+                    {"turn": t_num, "text": "", "tool_events": [], "sources": [], "streaming": True},
+                )
+                entry["text"] = ""
+                entry["tool_events"] = []
+                entry["sources"] = []
+                entry["streaming"] = True
+                if job._subscribers:
+                    job.publish(
+                        {
+                            "type": "turn_reset",
+                            "case_id": cid,
+                            "run_index": r_idx,
+                            "turn": t_num,
+                        }
+                    )
+            elif ev_type == "turn_delta":
+                delta = str(ev.get("text") or "")
+                if delta:
+                    entry = turn_map.setdefault(
+                        t_num,
+                        {"turn": t_num, "text": "", "tool_events": [], "sources": [], "streaming": True},
+                    )
+                    entry["text"] = f"{entry.get('text', '')}{delta}"
+                    if job._subscribers:
+                        pending_deltas.setdefault((cid, r_idx, t_num), []).append(delta)
+            elif ev_type == "turn_tool_event":
+                tev = ev.get("event")
+                if tev is not None:
+                    entry = turn_map.setdefault(
+                        t_num,
+                        {"turn": t_num, "text": "", "tool_events": [], "sources": [], "streaming": True},
+                    )
+                    entry.setdefault("tool_events", []).append(tev)
+                    if job._subscribers:
+                        job.publish(
+                            {
+                                "type": "turn_tool_event",
+                                "case_id": cid,
+                                "run_index": r_idx,
+                                "turn": t_num,
+                                "event": tev,
+                            }
+                        )
+            elif ev_type == "turn_sources":
+                srcs = list(ev.get("sources") or [])
+                entry = turn_map.setdefault(
+                    t_num,
+                    {"turn": t_num, "text": "", "tool_events": [], "sources": [], "streaming": True},
+                )
+                entry["sources"] = srcs
+                if job._subscribers:
+                    job.publish(
+                        {
+                            "type": "turn_sources",
+                            "case_id": cid,
+                            "run_index": r_idx,
+                            "turn": t_num,
+                            "sources": srcs,
+                        }
+                    )
+            elif ev_type == "turn_completed":
+                tr = ev.get("turn_record") or {}
+                raw_r = tr.get("raw_response") or {}
+                chunks = pending_deltas.pop((cid, r_idx, t_num), None)
+                if chunks and job._subscribers:
+                    joined = "".join(chunks)
+                    if joined:
+                        cur_text = str(
+                            (turn_map.get(t_num) or {}).get("text") or raw_r.get("text") or ""
+                        )
+                        job.publish(
+                            {
+                                "type": "turn_delta",
+                                "case_id": cid,
+                                "run_index": r_idx,
+                                "turn": t_num,
+                                "delta": joined,
+                                "offset": max(0, len(cur_text) - len(joined)),
+                            }
+                        )
+                prev_entry = turn_map.get(t_num) or {}
+                turn_map[t_num] = {
+                    **prev_entry,
+                    "turn": t_num,
+                    "question": str(tr.get("question") or prev_entry.get("question") or ""),
+                    "expected": str(tr.get("expected") or prev_entry.get("expected") or ""),
+                    "expected_answer": str(
+                        tr.get("expected_answer") or prev_entry.get("expected_answer") or ""
+                    ),
+                    "expected_behavior": str(
+                        tr.get("expected_behavior") or prev_entry.get("expected_behavior") or ""
+                    ),
+                    "attachments": list(
+                        tr.get("attachments") or prev_entry.get("attachments") or []
+                    ),
+                    "text": str(raw_r.get("text") or ""),
+                    "sources": list(raw_r.get("sources") or []),
+                    "tool_events": list(raw_r.get("tool_events") or []),
+                    "error": raw_r.get("error"),
+                    "eval_review": tr.get("eval_review"),
+                    "streaming": False,
+                }
+                if job._subscribers:
+                    job.publish(
+                        {
+                            "type": "turn_completed",
+                            "case_id": cid,
+                            "run_index": r_idx,
+                            "turn": t_num,
+                            "text": turn_map[t_num]["text"],
+                            "sources": turn_map[t_num]["sources"],
+                            "tool_events": turn_map[t_num]["tool_events"],
+                            "error": turn_map[t_num].get("error"),
+                            "eval_review": turn_map[t_num].get("eval_review"),
+                        }
+                    )
+
+        def _on_case_complete(run_idx: int, record: dict[str, Any]) -> None:
+            cid = str(record.get("id") or "")
+            if not cid:
+                return
+            _flush_pending_deltas((cid, int(run_idx)))
+            job.active_cases.pop((cid, int(run_idx)), None)
+            job.live_turns.pop((cid, int(run_idx)), None)
+
+            conv_rev = record.get("eval_review") or {}
+            st = str(conv_rev.get("status") or "PENDING").upper()
+            if st not in ("PASS", "PARTIAL", "FAIL"):
+                st = "PENDING"
+            iter_row = {
+                "case_id": cid,
+                "run_index": int(run_idx),
+                "status": st,
+                "score": float(conv_rev.get("score") or 0.0),
+                "comment": str(conv_rev.get("comment") or ""),
+                "updated_at": time.time(),
+            }
+            job._iter_reviews.setdefault(cid, {})[int(run_idx)] = iter_row
+            job.completed_iterations = sum(len(m) for m in job._iter_reviews.values())
+
+            case_iters = [
+                job._iter_reviews[cid][k] for k in sorted(job._iter_reviews[cid].keys())
+            ]
+            case_agg = aggregate_case_iterations(case_iters)
+            all_rows = [
+                row
+                for m in job._iter_reviews.values()
+                for k in sorted(m.keys())
+                for row in (m[k],)
+            ]
+            target_set = (
+                set(job.target_case_ids)
+                if job.target_case_ids
+                else (parse_case_ids_filter(job.case_ids_filter) or None)
+            )
+            summary = compute_run_summary_from_rows(
+                job.job_id,
+                all_rows,
+                case_order=job.case_order,
+                runs_requested=job.runs_requested,
+                target_ids=target_set,
+            )
+            job.latest_summary = summary
+            job.publish(
+                {
+                    "type": "case_result",
+                    "case_id": cid,
+                    "run_index": int(run_idx),
+                    "total_runs": job.runs_requested,
+                    "completed_iterations": job.completed_iterations,
+                    "case_summary": case_agg,
+                    "iteration_review": iter_row,
+                    "summary": summary,
+                }
+            )
 
         flusher_task = asyncio.create_task(_periodic_flusher())
 
@@ -1479,6 +1994,9 @@ class EvalService:
                 fixtures_dir=self._fixtures_dir,
                 artifacts_dir=self._artifacts_dir,
                 log_callback=_append_log,
+                on_case_complete=_on_case_complete,
+                on_progress=_on_progress,
+                on_turn_event=_on_turn_event,
             )
 
             job.exit_code = 0
@@ -1491,6 +2009,7 @@ class EvalService:
                 status=job.status,
                 exit_code=0,
             )
+            job.latest_summary = summary
             job.publish(
                 {
                     "type": "done",
@@ -1512,6 +2031,7 @@ class EvalService:
                 status="cancelled",
                 exit_code=-2,
             )
+            job.latest_summary = summary
             job.publish(
                 {
                     "type": "done",
@@ -1533,6 +2053,7 @@ class EvalService:
                 status="failed",
                 exit_code=-1,
             )
+            job.latest_summary = summary
             job.publish(
                 {
                     "type": "done",
@@ -1549,6 +2070,9 @@ class EvalService:
                 await flusher_task
             except asyncio.CancelledError:
                 pass
+            _flush_pending_deltas()
+            job.active_cases.clear()
+            job.live_turns.clear()
             await _flush_logs()
             self._prune_finished_jobs()
 
@@ -1589,6 +2113,7 @@ class EvalService:
             suite_id=run_rec["suite_id"],
             command=run_rec["command"],
             runs_requested=run_rec.get("runs_requested", 1),
+            case_ids_filter=run_rec.get("case_ids_filter", ""),
             status=run_rec["status"],
             exit_code=run_rec["exit_code"],
             started_at=run_rec["started_at"],
@@ -1599,11 +2124,30 @@ class EvalService:
     async def stream_job(self, job_id: str) -> AsyncIterator[dict[str, Any]]:
         if job_id not in self._jobs:
             job = await asyncio.to_thread(self.get_job, job_id)
-            for line in job.lines:
-                yield {"type": "log", "line": line}
             summary = await asyncio.to_thread(
                 self._db.compute_run_summary, job.job_id, suite_id=job.suite_id
             )
+            runs = max(1, int(job.runs_requested))
+            total_cases = int(summary.get("total_cases") or 0)
+            yield {
+                "type": "snapshot",
+                "job_id": job.job_id,
+                "suite_id": job.suite_id,
+                "status": job.status,
+                "runs_requested": runs,
+                "case_ids_filter": job.case_ids_filter,
+                "total_cases": total_cases,
+                "total_iterations": total_cases * runs,
+                "completed_iterations": int(summary.get("completed_iterations") or 0),
+                "started_at": job.started_at,
+                "finished_at": job.finished_at,
+                "summary": summary,
+                "active_cases": [],
+                "live_turns": [],
+                "case_results": [],
+            }
+            for line in job.lines:
+                yield {"type": "log", "line": line}
             yield {
                 "type": "done",
                 "status": job.status,
@@ -1617,10 +2161,15 @@ class EvalService:
         q: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
         job._subscribers.add(q)
         try:
-            for line in list(job.lines):
+            snapshot_ev = self._build_job_snapshot(job)
+            initial_lines = list(job.lines)
+            is_running = job.status == "running"
+
+            yield snapshot_ev
+            for line in initial_lines:
                 yield {"type": "log", "line": line}
-            if job.status != "running":
-                summary = await asyncio.to_thread(
+            if not is_running:
+                summary = job.latest_summary or await asyncio.to_thread(
                     self._db.compute_run_summary, job.job_id, suite_id=job.suite_id
                 )
                 yield {
