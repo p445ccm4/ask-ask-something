@@ -1584,6 +1584,15 @@ async def _download_and_inspect_artifacts(
     return artifacts_out
 
 
+async def _invoke_hook(hook: Callable[..., Any] | None, *args: Any, **kwargs: Any) -> None:
+    if hook is None:
+        return
+    res = hook(*args, **kwargs)
+    if asyncio.iscoroutine(res):
+        await res
+
+
+
 async def execute_turn(
     history_turns: list[dict[str, str]],
     question: str,
@@ -1597,6 +1606,7 @@ async def execute_turn(
     session_id: str | None = None,
     user_id: str | None = None,
     attachments: list[dict[str, Any]] | None = None,
+    on_stream_event: Callable[[dict[str, Any]], Awaitable[None] | None] | None = None,
 ) -> dict[str, Any]:
     """Execute one conversation turn against the configured agent endpoint with retries."""
     resolved_cfg = _apply_endpoint_autodetect(config)
@@ -1619,6 +1629,8 @@ async def execute_turn(
     )
 
     for attempt in range(max_retries):
+        if attempt > 0 and on_stream_event is not None:
+            await _invoke_hook(on_stream_event, {"type": "reset"})
         answer_parts: list[str] = []
         adk_partial_parts: list[str] = []
         adk_final_parts: list[str] = []
@@ -1631,6 +1643,7 @@ async def execute_turn(
         authors: list[str] = []
         stream_error: str | None = None
         retry_after_s: float | None = None
+        saw_partial = False
 
         try:
             if rate_limiter is not None:
@@ -1661,6 +1674,13 @@ async def execute_turn(
                     raw_json = response.json()
                     if adapter is not None and hasattr(adapter, "parse_response"):
                         parsed = adapter.parse_response(raw_json)
+                        if on_stream_event is not None:
+                            for tev in parsed.get("tool_events") or []:
+                                await _invoke_hook(on_stream_event, {"type": "tool_event", "event": tev})
+                            if parsed.get("sources"):
+                                await _invoke_hook(on_stream_event, {"type": "sources", "sources": list(parsed["sources"])})
+                            if parsed.get("text"):
+                                await _invoke_hook(on_stream_event, {"type": "delta", "text": str(parsed["text"])})
                         return {"raw_response": parsed, "error": parsed.get("error")}
                     if resp_mode == "adk-json":
                         stream_error = _parse_adk_event(
@@ -1679,6 +1699,21 @@ async def execute_turn(
                         stream_error = _parse_json_payload(
                             raw_json, resp_cfg, answer_parts, sources, tool_events=tool_events
                         )
+                    if on_stream_event is not None:
+                        for tev in tool_events:
+                            await _invoke_hook(on_stream_event, {"type": "tool_event", "event": tev})
+                        if sources:
+                            await _invoke_hook(on_stream_event, {"type": "sources", "sources": list(sources)})
+                        if resp_mode == "adk-json":
+                            txt = (
+                                "\n\n".join(p.strip() for p in adk_final_parts if p.strip()).strip()
+                                if adk_final_parts
+                                else "".join(adk_partial_parts).strip()
+                            )
+                        else:
+                            txt = "".join(answer_parts).strip()
+                        if txt:
+                            await _invoke_hook(on_stream_event, {"type": "delta", "text": txt})
             else:
                 async with client.stream(
                     "POST", endpoint_url, headers=headers, json=request_body
@@ -1710,6 +1745,13 @@ async def execute_turn(
                             if adapter is not None and hasattr(adapter, "parse_response"):
                                 raw_lines.append(line)
                                 continue
+
+                            prev_ans_len = len(answer_parts)
+                            prev_partial_len = len(adk_partial_parts)
+                            prev_final_len = len(adk_final_parts)
+                            prev_src_len = len(sources)
+                            prev_tool_len = len(tool_events)
+
                             try:
                                 payload = json.loads(line)
                                 if resp_mode == "adk-stream":
@@ -1741,8 +1783,56 @@ async def execute_turn(
                                 else:
                                     answer_parts.append(line)
 
+                            if on_stream_event is not None:
+                                if len(tool_events) > prev_tool_len:
+                                    for tev in tool_events[prev_tool_len:]:
+                                        await _invoke_hook(
+                                            on_stream_event,
+                                            {"type": "tool_event", "event": tev},
+                                        )
+                                if len(sources) > prev_src_len:
+                                    await _invoke_hook(
+                                        on_stream_event,
+                                        {"type": "sources", "sources": list(sources)},
+                                    )
+                                if resp_mode == "adk-stream":
+                                    if len(adk_partial_parts) > prev_partial_len:
+                                        saw_partial = True
+                                        delta = "".join(adk_partial_parts[prev_partial_len:])
+                                        if delta:
+                                            await _invoke_hook(
+                                                on_stream_event,
+                                                {"type": "delta", "text": delta},
+                                            )
+                                    elif len(adk_final_parts) > prev_final_len and not saw_partial:
+                                        chunk = "\n\n".join(
+                                            p.strip()
+                                            for p in adk_final_parts[prev_final_len:]
+                                            if p.strip()
+                                        )
+                                        if chunk:
+                                            prefix = "\n\n" if prev_final_len > 0 else ""
+                                            await _invoke_hook(
+                                                on_stream_event,
+                                                {"type": "delta", "text": prefix + chunk},
+                                            )
+                                elif len(answer_parts) > prev_ans_len:
+                                    delta = "".join(answer_parts[prev_ans_len:])
+                                    if delta:
+                                        await _invoke_hook(
+                                            on_stream_event,
+                                            {"type": "delta", "text": delta},
+                                        )
+
                         if adapter is not None and hasattr(adapter, "parse_response"):
                             parsed = adapter.parse_response(raw_lines)
+                            if on_stream_event is not None:
+                                for tev in parsed.get("tool_events") or []:
+                                    await _invoke_hook(on_stream_event, {"type": "tool_event", "event": tev})
+                                if parsed.get("sources"):
+                                    await _invoke_hook(on_stream_event, {"type": "sources", "sources": list(parsed["sources"])})
+                                if parsed.get("text"):
+                                    await _invoke_hook(on_stream_event, {"type": "delta", "text": str(parsed["text"])})
                             return {"raw_response": parsed, "error": parsed.get("error")}
         except Exception as exc:
             stream_error = str(exc) or exc.__class__.__name__
@@ -2685,6 +2775,8 @@ async def run_eval_batch(
     artifacts_dir: Path | None = None,
     log_callback: Callable[[str], None] | None = None,
     on_case_complete: Callable[[int, dict[str, Any]], Awaitable[None] | None] | None = None,
+    on_progress: Callable[[dict[str, Any]], Awaitable[None] | None] | None = None,
+    on_turn_event: Callable[[dict[str, Any]], Awaitable[None] | None] | None = None,
 ) -> list[dict[str, Any]]:
     """Run all filtered eval conversations across arbitrary N runs concurrently and persist results."""
 
@@ -2825,6 +2917,26 @@ async def run_eval_batch(
             async with semaphore:
                 _emit(f"{prefix} Starting {q_id} ({len(turns)} turn(s))")
                 t0 = time.perf_counter()
+                planned_turns = (
+                    min(len(turns), target_turn)
+                    if target_turn is not None
+                    else len(turns)
+                )
+                if on_progress is not None:
+                    await _invoke_hook(
+                        on_progress,
+                        {
+                            "case_id": q_id,
+                            "run_index": run_idx,
+                            "total_runs": total_runs,
+                            "case_index": case_idx,
+                            "total_cases": total_cases,
+                            "stage": "started",
+                            "current_turn": 0,
+                            "total_turns": planned_turns,
+                            "started_at": time.time(),
+                        },
+                    )
 
                 history_turns: list[dict[str, str]] = []
                 turn_records: list[dict[str, Any]] = []
@@ -2870,6 +2982,18 @@ async def run_eval_batch(
                             turn_records.append(cached_tr)
                             runtime_atts_by_turn.append([])
                             replayed_turn_indices.add(len(turn_records) - 1)
+                            if on_turn_event is not None:
+                                await _invoke_hook(
+                                    on_turn_event,
+                                    {
+                                        "type": "turn_completed",
+                                        "case_id": q_id,
+                                        "run_index": run_idx,
+                                        "turn": t_idx,
+                                        "total_turns": planned_turns,
+                                        "turn_record": cached_tr,
+                                    },
+                                )
                             continue
 
                         persisted_atts, runtime_atts = await asyncio.to_thread(
@@ -2879,6 +3003,37 @@ async def run_eval_batch(
                             max_bytes=max_att_bytes,
                         )
 
+                        if on_progress is not None:
+                            await _invoke_hook(
+                                on_progress,
+                                {
+                                    "case_id": q_id,
+                                    "run_index": run_idx,
+                                    "total_runs": total_runs,
+                                    "case_index": case_idx,
+                                    "total_cases": total_cases,
+                                    "stage": "running_turn",
+                                    "current_turn": t_idx,
+                                    "total_turns": planned_turns,
+                                },
+                            )
+                        if on_turn_event is not None:
+                            await _invoke_hook(
+                                on_turn_event,
+                                {
+                                    "type": "turn_started",
+                                    "case_id": q_id,
+                                    "run_index": run_idx,
+                                    "turn": t_idx,
+                                    "total_turns": planned_turns,
+                                    "question": question,
+                                    "expected": turn["expected"],
+                                    "expected_answer": turn["expected_answer"],
+                                    "expected_behavior": turn["expected_behavior"],
+                                    "attachments": persisted_atts,
+                                },
+                            )
+
                         if session_error:
                             raw_response: dict[str, Any] = {
                                 "text": "",
@@ -2886,6 +3041,28 @@ async def run_eval_batch(
                                 "error": session_error,
                             }
                         else:
+                            async def _handle_stream_event(ev: dict[str, Any]) -> None:
+                                if on_turn_event is None:
+                                    return
+                                ev_type = str(ev.get("type") or "")
+                                mapped_type = {
+                                    "delta": "turn_delta",
+                                    "tool_event": "turn_tool_event",
+                                    "sources": "turn_sources",
+                                    "reset": "turn_reset",
+                                }.get(ev_type)
+                                if not mapped_type:
+                                    return
+                                payload_ev = {
+                                    **ev,
+                                    "type": mapped_type,
+                                    "case_id": q_id,
+                                    "run_index": run_idx,
+                                    "turn": t_idx,
+                                    "total_turns": planned_turns,
+                                }
+                                await _invoke_hook(on_turn_event, payload_ev)
+
                             exec_data = await execute_turn(
                                 history_turns=list(history_turns),
                                 question=question,
@@ -2897,6 +3074,7 @@ async def run_eval_batch(
                                 session_id=adk_session_id,
                                 user_id=adk_user_id if req_format == "adk-reasoning-engine" else None,
                                 attachments=runtime_atts or None,
+                                on_stream_event=_handle_stream_event if on_turn_event is not None else None,
                             )
                             raw_response = exec_data["raw_response"]
 
@@ -2960,6 +3138,19 @@ async def run_eval_batch(
 
                         turn_records.append(turn_record)
                         runtime_atts_by_turn.append(runtime_atts)
+
+                        if on_turn_event is not None:
+                            await _invoke_hook(
+                                on_turn_event,
+                                {
+                                    "type": "turn_completed",
+                                    "case_id": q_id,
+                                    "run_index": run_idx,
+                                    "turn": t_idx,
+                                    "total_turns": planned_turns,
+                                    "turn_record": turn_record,
+                                },
+                            )
 
                     should_fetch_session = (
                         use_adk_session
@@ -3042,6 +3233,21 @@ async def run_eval_batch(
                             explicit_token=explicit_token,
                             extra_headers=req_cfg.get("extra_headers"),
                         )
+
+                if evaluate and on_progress is not None:
+                    await _invoke_hook(
+                        on_progress,
+                        {
+                            "case_id": q_id,
+                            "run_index": run_idx,
+                            "total_runs": total_runs,
+                            "case_index": case_idx,
+                            "total_cases": total_cases,
+                            "stage": "judging",
+                            "current_turn": len(turn_records),
+                            "total_turns": planned_turns,
+                        },
+                    )
 
                 for idx_tr, turn_record in enumerate(turn_records):
                     if idx_tr in replayed_turn_indices:
