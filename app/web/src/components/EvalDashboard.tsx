@@ -29,6 +29,7 @@ import {
   GitCompare,
   History,
   Info,
+  Layers,
   Loader2,
   PanelLeftClose,
   PanelLeftOpen,
@@ -51,6 +52,7 @@ import {
   User,
   X,
 } from "lucide-react";
+import { ActiveJobsPopover } from "@/components/ActiveJobsPopover";
 import { CaseEvalHistoryModal } from "@/components/CaseEvalHistoryModal";
 import { CompareRunsPanel } from "@/components/CompareRunsPanel";
 import {
@@ -59,6 +61,7 @@ import {
 } from "@/components/EvalArtifactPreview";
 import { EvalTranscriptCanvas } from "@/components/EvalTranscriptCanvas";
 import { ExpectationCommentCard } from "@/components/ExpectationCommentCard";
+import { LatestRunSummaryPane } from "@/components/LatestRunSummaryPane";
 import { LiveRunBanner } from "@/components/LiveRunBanner";
 import { RunResultsDetail } from "@/components/RunResultsDetail";
 import { SuiteSwitcher } from "@/components/SuiteSwitcher";
@@ -80,9 +83,11 @@ import {
   type DraftCaseRecord,
 } from "@/lib/draftCases";
 import { detectEndpointTarget } from "@/lib/endpointTarget";
+import { readEvalActorName, writeEvalActorName } from "@/lib/evalActor";
 import type { EvalRunStore } from "@/lib/evalRunStore";
 import {
   formatRelativeTime,
+  formatRunDateTime,
   formatRunTimeLabel,
 } from "@/lib/evalFormat";
 import {
@@ -127,6 +132,7 @@ interface EvalDashboardProps {
   loading: boolean;
   evalRunStore: EvalRunStore;
   isEvalRunning: boolean;
+  isStartingRun?: boolean;
   onSelectSuite: (suiteId: string) => void;
   onSelectJobId?: (jobId: string) => void;
   onRefresh: () => void;
@@ -135,6 +141,8 @@ interface EvalDashboardProps {
     case_ids?: string;
     turn?: number;
     runs?: number;
+    source_job_id?: string;
+    triggered_by?: string;
   }) => void;
   onCancelRun?: (jobId?: string) => void;
   onAskReference: (token: string) => void;
@@ -319,6 +327,7 @@ export function EvalDashboard({
   loading,
   evalRunStore,
   isEvalRunning,
+  isStartingRun = false,
   onSelectSuite,
   onSelectJobId,
   onRefresh,
@@ -338,9 +347,19 @@ export function EvalDashboard({
   );
   const [viewPriorDuringRun, setViewPriorDuringRun] = useState(false);
 
+  const [actorName, setActorName] = useState("");
+  useEffect(() => {
+    setActorName(readEvalActorName());
+  }, []);
+  const handleActorNameChange = useCallback((next: string) => {
+    setActorName(next);
+    writeEvalActorName(next);
+  }, []);
+
   useEffect(() => {
     setViewPriorDuringRun(false);
   }, [activeJobId]);
+  const [selectedLatestInHistory, setSelectedLatestInHistory] = useState(false);
   // Dropdown & popover open states
   const [exportMenuOpen, setExportMenuOpen] = useState(false);
   const [runMenuOpen, setRunMenuOpen] = useState(false);
@@ -513,6 +532,14 @@ export function EvalDashboard({
   const activeSuite = overview?.active_suite || null;
   const resolvedSuiteId = activeSuite?.id || activeSuiteId || "";
 
+  const suiteActiveJobs = useMemo(
+    () =>
+      (overview?.active_jobs || []).filter(
+        (j) => !resolvedSuiteId || j.suite_id === resolvedSuiteId
+      ),
+    [overview?.active_jobs, resolvedSuiteId]
+  );
+
   const runningJobId =
     activeJobId ||
     (liveSnapshot.status === "running" ? liveSnapshot.jobId : null);
@@ -523,7 +550,9 @@ export function EvalDashboard({
         liveSnapshot.suiteId === resolvedSuiteId)
   );
   const isViewingLiveRun = Boolean(
-    liveJobMatchesSuite && !selectedJobId && !viewPriorDuringRun
+    liveJobMatchesSuite &&
+      (!selectedJobId || liveSnapshot.jobId === selectedJobId) &&
+      !viewPriorDuringRun
   );
   const effectiveJobId =
     selectedJobId || (isViewingLiveRun && runningJobId ? runningJobId : "");
@@ -854,6 +883,7 @@ export function EvalDashboard({
   const openRunHistoryModal = useCallback(
     (tab: "logs" | "compare" = "logs") => {
       setHistoryTab(tab);
+      setSelectedLatestInHistory(false);
       if (tab === "logs") {
         const runsList = overview?.runs || [];
         const defaultRun =
@@ -2189,12 +2219,14 @@ export function EvalDashboard({
           {!isFollowUp && overview?.has_config && (
             <button
               type="button"
-              disabled={isEvalRunning}
+              disabled={Boolean(isStartingRun)}
               onClick={() => {
                 onStartRun({
                   suite_id: resolvedSuiteId,
                   case_ids: displayCaseDetail.id,
                   turn: turnNumber,
+                  source_job_id: effectiveJobId || undefined,
+                  triggered_by: actorName.trim() || undefined,
                 });
               }}
               title={`Replay from Turn ${turnNumber}`}
@@ -2218,7 +2250,9 @@ export function EvalDashboard({
       activeFollowUp?.streaming,
       editingPromptKey,
       overview?.has_config,
-      isEvalRunning,
+      isStartingRun,
+      effectiveJobId,
+      actorName,
       onStartRun,
       resolvedSuiteId,
       updateFollowUpByCaseId,
@@ -3348,19 +3382,27 @@ export function EvalDashboard({
         selectedJobId={selectedJobId}
         viewPriorDuringRun={viewPriorDuringRun}
         onToggleViewPrior={() => setViewPriorDuringRun((prev) => !prev)}
+        onReturnToLatest={() => onSelectJobId?.("")}
         onCancelRun={(jid) => onCancelRun?.(jid)}
         onOpenHistoryModal={() => openRunHistoryModal("logs")}
       />
 
-      {/* PAST RUN BANNER */}
-      {selectedJobId && (
+      {/* RUN SNAPSHOT BANNER (shown for completed or archived ?job= views) */}
+      {selectedJobId && !(isViewingLiveRun && liveSnapshot.status === "running") && (
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-bea-blue/30 bg-bea-blue/10 px-5 py-1.5 text-xs">
           <div className="flex flex-wrap items-center gap-2 text-bea-text-strong">
             <History className="size-3.5 shrink-0 text-bea-blue" aria-hidden="true" />
             <span>
-              Viewing past test run{" "}
+              Viewing run snapshot{" "}
               <span className="font-mono font-bold">{selectedJobId}</span>
             </span>
+            {selectedRunRecord?.triggered_by && (
+              <span className="inline-flex items-center gap-1 text-bea-text-secondary">
+                <span>·</span>
+                <User className="size-3.5 shrink-0" aria-hidden="true" />
+                <span>{selectedRunRecord.triggered_by}</span>
+              </span>
+            )}
             {selectedRunRecord?.runs_requested &&
               selectedRunRecord.runs_requested > 1 && (
                 <span className="font-mono text-bea-text-secondary">
@@ -3763,7 +3805,7 @@ export function EvalDashboard({
                     />
                     <span className="shrink-0">
                       ·{" "}
-                      {isEvalRunning
+                      {isViewingLiveRun
                         ? "Running tests..."
                         : `Last run ${formatRelativeTime(
                             overview?.results_updated_at
@@ -3814,8 +3856,15 @@ export function EvalDashboard({
                 </div>
               </div>
 
-              {/* Right: Test Set Icon-Only Toolbar (Refresh + History + Export/Import + Run Tests) */}
+              {/* Right: Test Set Icon-Only Toolbar (Active Jobs + Refresh + History + Export/Import + Run Tests) */}
               <div className="flex shrink-0 flex-wrap items-center gap-1.5 lg:flex-nowrap">
+                <ActiveJobsPopover
+                  activeJobs={suiteActiveJobs}
+                  selectedJobId={selectedJobId}
+                  onWatchJob={(jid) => onSelectJobId?.(jid)}
+                  onCancelJob={(jid) => onCancelRun?.(jid)}
+                />
+
                 <button
                   type="button"
                   onClick={onRefresh}
@@ -3942,7 +3991,7 @@ export function EvalDashboard({
                 <div className="relative" ref={runMenuRef}>
                   <button
                     type="button"
-                    disabled={!projectId}
+                    disabled={!projectId || Boolean(isStartingRun)}
                     aria-haspopup="menu"
                     aria-expanded={runMenuOpen}
                     onClick={() => {
@@ -3951,15 +4000,21 @@ export function EvalDashboard({
                       setRunMenuOpen(next);
                     }}
                     title={
-                      isEvalRunning
-                        ? "Tests running — view results or cancel"
-                        : "Run Tests (1x, 5x, 10x, or custom N)"
+                      isStartingRun
+                        ? "Starting test run..."
+                        : isEvalRunning
+                          ? "Tests running — start another run or inspect active runs"
+                          : "Run Tests (1x, 5x, 10x, or custom N)"
                     }
                     aria-label="Run Tests"
                     className="btn btn-sm btn-primary gap-1 px-2"
                   >
-                    <Play className="size-3.5 shrink-0" aria-hidden="true" />
-                    {isEvalRunning && (
+                    {isStartingRun ? (
+                      <Loader2 className="size-3.5 shrink-0 animate-spin" aria-hidden="true" />
+                    ) : (
+                      <Play className="size-3.5 shrink-0" aria-hidden="true" />
+                    )}
+                    {(suiteActiveJobs.length > 0 || isEvalRunning) && !isStartingRun && (
                       <span
                         aria-hidden="true"
                         className="size-1.5 shrink-0 animate-pulse rounded-full bg-white"
@@ -4024,10 +4079,26 @@ export function EvalDashboard({
                         </div>
                       </div>
 
+                      {/* Optional Actor Label */}
+                      <div className="mb-2 flex items-center gap-1.5 rounded-lg border border-bea-border bg-bea-surface-subtle px-2 py-1.5">
+                        <User
+                          className="size-3.5 shrink-0 text-bea-text-secondary"
+                          aria-hidden="true"
+                        />
+                        <input
+                          type="text"
+                          value={actorName}
+                          onChange={(e) => handleActorNameChange(e.target.value)}
+                          placeholder="Run as (optional)"
+                          aria-label="Run as actor name"
+                          className="w-full bg-transparent text-xs text-bea-text-strong placeholder:text-bea-text-secondary focus:outline-none"
+                        />
+                      </div>
+
                       <button
                         type="button"
                         disabled={
-                          isEvalRunning ||
+                          Boolean(isStartingRun) ||
                           !overview?.has_config ||
                           !overview?.has_questions
                         }
@@ -4036,6 +4107,7 @@ export function EvalDashboard({
                           onStartRun({
                             suite_id: resolvedSuiteId,
                             runs: suiteRunCount,
+                            triggered_by: actorName.trim() || undefined,
                           });
                         }}
                         className="dropdown-item text-xs disabled:cursor-not-allowed disabled:opacity-45"
@@ -4055,7 +4127,7 @@ export function EvalDashboard({
                       <button
                         type="button"
                         disabled={
-                          isEvalRunning ||
+                          Boolean(isStartingRun) ||
                           !overview?.has_config ||
                           failingIds.length === 0
                         }
@@ -4065,6 +4137,7 @@ export function EvalDashboard({
                             suite_id: resolvedSuiteId,
                             case_ids: failingIds.join(","),
                             runs: suiteRunCount,
+                            triggered_by: actorName.trim() || undefined,
                           });
                         }}
                         className="dropdown-item text-xs disabled:cursor-not-allowed disabled:opacity-45"
@@ -4081,7 +4154,7 @@ export function EvalDashboard({
                         </span>
                       </button>
 
-                      {isEvalRunning && activeJobId && (
+                      {isViewingLiveRun && activeJobId && (
                         <>
                           <div className="my-1 border-t border-bea-border" />
                           <button
@@ -4232,9 +4305,9 @@ export function EvalDashboard({
                         </span>
                       </span>
                     )}
-                    {selectedJobId && (
+                    {selectedJobId && !(isViewingLiveRun && liveSnapshot.status === "running") && (
                       <span className="tag tag-neutral py-0 text-[10px]">
-                        Past Run (Read-only)
+                        <span>Run snapshot</span>
                       </span>
                     )}
                     {!selectedJobId &&
@@ -4364,8 +4437,33 @@ export function EvalDashboard({
                         : ""}
                     </span>
                     {caseUpdatedAt && (
-                      <span>· Updated {formatRelativeTime(caseUpdatedAt)}</span>
+                      <span title={formatRunDateTime(caseUpdatedAt)}>
+                        · Updated {formatRelativeTime(caseUpdatedAt)}
+                      </span>
                     )}
+                    {!effectiveJobId &&
+                      (displayCaseDetail?.job_id || activeCaseSummary?.job_id) && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const srcJobId =
+                              displayCaseDetail?.job_id || activeCaseSummary?.job_id;
+                            const targetCaseId =
+                              displayCaseDetail?.id ||
+                              activeCaseSummary?.id ||
+                              selectedCaseId;
+                            if (srcJobId && targetCaseId) {
+                              jumpToCaseSnapshot(targetCaseId, srcJobId);
+                            }
+                          }}
+                          title={`Open run snapshot ${
+                            displayCaseDetail?.job_id || activeCaseSummary?.job_id
+                          }`}
+                          className="cursor-pointer font-mono text-bea-blue hover:underline"
+                        >
+                          · from {displayCaseDetail?.job_id || activeCaseSummary?.job_id}
+                        </button>
+                      )}
                   </div>
                 </div>
               </div>
@@ -4502,7 +4600,7 @@ export function EvalDashboard({
                   <div className="relative" ref={detailRunMenuRef}>
                     <button
                       type="button"
-                      disabled={isEvalRunning || !displayCaseDetail}
+                      disabled={Boolean(isStartingRun) || !displayCaseDetail}
                       aria-haspopup="menu"
                       aria-expanded={detailRunMenuOpen}
                       onClick={() => {
@@ -4510,17 +4608,29 @@ export function EvalDashboard({
                         closeAllMenus();
                         setDetailRunMenuOpen(next);
                       }}
-                      title={`Run ${selectedCaseId} (1x, 5x, 10x, or custom N)`}
+                      title={
+                        isStartingRun
+                          ? "Starting eval run..."
+                          : `Run ${selectedCaseId} (1x, 5x, 10x, or custom N)`
+                      }
                       aria-label="Run Case"
                       className="btn btn-sm btn-primary gap-1 px-2"
                     >
-                      <Play className="size-3.5 shrink-0" aria-hidden="true" />
-                      {isEvalRunning && (
-                        <span
+                      {isStartingRun ? (
+                        <Loader2
+                          className="size-3.5 shrink-0 animate-spin"
                           aria-hidden="true"
-                          className="size-1.5 shrink-0 animate-pulse rounded-full bg-white"
                         />
+                      ) : (
+                        <Play className="size-3.5 shrink-0" aria-hidden="true" />
                       )}
+                      {(suiteActiveJobs.length > 0 || isEvalRunning) &&
+                        !isStartingRun && (
+                          <span
+                            aria-hidden="true"
+                            className="size-1.5 shrink-0 animate-pulse rounded-full bg-white"
+                          />
+                        )}
                       <ChevronDown
                         className={`size-3 shrink-0 transition-transform ${
                           detailRunMenuOpen ? "rotate-180" : ""
@@ -4579,18 +4689,35 @@ export function EvalDashboard({
                           </div>
                         </div>
 
+                        {/* Optional Actor Label */}
+                        <div className="mb-2 flex items-center gap-1.5 rounded-lg border border-bea-border bg-bea-surface-subtle px-2 py-1.5">
+                          <User
+                            className="size-3.5 shrink-0 text-bea-text-secondary"
+                            aria-hidden="true"
+                          />
+                          <input
+                            type="text"
+                            value={actorName}
+                            onChange={(e) => handleActorNameChange(e.target.value)}
+                            placeholder="Run as (optional)"
+                            aria-label="Run as actor name"
+                            className="w-full bg-transparent text-xs text-bea-text-strong placeholder:text-bea-text-secondary focus:outline-none"
+                          />
+                        </div>
+
                         <button
                           type="button"
-                          disabled={isEvalRunning}
+                          disabled={Boolean(isStartingRun)}
                           onClick={() => {
                             setDetailRunMenuOpen(false);
                             onStartRun({
                               suite_id: resolvedSuiteId,
                               case_ids: displayCaseDetail.id,
                               runs: caseRunCount,
+                              triggered_by: actorName.trim() || undefined,
                             });
                           }}
-                          className="dropdown-item text-xs"
+                          className="dropdown-item text-xs disabled:cursor-not-allowed disabled:opacity-45"
                         >
                           <span className="inline-flex items-center gap-2">
                             <Play className="size-3.5 shrink-0 text-solar-red" />
@@ -5330,6 +5457,19 @@ export function EvalDashboard({
                               <span className="truncate">{c.notes}</span>
                             )}
                           </div>
+                          {!effectiveJobId && (c.job_id || c.updated_at) && (
+                            <div className="flex items-center justify-between gap-2 font-mono text-[10px] text-bea-text-secondary">
+                              <span className="truncate">{c.job_id || "—"}</span>
+                              {c.updated_at && (
+                                <span
+                                  className="shrink-0"
+                                  title={formatRunDateTime(c.updated_at)}
+                                >
+                                  {formatRelativeTime(c.updated_at)}
+                                </span>
+                              )}
+                            </div>
+                          )}
                         </button>
                       );
                     })}
@@ -5490,9 +5630,9 @@ export function EvalDashboard({
                           <span>Live Run</span>
                         </span>
                       )}
-                      {selectedJobId && (
+                      {selectedJobId && !(isViewingLiveRun && liveSnapshot.status === "running") && (
                         <span className="tag tag-neutral py-0 text-[10px]">
-                          <span>Past Run (Read-only)</span>
+                          <span>Run snapshot</span>
                         </span>
                       )}
                     </div>
@@ -5513,12 +5653,13 @@ export function EvalDashboard({
                       (failingIds.length > 0 ? (
                         <button
                           type="button"
-                          disabled={isEvalRunning}
+                          disabled={Boolean(isStartingRun)}
                           onClick={() => {
                             onStartRun({
                               suite_id: resolvedSuiteId,
                               case_ids: failingIds.join(","),
                               runs: suiteRunCount,
+                              triggered_by: actorName.trim() || undefined,
                             });
                           }}
                           className="btn btn-sm btn-primary"
@@ -5535,11 +5676,12 @@ export function EvalDashboard({
                       ) : (
                         <button
                           type="button"
-                          disabled={isEvalRunning || !overview?.has_questions}
+                          disabled={Boolean(isStartingRun) || !overview?.has_questions}
                           onClick={() => {
                             onStartRun({
                               suite_id: resolvedSuiteId,
                               runs: suiteRunCount,
+                              triggered_by: actorName.trim() || undefined,
                             });
                           }}
                           className="btn btn-sm btn-primary"
@@ -5921,11 +6063,12 @@ export function EvalDashboard({
                           <div className="flex justify-center">
                             <button
                               type="button"
-                              disabled={isEvalRunning}
+                              disabled={Boolean(isStartingRun)}
                               onClick={() => {
                                 onStartRun({
                                   suite_id: resolvedSuiteId,
                                   runs: suiteRunCount,
+                                  triggered_by: actorName.trim() || undefined,
                                 });
                               }}
                               className="btn btn-sm btn-primary"
@@ -6012,6 +6155,21 @@ export function EvalDashboard({
                                     {c.turn_count}{" "}
                                     {c.turn_count === 1 ? "turn" : "turns"}
                                   </span>
+                                  {!effectiveJobId && c.job_id && (
+                                    <span
+                                      className="font-mono text-[11px] text-bea-text-secondary"
+                                      title={
+                                        c.updated_at
+                                          ? formatRunDateTime(c.updated_at)
+                                          : undefined
+                                      }
+                                    >
+                                      · {c.job_id}
+                                      {c.updated_at
+                                        ? ` · ${formatRelativeTime(c.updated_at)}`
+                                        : ""}
+                                    </span>
+                                  )}
                                 </div>
                                 <div className="line-clamp-1 text-xs font-medium text-bea-text-strong">
                                   {c.first_question || "(No question)"}
@@ -6467,9 +6625,50 @@ export function EvalDashboard({
                       </button>
                     )}
                   </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelectedLatestInHistory(true);
+                      setSelectedModalRunId("");
+                    }}
+                    className={`w-full cursor-pointer rounded-lg border px-2.5 py-2 text-left text-xs transition ${
+                      selectedLatestInHistory
+                        ? "border-solar-red bg-bea-card shadow-2xs ring-1 ring-solar-red/20"
+                        : "border-bea-border bg-bea-card hover:border-bea-border-strong"
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="flex min-w-0 items-center gap-1.5 font-bold text-bea-text-strong">
+                        <Layers
+                          className="size-3.5 shrink-0 text-solar-red"
+                          aria-hidden="true"
+                        />
+                        <span className="truncate">
+                          Latest Results (All Runs)
+                        </span>
+                      </span>
+                      {!selectedJobId &&
+                        overview?.summary &&
+                        overview.summary.evaluated_cases > 0 && (
+                          <span
+                            className={`shrink-0 font-mono text-[11px] font-bold tabular-nums ${getScoreToneClass(
+                              overview.summary.score_pct,
+                              overview.summary.evaluated_cases
+                            )}`}
+                          >
+                            {overview.summary.score_pct}%
+                          </span>
+                        )}
+                    </div>
+                    <div className="mt-1 text-[11px] text-bea-text-secondary">
+                      Per-case latest verdict across all runs
+                    </div>
+                  </button>
                   {(overview?.runs || []).map((r) => {
                     const isViewingSnapshot = selectedJobId === r.job_id;
-                    const isViewingLogs = activeModalRun?.job_id === r.job_id;
+                    const isViewingLogs =
+                      !selectedLatestInHistory &&
+                      activeModalRun?.job_id === r.job_id;
                     const isMutating = mutatingRunId === r.job_id;
                     const isConfirmingDelete = confirmDeleteJobId === r.job_id;
                     const runSummary = r.summary;
@@ -6478,7 +6677,10 @@ export function EvalDashboard({
                     return (
                       <div
                         key={r.job_id}
-                        onClick={() => setSelectedModalRunId(r.job_id)}
+                        onClick={() => {
+                          setSelectedLatestInHistory(false);
+                          setSelectedModalRunId(r.job_id);
+                        }}
                         className={`group/run-card cursor-pointer rounded-lg border px-2.5 py-2 text-xs transition ${
                           isViewingLogs
                             ? "border-solar-red bg-bea-card shadow-2xs ring-1 ring-solar-red/20"
@@ -6489,6 +6691,7 @@ export function EvalDashboard({
                           type="button"
                           onClick={(e) => {
                             e.stopPropagation();
+                            setSelectedLatestInHistory(false);
                             setSelectedModalRunId(r.job_id);
                           }}
                           className="w-full cursor-pointer text-left"
@@ -6524,9 +6727,19 @@ export function EvalDashboard({
                             )}
                           </div>
 
-                          {/* Row 2: Flat metadata (timestamp · Nx · git sha · case filter) */}
+                          {/* Row 2: Flat metadata (timestamp · actor · Nx · git sha · case filter) */}
                           <div className="mt-1 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11px] text-bea-text-secondary">
                             <span>{formatRunTimeLabel(r.started_at)}</span>
+                            {r.triggered_by && (
+                              <span className="inline-flex items-center gap-1 text-bea-text-primary">
+                                <span>·</span>
+                                <User
+                                  className="size-3.5 shrink-0"
+                                  aria-hidden="true"
+                                />
+                                <span>{r.triggered_by}</span>
+                              </span>
+                            )}
                             {r.runs_requested && r.runs_requested > 1 && (
                               <span className="font-mono">· {r.runs_requested}x</span>
                             )}
@@ -6643,17 +6856,10 @@ export function EvalDashboard({
                             <button
                               type="button"
                               onClick={() => {
-                                if (
-                                  r.status === "running" &&
-                                  r.job_id === runningJobId
-                                ) {
-                                  setViewPriorDuringRun(false);
-                                  onSelectJobId?.("");
-                                } else {
-                                  onSelectJobId?.(
-                                    isViewingSnapshot ? "" : r.job_id
-                                  );
-                                }
+                                setViewPriorDuringRun(false);
+                                onSelectJobId?.(
+                                  isViewingSnapshot ? "" : r.job_id
+                                );
                                 setLogsModalOpen(false);
                               }}
                               title={
@@ -6685,26 +6891,44 @@ export function EvalDashboard({
                   })}
                 </div>
 
-                {/* Run Summary & Per-Case Breakdown */}
-                <RunResultsDetail
-                  projectId={projectId}
-                  suiteId={resolvedSuiteId}
-                  activeEnv={activeEnv}
-                  selectedRun={activeModalRun}
-                  isEvalRunning={isEvalRunning}
-                  selectedJobId={selectedJobId}
-                  onLoadInDashboard={(r) => {
-                    const isViewingSnapshot = selectedJobId === r.job_id;
-                    if (r.status === "running" && r.job_id === runningJobId) {
-                      setViewPriorDuringRun(false);
-                      onSelectJobId?.("");
-                    } else {
-                      onSelectJobId?.(isViewingSnapshot ? "" : r.job_id);
-                    }
-                    setLogsModalOpen(false);
-                  }}
-                  onJumpToCaseSnapshot={jumpToCaseSnapshot}
-                />
+                {/* Right Pane: Merged Latest Summary OR Run Summary & Per-Case Breakdown */}
+                {selectedLatestInHistory && resolvedSuiteId ? (
+                  <div className="col-span-2 flex min-h-0 flex-col overflow-hidden">
+                    <LatestRunSummaryPane
+                      projectId={projectId}
+                      suiteId={resolvedSuiteId}
+                      activeEnv={activeEnv}
+                      overviewSummary={!selectedJobId ? overview?.summary : null}
+                      selectedJobId={selectedJobId}
+                      overviewVersion={overviewVersion}
+                      onJumpToCase={jumpToCaseSnapshot}
+                      onLoadLatestInDashboard={() => {
+                        onSelectJobId?.("");
+                        setLogsModalOpen(false);
+                      }}
+                    />
+                  </div>
+                ) : (
+                  <RunResultsDetail
+                    projectId={projectId}
+                    suiteId={resolvedSuiteId}
+                    activeEnv={activeEnv}
+                    selectedRun={activeModalRun}
+                    isEvalRunning={isEvalRunning}
+                    selectedJobId={selectedJobId}
+                    onLoadInDashboard={(r) => {
+                      const isViewingSnapshot = selectedJobId === r.job_id;
+                      if (r.status === "running" && r.job_id === runningJobId) {
+                        setViewPriorDuringRun(false);
+                        onSelectJobId?.("");
+                      } else {
+                        onSelectJobId?.(isViewingSnapshot ? "" : r.job_id);
+                      }
+                      setLogsModalOpen(false);
+                    }}
+                    onJumpToCaseSnapshot={jumpToCaseSnapshot}
+                  />
+                )}
               </div>
             ) : (
               /* Compare Runs Tab */
@@ -6729,6 +6953,7 @@ export function EvalDashboard({
                     suite_id: resolvedSuiteId,
                     case_ids: caseIdsCsv,
                     runs: suiteRunCount,
+                    triggered_by: actorName.trim() || undefined,
                   });
                 }}
                 onAskReference={(token) => {

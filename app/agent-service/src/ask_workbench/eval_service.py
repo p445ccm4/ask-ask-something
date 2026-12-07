@@ -62,6 +62,8 @@ class EvalRunRequest(BaseModel):
     limit: int | None = None
     no_eval: bool = False
     concurrency: int | None = None
+    source_job_id: str | None = None
+    triggered_by: str = ""
     env: EnvName | None = None
     repo: EnvName | None = None
 
@@ -138,6 +140,7 @@ class EvalJob:
     command: list[str]
     runs_requested: int = 1
     case_ids_filter: str = ""
+    triggered_by: str = ""
     total_cases: int = 0
     target_case_ids: list[str] = field(default_factory=list)
     case_order: dict[str, int] = field(default_factory=dict)
@@ -166,6 +169,7 @@ class EvalJob:
             "status": self.status,
             "runs_requested": runs,
             "case_ids_filter": self.case_ids_filter,
+            "triggered_by": self.triggered_by,
             "total_cases": self.total_cases,
             "total_iterations": self.total_cases * runs,
             "completed_iterations": self.completed_iterations,
@@ -515,11 +519,14 @@ class EvalService:
             tmpl.unlink(missing_ok=True)
         return self._db.delete_suite(suite_id)
 
-    def _active_job_for_suite(self, suite_id: str) -> EvalJob | None:
-        for job in self._jobs.values():
-            if job.suite_id == suite_id and job.status == "running":
-                return job
-        return None
+    def _active_jobs_for_suite(self, suite_id: str) -> list[EvalJob]:
+        jobs = [
+            job
+            for job in self._jobs.values()
+            if job.suite_id == suite_id and job.status == "running"
+        ]
+        jobs.sort(key=lambda j: j.started_at, reverse=True)
+        return jobs
 
     def get_overview(
         self,
@@ -554,8 +561,7 @@ class EvalService:
                 "suites": suites_page["suites"],
                 "active_suite": None,
                 "selected_job_id": None,
-                "active_job_id": None,
-                "active_job": None,
+                "active_jobs": [],
                 "has_config": False,
                 "has_questions": False,
                 "has_results": False,
@@ -587,7 +593,7 @@ class EvalService:
         runs = self._db.list_runs(suite["id"], limit=50)
         cfg = suite.get("config") or {}
         has_template = (self._templates_dir / f"{suite['id']}.xlsx").is_file()
-        active_job = self._active_job_for_suite(suite["id"])
+        active_jobs = self._active_jobs_for_suite(suite["id"])
 
         return {
             "project_id": proj.id,
@@ -611,8 +617,7 @@ class EvalService:
                 "updated_at": suite["updated_at"],
             },
             "selected_job_id": selected_job,
-            "active_job_id": active_job.job_id if active_job else None,
-            "active_job": active_job.to_meta() if active_job else None,
+            "active_jobs": [j.to_meta() for j in active_jobs],
             "has_config": bool(cfg.get("endpoint")),
             "has_questions": summary_raw["total_cases"] > 0,
             "has_results": summary_raw["evaluated_cases"] > 0,
@@ -1482,6 +1487,8 @@ class EvalService:
             cmd.extend(["--limit", str(req.limit)])
         if req.concurrency is not None and req.concurrency > 0:
             cmd.extend(["--concurrency", str(req.concurrency)])
+        if req.source_job_id and req.source_job_id.strip():
+            cmd.extend(["--source-job-id", req.source_job_id.strip()])
         if req.no_eval:
             cmd.append("--no-eval")
 
@@ -1495,12 +1502,6 @@ class EvalService:
         job_id: str,
     ) -> tuple[EnvName, dict[str, Any], dict[str, Any], str, list[str], str]:
         cmd, target_env, suite = self.build_run_command(proj, req, job_id=job_id)
-
-        active = self._active_job_for_suite(suite["id"])
-        if active is not None:
-            raise ValueError(
-                f"Eval run '{active.job_id}' is already running on suite '{suite['name']}'. Cancel it or wait for it to finish."
-            )
 
         repo_cwd = Path(proj.path_for_env(target_env)).expanduser()
         if not repo_cwd.is_dir():
@@ -1524,6 +1525,8 @@ class EvalService:
     ) -> EvalJob:
         proj = _as_project(project_or_ws)
         job_id = f"eval_{uuid4().hex[:10]}"
+        clean_triggered_by = req.triggered_by.strip()
+        clean_source_job_id = req.source_job_id.strip() if req.source_job_id and req.source_job_id.strip() else None
 
         def _prepare_and_create() -> tuple[
             EnvName, dict[str, Any], dict[str, Any], str, list[str], list[str], dict[str, int]
@@ -1542,10 +1545,13 @@ class EvalService:
                 runs_requested=req.runs,
                 case_ids_filter=req.case_ids,
                 git_sha=git_sha,
+                triggered_by=clean_triggered_by,
                 config_snapshot=runner_cfg,
                 rubric_snapshot_md=domain_rubric,
             )
-            _, _, _, questions_data, _ = self._db.load_runner_inputs(suite["id"])
+            _, _, _, questions_data, _ = self._db.load_runner_inputs(
+                suite["id"], source_job_id=clean_source_job_id
+            )
             if req.case_ids and req.case_ids.strip():
                 allowed_ids = parse_case_ids_filter(req.case_ids)
                 questions_data = [
@@ -1591,6 +1597,7 @@ class EvalService:
             command=cmd,
             runs_requested=req.runs,
             case_ids_filter=req.case_ids.strip(),
+            triggered_by=clean_triggered_by,
             total_cases=len(target_case_ids),
             target_case_ids=target_case_ids,
             case_order=case_order,
@@ -1684,6 +1691,7 @@ class EvalService:
             "status": job.status,
             "runs_requested": runs,
             "case_ids_filter": job.case_ids_filter,
+            "triggered_by": job.triggered_by,
             "total_cases": total_cases,
             "total_iterations": total_cases * runs,
             "completed_iterations": job.completed_iterations,
@@ -1989,6 +1997,11 @@ class EvalService:
         flusher_task = asyncio.create_task(_periodic_flusher())
 
         try:
+            clean_source_job_id = (
+                req.source_job_id.strip()
+                if req.source_job_id and req.source_job_id.strip()
+                else None
+            )
             await eval_runner.run_eval_batch(
                 config=runner_cfg,
                 filter_id=req.case_ids.strip() or None,
@@ -2000,6 +2013,7 @@ class EvalService:
                 db=self._db,
                 suite_id=job.suite_id,
                 job_id=job.job_id,
+                source_job_id=clean_source_job_id,
                 fixtures_dir=self._fixtures_dir,
                 artifacts_dir=self._artifacts_dir,
                 log_callback=_append_log,
@@ -2123,6 +2137,7 @@ class EvalService:
             command=run_rec["command"],
             runs_requested=run_rec.get("runs_requested", 1),
             case_ids_filter=run_rec.get("case_ids_filter", ""),
+            triggered_by=run_rec.get("triggered_by", ""),
             status=run_rec["status"],
             exit_code=run_rec["exit_code"],
             started_at=run_rec["started_at"],
@@ -2145,6 +2160,7 @@ class EvalService:
                 "status": job.status,
                 "runs_requested": runs,
                 "case_ids_filter": job.case_ids_filter,
+                "triggered_by": job.triggered_by,
                 "total_cases": total_cases,
                 "total_iterations": total_cases * runs,
                 "completed_iterations": int(summary.get("completed_iterations") or 0),
@@ -2214,6 +2230,12 @@ class EvalService:
     ) -> dict[str, Any]:
         proj = _as_project(project_or_ws)
         job_id = f"eval_{uuid4().hex[:10]}"
+        clean_triggered_by = req.triggered_by.strip()
+        clean_source_job_id = (
+            req.source_job_id.strip()
+            if req.source_job_id and req.source_job_id.strip()
+            else None
+        )
 
         def _prepare_and_create() -> tuple[EnvName, dict[str, Any], dict[str, Any], str]:
             target_env, suite, runner_cfg, domain_rubric, cmd, git_sha = self._prepare_run(
@@ -2230,6 +2252,7 @@ class EvalService:
                 runs_requested=req.runs,
                 case_ids_filter=req.case_ids,
                 git_sha=git_sha,
+                triggered_by=clean_triggered_by,
                 config_snapshot=runner_cfg,
                 rubric_snapshot_md=domain_rubric,
             )
@@ -2258,6 +2281,7 @@ class EvalService:
                 db=self._db,
                 suite_id=suite["id"],
                 job_id=job_id,
+                source_job_id=clean_source_job_id,
                 fixtures_dir=self._fixtures_dir,
                 artifacts_dir=self._artifacts_dir,
                 log_callback=_collect_log,

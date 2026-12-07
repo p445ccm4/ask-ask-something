@@ -243,9 +243,9 @@ async def test_live_eval_service_streams_events_and_coalesced_deltas(
 
     job = await service.start_run_job(proj, EvalRunRequest(suite_id=suite["id"]))
     overview_during = service.get_overview(proj, "dev", suite_id=suite["id"])
-    assert overview_during["active_job_id"] == job.job_id
-    assert overview_during["active_job"] is not None
-    assert overview_during["active_job"]["total_cases"] == 1
+    assert len(overview_during["active_jobs"]) == 1
+    assert overview_during["active_jobs"][0]["job_id"] == job.job_id
+    assert overview_during["active_jobs"][0]["total_cases"] == 1
 
     received: list[dict[str, Any]] = []
 
@@ -288,8 +288,7 @@ async def test_live_eval_service_streams_events_and_coalesced_deltas(
     assert case_res_ev["summary"]["pass_count"] == 1
 
     overview_after = service.get_overview(proj, "dev", suite_id=suite["id"])
-    assert overview_after["active_job_id"] is None
-    assert overview_after["active_job"] is None
+    assert overview_after["active_jobs"] == []
 
 
 @pytest.mark.asyncio

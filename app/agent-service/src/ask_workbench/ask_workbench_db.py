@@ -610,6 +610,7 @@ class AskWorkbenchDB:
                     case_ids_filter TEXT NOT NULL DEFAULT '',
                     pinned INTEGER NOT NULL DEFAULT 0,
                     git_sha TEXT NOT NULL DEFAULT '',
+                    triggered_by TEXT NOT NULL DEFAULT '',
                     config_snapshot_json TEXT NOT NULL DEFAULT '{}',
                     rubric_snapshot_md TEXT NOT NULL DEFAULT '',
                     started_at REAL NOT NULL,
@@ -668,6 +669,7 @@ class AskWorkbenchDB:
             ("case_ids_filter", "TEXT NOT NULL DEFAULT ''"),
             ("pinned", "INTEGER NOT NULL DEFAULT 0"),
             ("git_sha", "TEXT NOT NULL DEFAULT ''"),
+            ("triggered_by", "TEXT NOT NULL DEFAULT ''"),
             ("config_snapshot_json", "TEXT NOT NULL DEFAULT '{}'"),
             ("rubric_snapshot_md", "TEXT NOT NULL DEFAULT ''"),
         ]
@@ -2241,7 +2243,10 @@ class AskWorkbenchDB:
             return out
 
     def load_runner_inputs(
-        self, suite_id: str
+        self,
+        suite_id: str,
+        *,
+        source_job_id: str | None = None,
     ) -> tuple[dict[str, Any], str, str, list[dict[str, Any]], dict[str, dict[int, dict[str, Any]]]]:
         """Load suite config, rubric, display name, ordered cases, and cached prior turns for eval runner."""
         with self._connect() as conn:
@@ -2267,10 +2272,22 @@ class AskWorkbenchDB:
             ]
 
             cached: dict[str, dict[int, dict[str, Any]]] = {}
-            res_rows = conn.execute(
-                "SELECT case_id, result_json FROM eval_latest_results WHERE suite_id = ?",
-                (suite_id,),
-            ).fetchall()
+            clean_source_job = source_job_id.strip() if source_job_id and source_job_id.strip() else None
+            if clean_source_job:
+                res_rows = conn.execute(
+                    """
+                    SELECT case_id, result_json
+                    FROM eval_run_results
+                    WHERE suite_id = ? AND job_id = ?
+                    ORDER BY run_index ASC
+                    """,
+                    (suite_id, clean_source_job),
+                ).fetchall()
+            else:
+                res_rows = conn.execute(
+                    "SELECT case_id, result_json FROM eval_latest_results WHERE suite_id = ?",
+                    (suite_id,),
+                ).fetchall()
             for row in res_rows:
                 rec = self._safe_json_obj(row["result_json"])
                 t_map = {
@@ -2305,6 +2322,7 @@ class AskWorkbenchDB:
         case_ids_filter: str = "",
         pinned: bool = False,
         git_sha: str = "",
+        triggered_by: str = "",
         config_snapshot: dict[str, Any] | None = None,
         rubric_snapshot_md: str = "",
     ) -> None:
@@ -2314,9 +2332,9 @@ class AskWorkbenchDB:
                 """
                 INSERT INTO eval_runs(
                     job_id, project_id, env, suite_id, status, endpoint, command_json, summary_json,
-                    runs_requested, case_ids_filter, pinned, git_sha, config_snapshot_json, rubric_snapshot_md,
-                    started_at
-                ) VALUES (?, ?, ?, ?, 'running', ?, ?, '{}', ?, ?, ?, ?, ?, ?, ?)
+                    runs_requested, case_ids_filter, pinned, git_sha, triggered_by,
+                    config_snapshot_json, rubric_snapshot_md, started_at
+                ) VALUES (?, ?, ?, ?, 'running', ?, ?, '{}', ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     job_id,
@@ -2329,6 +2347,7 @@ class AskWorkbenchDB:
                     case_ids_filter.strip(),
                     1 if pinned else 0,
                     git_sha.strip(),
+                    triggered_by.strip(),
                     json.dumps(config_snapshot or {}, ensure_ascii=False),
                     rubric_snapshot_md or "",
                     now,
@@ -2427,6 +2446,7 @@ class AskWorkbenchDB:
         record: dict[str, Any],
         job_id: str | None = None,
         run_index: int = 1,
+        preserve_evaluated_latest: bool = False,
     ) -> None:
         now = time.time()
         cleaned = sanitize_result_record(record)
@@ -2454,8 +2474,13 @@ class AskWorkbenchDB:
                     """,
                     (job_id, safe_run_idx, suite_id, case_id, status, score, notes, res_json, now),
                 )
+            where_clause = (
+                "WHERE eval_latest_results.status NOT IN ('PASS', 'PARTIAL', 'FAIL')"
+                if preserve_evaluated_latest
+                else ""
+            )
             conn.execute(
-                """
+                f"""
                 INSERT INTO eval_latest_results(suite_id, case_id, job_id, status, score, notes, result_json, updated_at)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(suite_id, case_id) DO UPDATE SET
@@ -2465,6 +2490,7 @@ class AskWorkbenchDB:
                     notes = excluded.notes,
                     result_json = excluded.result_json,
                     updated_at = excluded.updated_at
+                {where_clause}
                 """,
                 (suite_id, case_id, job_id, status, score, notes, res_json, now),
             )
@@ -2488,6 +2514,7 @@ class AskWorkbenchDB:
                 "case_ids_filter": row["case_ids_filter"] or "",
                 "pinned": bool(row["pinned"]),
                 "git_sha": row["git_sha"] or "",
+                "triggered_by": row["triggered_by"] or "",
                 "started_at": row["started_at"],
                 "finished_at": row["finished_at"],
             }
@@ -2497,7 +2524,7 @@ class AskWorkbenchDB:
             rows = conn.execute(
                 """
                 SELECT job_id, project_id, env, suite_id, status, exit_code, endpoint, summary_json,
-                       runs_requested, case_ids_filter, pinned, git_sha, started_at, finished_at
+                       runs_requested, case_ids_filter, pinned, git_sha, triggered_by, started_at, finished_at
                 FROM eval_runs
                 WHERE suite_id = ?
                 ORDER BY pinned DESC, started_at DESC
@@ -2519,6 +2546,7 @@ class AskWorkbenchDB:
                     "case_ids_filter": r["case_ids_filter"] or "",
                     "pinned": bool(r["pinned"]),
                     "git_sha": r["git_sha"] or "",
+                    "triggered_by": r["triggered_by"] or "",
                     "started_at": r["started_at"],
                     "finished_at": r["finished_at"],
                 }

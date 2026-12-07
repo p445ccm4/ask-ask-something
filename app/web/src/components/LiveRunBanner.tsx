@@ -4,9 +4,11 @@ import React, { useEffect, useState, useSyncExternalStore } from "react";
 import {
   Activity,
   AlertTriangle,
+  ArrowLeft,
   CheckCircle2,
   History,
   Square,
+  User,
   X,
   XCircle,
 } from "lucide-react";
@@ -18,6 +20,7 @@ interface LiveRunBannerProps {
   selectedJobId?: string;
   viewPriorDuringRun: boolean;
   onToggleViewPrior: () => void;
+  onReturnToLatest?: () => void;
   onCancelRun?: (jobId: string) => void;
   onOpenHistoryModal?: () => void;
 }
@@ -40,6 +43,7 @@ export const LiveRunBanner = React.memo(function LiveRunBanner({
   selectedJobId,
   viewPriorDuringRun,
   onToggleViewPrior,
+  onReturnToLatest,
   onCancelRun,
   onOpenHistoryModal,
 }: LiveRunBannerProps) {
@@ -144,6 +148,16 @@ export const LiveRunBanner = React.memo(function LiveRunBanner({
             </span>
           )}
 
+          {snap.triggeredBy && (
+            <span
+              title={`Triggered by ${snap.triggeredBy}`}
+              className="tag tag-neutral py-0 text-[11px] font-medium"
+            >
+              <User className="size-3.5 shrink-0" aria-hidden="true" />
+              <span>{snap.triggeredBy}</span>
+            </span>
+          )}
+
           {isMultiRun && (
             <span className="tag tag-neutral py-0 font-mono text-[10px]">
               {snap.runsRequested}x runs
@@ -224,6 +238,18 @@ export const LiveRunBanner = React.memo(function LiveRunBanner({
 
         {/* Right: Controls */}
         <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+          {selectedJobId && onReturnToLatest && (
+            <button
+              type="button"
+              onClick={onReturnToLatest}
+              title="Return to merged Latest Results across all runs"
+              className="btn btn-sm btn-secondary"
+            >
+              <ArrowLeft className="size-3.5 shrink-0" aria-hidden="true" />
+              <span>Return to Latest</span>
+            </button>
+          )}
+
           {isRunning && !selectedJobId && (
             <button
               type="button"
