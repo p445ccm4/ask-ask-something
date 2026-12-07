@@ -1589,10 +1589,9 @@ class AskWorkbenchDB:
 
             select_cols = (
                 "c.case_id, c.sort_order, c.first_question, c.turn_count, c.tags_json, "
-                "c.turns_json, r.status, r.score, r.notes, r.updated_at, r.job_id"
+                "c.turns_json, c.updated_at AS case_updated_at, "
+                "r.status, r.score, r.notes, r.updated_at, r.job_id, r.result_json"
             )
-            if include_details:
-                select_cols += ", r.result_json"
 
             rows = conn.execute(
                 f"""
@@ -1633,6 +1632,15 @@ class AskWorkbenchDB:
                 st = str(row["status"] or "PENDING").upper()
                 if st not in _EVALUATED_STATUSES:
                     st = "PENDING"
+                case_turns_list = self._safe_json_list(row["turns_json"])
+                res_obj = self._safe_json_obj(row["result_json"]) if row["result_json"] else None
+                merged_turns = self._merge_case_and_result_turns(
+                    case_turns_list,
+                    res_obj,
+                    prefer_result_snapshot=False,
+                    case_updated_at=row["case_updated_at"],
+                    eval_updated_at=row["updated_at"],
+                )
                 entry: dict[str, Any] = {
                     "id": row["case_id"],
                     "sort_order": int(row["sort_order"]),
@@ -1643,6 +1651,11 @@ class AskWorkbenchDB:
                     "score": float(row["score"]) if row["score"] is not None else None,
                     "notes": row["notes"] or "",
                     "updated_at": row["updated_at"],
+                    "case_updated_at": row["case_updated_at"],
+                    "eval_updated_at": row["updated_at"],
+                    "has_edited_expectations": any(
+                        bool(t.get("expectation_edited")) for t in merged_turns
+                    ),
                     "job_id": row["job_id"],
                 }
                 multi = iter_stats.get((str(row["job_id"] or ""), str(row["case_id"])))
@@ -1659,10 +1672,7 @@ class AskWorkbenchDB:
                         }
                     )
                 if include_details:
-                    entry["turns"] = self._merge_case_and_result_turns(
-                        self._safe_json_list(row["turns_json"]),
-                        self._safe_json_obj(row["result_json"]) if row["result_json"] else None,
-                    )
+                    entry["turns"] = merged_turns
                 items.append(entry)
 
             return {
@@ -1783,6 +1793,7 @@ class AskWorkbenchDB:
                     "notes": notes,
                     "updated_at": updated_at,
                     "job_id": job_id,
+                    "has_edited_expectations": False,
                 }
                 if agg and agg["runs_count"] > 1:
                     entry.update(
@@ -1800,6 +1811,7 @@ class AskWorkbenchDB:
                     entry["turns"] = self._merge_case_and_result_turns(
                         self._safe_json_list(crow["turns_json"]),
                         self._safe_json_obj(first_res_json) if first_res_json else None,
+                        prefer_result_snapshot=True,
                     )
                 matched.append(entry)
 
@@ -1850,7 +1862,11 @@ class AskWorkbenchDB:
                     (job_id, canonical_cid),
                 ).fetchall()
 
-                iterations = self._build_iteration_payloads(case_turns, iter_rows)
+                iterations = self._build_iteration_payloads(
+                    case_turns,
+                    iter_rows,
+                    prefer_result_snapshot=True,
+                )
                 if iter_rows:
                     agg = self._aggregate_case_iterations(iter_rows)
                     eval_review = {
@@ -1858,25 +1874,38 @@ class AskWorkbenchDB:
                         "score": float(agg["mean_score"] or 0.0),
                         "notes": agg["notes"],
                     }
-                    primary_turns = iterations[0]["turns"] if iterations else self._merge_case_and_result_turns(case_turns, None)
+                    primary_turns = (
+                        iterations[0]["turns"]
+                        if iterations
+                        else self._merge_case_and_result_turns(
+                            case_turns, None, prefer_result_snapshot=True
+                        )
+                    )
                     updated_at = agg["updated_at"] or case_row["updated_at"]
+                    eval_updated_at = agg["updated_at"]
                 else:
                     agg = None
                     eval_review = {"status": "PENDING", "score": 0.0, "notes": ""}
-                    primary_turns = self._merge_case_and_result_turns(case_turns, None)
+                    primary_turns = self._merge_case_and_result_turns(
+                        case_turns, None, prefer_result_snapshot=True
+                    )
                     updated_at = case_row["updated_at"]
+                    eval_updated_at = None
 
                 out: dict[str, Any] = {
                     "id": canonical_cid,
                     "suite_id": suite_id,
                     "sort_order": int(case_row["sort_order"]),
-                    "turn_count": int(case_row["turn_count"]),
+                    "turn_count": len(primary_turns) or int(case_row["turn_count"]),
                     "tags": self._safe_json_list(case_row["tags_json"]),
                     "eval_review": eval_review,
                     "turns": primary_turns,
                     "iterations": iterations,
                     "job_id": job_id,
                     "updated_at": updated_at,
+                    "case_updated_at": case_row["updated_at"],
+                    "eval_updated_at": eval_updated_at,
+                    "has_edited_expectations": False,
                 }
                 if agg:
                     out.update(
@@ -1909,7 +1938,13 @@ class AskWorkbenchDB:
 
             case_turns = self._safe_json_list(row["turns_json"])
             res_obj = self._safe_json_obj(row["result_json"]) if row["result_json"] else None
-            merged_turns = self._merge_case_and_result_turns(case_turns, res_obj)
+            merged_turns = self._merge_case_and_result_turns(
+                case_turns,
+                res_obj,
+                prefer_result_snapshot=False,
+                case_updated_at=row["case_updated_at"],
+                eval_updated_at=row["eval_updated_at"],
+            )
             st = str(row["status"] or "PENDING").upper()
             if st not in _EVALUATED_STATUSES:
                 st = "PENDING"
@@ -1927,7 +1962,12 @@ class AskWorkbenchDB:
                     (row["job_id"], row["case_id"]),
                 ).fetchall()
                 if iter_rows:
-                    iterations = self._build_iteration_payloads(case_turns, iter_rows)
+                    iterations = self._build_iteration_payloads(
+                        case_turns,
+                        iter_rows,
+                        prefer_result_snapshot=False,
+                        case_updated_at=row["case_updated_at"],
+                    )
                     agg_multi = self._aggregate_case_iterations(iter_rows)
 
             eval_rev = {
@@ -1950,6 +1990,11 @@ class AskWorkbenchDB:
                 "iterations": iterations,
                 "job_id": row["job_id"],
                 "updated_at": row["eval_updated_at"] or row["case_updated_at"],
+                "case_updated_at": row["case_updated_at"],
+                "eval_updated_at": row["eval_updated_at"],
+                "has_edited_expectations": any(
+                    bool(t.get("expectation_edited")) for t in merged_turns
+                ),
             }
             if agg_multi:
                 out.update(
@@ -1966,7 +2011,12 @@ class AskWorkbenchDB:
             return out
 
     def _build_iteration_payloads(
-        self, case_turns: list[dict[str, Any]], iter_rows: list[sqlite3.Row]
+        self,
+        case_turns: list[dict[str, Any]],
+        iter_rows: list[sqlite3.Row],
+        *,
+        prefer_result_snapshot: bool = False,
+        case_updated_at: float | None = None,
     ) -> list[dict[str, Any]]:
         payloads: list[dict[str, Any]] = []
         for ir in iter_rows:
@@ -1982,7 +2032,13 @@ class AskWorkbenchDB:
                         "score": float(ir["score"]) if ir["score"] is not None else 0.0,
                         "notes": ir["notes"] or "",
                     },
-                    "turns": self._merge_case_and_result_turns(case_turns, r_obj),
+                    "turns": self._merge_case_and_result_turns(
+                        case_turns,
+                        r_obj,
+                        prefer_result_snapshot=prefer_result_snapshot,
+                        case_updated_at=case_updated_at,
+                        eval_updated_at=ir["updated_at"],
+                    ),
                     "updated_at": ir["updated_at"],
                 }
             )
@@ -2105,7 +2161,9 @@ class AskWorkbenchDB:
                     for row in rows:
                         case_turns = self._safe_json_list(row["turns_json"])
                         res_obj = self._safe_json_obj(row["result_json"]) if row["result_json"] else None
-                        merged_turns = self._merge_case_and_result_turns(case_turns, res_obj)
+                        merged_turns = self._merge_case_and_result_turns(
+                            case_turns, res_obj, prefer_result_snapshot=True
+                        )
                         st = str(row["status"] or "PENDING").upper()
                         rev = {
                             "status": st,
@@ -2164,7 +2222,9 @@ class AskWorkbenchDB:
             for row in rows:
                 case_turns = self._safe_json_list(row["turns_json"])
                 res_obj = self._safe_json_obj(row["result_json"]) if row["result_json"] else None
-                merged_turns = self._merge_case_and_result_turns(case_turns, res_obj)
+                merged_turns = self._merge_case_and_result_turns(
+                    case_turns, res_obj, prefer_result_snapshot=bool(job_id)
+                )
                 st = str(row["status"] or "PENDING").upper()
                 rev = {
                     "status": st,
@@ -2478,10 +2538,13 @@ class AskWorkbenchDB:
         target_summary = self.compute_run_summary(target_job_id, suite_id=suite_id)
 
         with self._connect() as conn:
-            case_order = {
-                str(r["case_id"]): int(r["sort_order"])
+            case_meta = {
+                str(r["case_id"]): {
+                    "sort_order": int(r["sort_order"]),
+                    "first_question": str(r["first_question"] or ""),
+                }
                 for r in conn.execute(
-                    "SELECT case_id, sort_order FROM eval_cases WHERE suite_id = ?",
+                    "SELECT case_id, sort_order, first_question FROM eval_cases WHERE suite_id = ?",
                     (suite_id,),
                 ).fetchall()
             }
@@ -2504,16 +2567,20 @@ class AskWorkbenchDB:
 
         all_cids = sorted(
             set(base_by_case.keys()) | set(target_by_case.keys()),
-            key=lambda c: (case_order.get(c, 10**9), c),
+            key=lambda c: (case_meta.get(c, {}).get("sort_order", 10**9), c),
         )
 
         regressions: list[dict[str, Any]] = []
         improvements: list[dict[str, Any]] = []
+        only_in_base: list[dict[str, Any]] = []
+        only_in_target: list[dict[str, Any]] = []
         unchanged: list[dict[str, Any]] = []
 
         for cid in all_cids:
-            b_agg = self._aggregate_case_iterations(base_by_case[cid]) if cid in base_by_case else None
-            t_agg = self._aggregate_case_iterations(target_by_case[cid]) if cid in target_by_case else None
+            b_rows = base_by_case.get(cid, [])
+            t_rows = target_by_case.get(cid, [])
+            b_agg = self._aggregate_case_iterations(b_rows) if b_rows else None
+            t_agg = self._aggregate_case_iterations(t_rows) if t_rows else None
             b_score = float(b_agg["mean_score"]) if b_agg and b_agg["mean_score"] is not None else None
             t_score = float(t_agg["mean_score"]) if t_agg and t_agg["mean_score"] is not None else None
             b_st = b_agg["status"] if b_agg else "MISSING"
@@ -2525,6 +2592,7 @@ class AskWorkbenchDB:
             )
             diff_item = {
                 "case_id": cid,
+                "first_question": case_meta.get(cid, {}).get("first_question", ""),
                 "base_status": b_st,
                 "target_status": t_st,
                 "base_score": b_score,
@@ -2534,8 +2602,16 @@ class AskWorkbenchDB:
                 "target_runs": t_agg["runs_count"] if t_agg else 0,
                 "base_pass_count": b_agg["run_pass_count"] if b_agg else 0,
                 "target_pass_count": t_agg["run_pass_count"] if t_agg else 0,
+                "base_run_statuses": [str(r["status"] or "PENDING").upper() for r in b_rows],
+                "target_run_statuses": [str(r["status"] or "PENDING").upper() for r in t_rows],
+                "base_notes": b_agg["notes"] if b_agg else "",
+                "target_notes": t_agg["notes"] if t_agg else "",
             }
-            if delta is not None and delta < -0.001:
+            if b_st == "MISSING":
+                only_in_target.append(diff_item)
+            elif t_st == "MISSING":
+                only_in_base.append(diff_item)
+            elif delta is not None and delta < -0.001:
                 regressions.append(diff_item)
             elif delta is not None and delta > 0.001:
                 improvements.append(diff_item)
@@ -2551,6 +2627,12 @@ class AskWorkbenchDB:
             - float(base_summary.get("mean_score_pct", 0.0)),
             1,
         )
+        common_cases_count = len(set(base_by_case.keys()) & set(target_by_case.keys()))
+        scope_mismatch = bool(
+            only_in_base
+            or only_in_target
+            or (base_run.get("case_ids_filter") or "") != (target_run.get("case_ids_filter") or "")
+        )
         return {
             "suite_id": suite_id,
             "base_run": {**base_run, "summary": base_summary},
@@ -2558,6 +2640,10 @@ class AskWorkbenchDB:
             "score_delta_pct": score_delta_pct,
             "regressions": regressions,
             "improvements": improvements,
+            "only_in_base": only_in_base,
+            "only_in_target": only_in_target,
+            "common_cases_count": common_cases_count,
+            "scope_mismatch": scope_mismatch,
             "unchanged_count": len(unchanged),
         }
 
@@ -2604,6 +2690,10 @@ class AskWorkbenchDB:
     def _merge_case_and_result_turns(
         case_turns: list[dict[str, Any]],
         res_obj: dict[str, Any] | None,
+        *,
+        prefer_result_snapshot: bool = False,
+        case_updated_at: float | None = None,
+        eval_updated_at: float | None = None,
     ) -> list[dict[str, Any]]:
         res_turns_by_num: dict[int, dict[str, Any]] = {}
         if res_obj and isinstance(res_obj.get("turns"), list):
@@ -2612,21 +2702,39 @@ class AskWorkbenchDB:
                     tnum = int(tr.get("turn") or idx)
                     res_turns_by_num[tnum] = tr
 
-        if not case_turns and res_turns_by_num:
+        if (not case_turns or prefer_result_snapshot) and res_turns_by_num:
             out_turns: list[dict[str, Any]] = []
             for k in sorted(res_turns_by_num.keys()):
-                rt = {
-                    rk: rv
-                    for rk, rv in res_turns_by_num[k].items()
-                    if rk not in ("assertions", "uat_review", "eval_review")
-                }
-                rt.setdefault("expected", merge_expected_fields(rt))
-                rt["eval_review"] = normalize_eval_review(
-                    res_turns_by_num[k].get("eval_review")
-                    or res_turns_by_num[k].get("uat_review"),
+                rt_raw = res_turns_by_num[k]
+                ct = case_turns[k - 1] if 0 <= (k - 1) < len(case_turns) else {}
+                rev = normalize_eval_review(
+                    rt_raw.get("eval_review") or rt_raw.get("uat_review"),
                     preserve_fractional_score=False,
                 )
-                out_turns.append(rt)
+                exp_ans = rt_raw.get("expected_answer") or ct.get("expected_answer") or ""
+                exp_beh = rt_raw.get("expected_behavior") or ct.get("expected_behavior") or ""
+                unified_exp = (
+                    merge_expected_fields(rt_raw)
+                    or merge_expected_fields(None, exp_ans, exp_beh)
+                    or merge_expected_fields(ct)
+                )
+                atts = rt_raw.get("attachments") or ct.get("attachments")
+                raw_resp = rt_raw.get("raw_response")
+                if isinstance(raw_resp, dict) and "assertion_results" in raw_resp:
+                    raw_resp = {rk: rv for rk, rv in raw_resp.items() if rk != "assertion_results"}
+                item: dict[str, Any] = {
+                    "turn": k,
+                    "question": rt_raw.get("question") or ct.get("question") or "",
+                    "expected": unified_exp,
+                    "expected_answer": exp_ans,
+                    "expected_behavior": exp_beh,
+                    "raw_response": raw_resp,
+                    "eval_review": rev,
+                    "expectation_edited": False,
+                }
+                if atts:
+                    item["attachments"] = atts
+                out_turns.append(item)
             return out_turns
 
         merged: list[dict[str, Any]] = []
@@ -2638,11 +2746,29 @@ class AskWorkbenchDB:
             )
             exp_ans = ct.get("expected_answer") or rt.get("expected_answer") or ""
             exp_beh = ct.get("expected_behavior") or rt.get("expected_behavior") or ""
+            ct_exp = merge_expected_fields(ct) or merge_expected_fields(
+                None, ct.get("expected_answer"), ct.get("expected_behavior")
+            )
+            rt_exp = merge_expected_fields(rt) or merge_expected_fields(
+                None, rt.get("expected_answer"), rt.get("expected_behavior")
+            )
             unified_exp = (
                 merge_expected_fields(ct)
                 or merge_expected_fields(rt)
                 or merge_expected_fields(None, exp_ans, exp_beh)
             )
+            is_evaluated = bool(rt) and str(rev.get("status") or "").upper() in _EVALUATED_STATUSES
+            if prefer_result_snapshot or not is_evaluated:
+                expectation_edited = False
+            elif rt_exp:
+                expectation_edited = ct_exp.strip() != rt_exp.strip()
+            else:
+                expectation_edited = bool(
+                    case_updated_at
+                    and eval_updated_at
+                    and float(case_updated_at) > float(eval_updated_at)
+                )
+
             atts = ct.get("attachments") or rt.get("attachments")
             raw_resp = rt.get("raw_response")
             if isinstance(raw_resp, dict) and "assertion_results" in raw_resp:
@@ -2655,6 +2781,7 @@ class AskWorkbenchDB:
                 "expected_behavior": exp_beh,
                 "raw_response": raw_resp,
                 "eval_review": rev,
+                "expectation_edited": expectation_edited,
             }
             if atts:
                 item["attachments"] = atts

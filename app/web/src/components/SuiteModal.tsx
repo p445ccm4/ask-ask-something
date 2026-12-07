@@ -20,6 +20,8 @@ interface SuiteModalProps {
   projectId: string;
   env: EnvName;
   suiteId?: string | null;
+  defaultSuiteId?: string | null;
+  defaultConfig?: Record<string, unknown> | null;
   availableModels?: ModelOption[];
   onClose: () => void;
   onSaved: (suiteId: string) => void;
@@ -32,6 +34,8 @@ export function SuiteModal({
   projectId,
   env,
   suiteId,
+  defaultSuiteId,
+  defaultConfig,
   availableModels = DEFAULT_MODEL_OPTIONS,
   onClose,
   onSaved,
@@ -40,6 +44,7 @@ export function SuiteModal({
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const [inheritedFromDefaults, setInheritedFromDefaults] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const [name, setName] = useState("");
@@ -71,6 +76,32 @@ export function SuiteModal({
     if (!open) return;
     setError(null);
     setConfirmDelete(false);
+    setInheritedFromDefaults(false);
+
+    const applyConfigFields = (cfg: Record<string, unknown>) => {
+      const overrides = extractOverrideModesFromConfig(cfg);
+      const judgeCfg = (cfg.judge || {}) as Record<string, unknown>;
+      setEndpoint(String(cfg.endpoint || ""));
+      setResolvedEndpoint("");
+      setAuthOverride(overrides.authOverride);
+      setRequestOverride(overrides.requestOverride);
+      setResponseOverride(overrides.responseOverride);
+      setSourceTarget(String(cfg.source_target || ""));
+      setDisplayName(String(cfg.display_name || ""));
+      setJudgeModel(String(judgeCfg.model || DEFAULT_JUDGE_MODEL_ID));
+      setJudgeProjectId(String(judgeCfg.project_id || ""));
+      setJudgeLocation(String(judgeCfg.location || "global"));
+      setCaptureSessionState(
+        cfg.capture_session_state === true
+          ? "true"
+          : cfg.capture_session_state === false
+          ? "false"
+          : "auto"
+      );
+      setDownloadArtifacts(cfg.download_artifacts !== false);
+      setExtraConfig(cfg);
+    };
+
     if (mode === "edit" && suiteId && projectId) {
       let active = true;
       setLoading(true);
@@ -89,31 +120,11 @@ export function SuiteModal({
         .then((s) => {
           if (!active) return;
           const cfg = (s.config || {}) as Record<string, unknown>;
-          const overrides = extractOverrideModesFromConfig(cfg);
-          const judgeCfg = (cfg.judge || {}) as Record<string, unknown>;
           setName(s.name || "");
           setDescription(s.description || "");
-          setEndpoint(String(cfg.endpoint || ""));
-          setResolvedEndpoint("");
-          setAuthOverride(overrides.authOverride);
-          setRequestOverride(overrides.requestOverride);
-          setResponseOverride(overrides.responseOverride);
-          setSourceTarget(String(cfg.source_target || ""));
-          setDisplayName(String(cfg.display_name || ""));
-          setJudgeModel(String(judgeCfg.model || DEFAULT_JUDGE_MODEL_ID));
-          setJudgeProjectId(String(judgeCfg.project_id || ""));
-          setJudgeLocation(String(judgeCfg.location || "global"));
-          setCaptureSessionState(
-            cfg.capture_session_state === true
-              ? "true"
-              : cfg.capture_session_state === false
-              ? "false"
-              : "auto"
-          );
-          setDownloadArtifacts(cfg.download_artifacts !== false);
+          applyConfigFields(cfg);
           setRubricMd(s.rubric_md || "");
           setIsDefault(Boolean(s.is_default));
-          setExtraConfig(cfg);
         })
         .catch((err) => {
           if (active) setError(err instanceof Error ? err.message : String(err));
@@ -126,25 +137,52 @@ export function SuiteModal({
       };
     }
 
-    setLoading(false);
     setName("");
     setDescription("");
-    setEndpoint("");
-    setResolvedEndpoint("");
-    setAuthOverride("auto");
-    setRequestOverride("auto");
-    setResponseOverride("auto");
-    setSourceTarget("");
-    setDisplayName("");
-    setJudgeModel(DEFAULT_JUDGE_MODEL_ID);
-    setJudgeProjectId("");
-    setJudgeLocation("global");
-    setCaptureSessionState("auto");
-    setDownloadArtifacts(true);
-    setRubricMd("");
     setIsDefault(false);
-    setExtraConfig({});
-  }, [open, mode, suiteId, projectId]);
+    setRubricMd("");
+    if (defaultConfig && Object.keys(defaultConfig).length > 0) {
+      applyConfigFields(defaultConfig);
+      setInheritedFromDefaults(true);
+    } else {
+      applyConfigFields({});
+    }
+
+    if (defaultSuiteId && projectId) {
+      let active = true;
+      setLoading(true);
+      fetch(
+        apiUrl(
+          `/api/projects/${encodeURIComponent(projectId)}/eval/suites/${encodeURIComponent(
+            defaultSuiteId
+          )}`
+        )
+      )
+        .then(async (res) => {
+          const data = await res.json();
+          if (!res.ok) return null;
+          return data.suite as EvalSuiteFull;
+        })
+        .then((s) => {
+          if (!active || !s) return;
+          const cfg = (s.config || {}) as Record<string, unknown>;
+          if (Object.keys(cfg).length > 0 || s.rubric_md) {
+            applyConfigFields(cfg);
+            setRubricMd(s.rubric_md || "");
+            setInheritedFromDefaults(true);
+          }
+        })
+        .catch(() => {})
+        .finally(() => {
+          if (active) setLoading(false);
+        });
+      return () => {
+        active = false;
+      };
+    }
+
+    setLoading(false);
+  }, [open, mode, suiteId, defaultSuiteId, defaultConfig, projectId]);
 
   useEffect(() => {
     if (!open) return;
@@ -281,8 +319,8 @@ export function SuiteModal({
         aria-modal="true"
         aria-label={
           mode === "edit"
-            ? `Eval Suite Settings (${env.toUpperCase()})`
-            : `Create Eval Suite (${env.toUpperCase()})`
+            ? `Test Set Settings (${env.toUpperCase()})`
+            : `Create Test Set (${env.toUpperCase()})`
         }
         onClick={(e) => e.stopPropagation()}
         onSubmit={handleSubmit}
@@ -293,7 +331,7 @@ export function SuiteModal({
             <Settings2 className="size-5 shrink-0 text-solar-red" aria-hidden="true" />
             <div>
               <h3 className="text-section-title leading-tight">
-                {mode === "edit" ? "Eval Suite Settings" : "Create Eval Suite"} (
+                {mode === "edit" ? "Test Set Settings" : "Create Test Set"} (
                 {env.toUpperCase()})
               </h3>
               <p className="hint-text">
@@ -332,14 +370,19 @@ export function SuiteModal({
 
         {loading ? (
           <div className="py-10 text-center text-xs text-bea-text-secondary">
-            Loading eval suite configuration...
+            Loading test set configuration...
           </div>
         ) : (
           <>
+            {mode === "create" && inheritedFromDefaults && (
+              <div className="rounded-lg border border-bea-border bg-bea-surface-subtle px-3 py-2 text-[11px] text-bea-text-secondary">
+                Pre-filled with {env.toUpperCase()} environment defaults (agent endpoint, AI judge model, and grading rules). Customize below if this test set targets a different setup.
+              </div>
+            )}
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               <div>
                 <label className="mb-1 block text-xs font-semibold text-bea-text-strong">
-                  Suite Name *
+                  Test Set Name *
                 </label>
                 <input
                   type="text"
@@ -358,7 +401,7 @@ export function SuiteModal({
                   type="text"
                   value={description}
                   onChange={(e) => setDescription(e.target.value)}
-                  placeholder="Short description of what this suite tests"
+                  placeholder="Short description of what this test set covers"
                   className="input input-sm"
                 />
               </div>
@@ -482,18 +525,18 @@ export function SuiteModal({
                 onChange={(e) => setIsDefault(e.target.checked)}
                 className="checkbox"
               />
-              Set as default suite for {env.toUpperCase()}
+              Set as default test set for {env.toUpperCase()}
             </label>
 
             <div>
               <label className="mb-1 block text-xs font-semibold text-bea-text-strong">
-                Domain Judge Rubric (Markdown)
+                Grading Rules (Markdown)
               </label>
               <textarea
                 rows={5}
                 value={rubricMd}
                 onChange={(e) => setRubricMd(e.target.value)}
-                placeholder="Domain-specific evaluation criteria for LLM-as-a-Judge..."
+                placeholder="Shared grading criteria for AI review..."
                 className="textarea font-mono text-xs"
               />
             </div>
@@ -506,7 +549,7 @@ export function SuiteModal({
                   (confirmDelete ? (
                     <div className="flex items-center gap-2">
                       <span className="text-xs font-semibold text-bea-burgundy">
-                        Delete suite &amp; results?
+                        Delete test set &amp; results?
                       </span>
                       <button
                         type="button"
@@ -539,7 +582,7 @@ export function SuiteModal({
                       className="btn btn-sm btn-ghost text-bea-burgundy hover:bg-bea-coral/20"
                     >
                       <Trash2 className="size-3.5 shrink-0" aria-hidden="true" />
-                      <span>Delete Suite</span>
+                      <span>Delete Test Set</span>
                     </button>
                   ))}
               </div>
@@ -571,8 +614,8 @@ export function SuiteModal({
                     {saving
                       ? "Saving..."
                       : mode === "edit"
-                      ? "Save Suite Settings"
-                      : "Create Suite"}
+                      ? "Save Test Set Settings"
+                      : "Create Test Set"}
                   </span>
                 </button>
               </div>

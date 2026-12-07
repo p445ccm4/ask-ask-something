@@ -608,13 +608,13 @@ export function ProjectConfigForm({
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-4">
           <div className="sm:col-span-2">
             <label className="mb-1 block text-xs font-semibold text-bea-text-strong">
-              Eval Suite Name
+              Test Set Name
             </label>
             <input
               type="text"
               value={suiteName}
               onChange={(e) => setSuiteName(e.target.value)}
-              placeholder="Default Eval Suite"
+              placeholder="Default Test Set"
               className="input input-sm"
             />
           </div>
@@ -673,7 +673,7 @@ export function ProjectConfigForm({
               <ChevronDown className="size-3.5 shrink-0" aria-hidden="true" />
             )}
             <span>
-              Domain Judge Rubric (Markdown)
+              Grading Rules (Markdown)
               {rubricMd.trim() ? " · configured" : ""}
             </span>
           </button>

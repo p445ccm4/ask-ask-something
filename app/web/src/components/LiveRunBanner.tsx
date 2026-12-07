@@ -3,12 +3,10 @@
 import React, { useEffect, useState, useSyncExternalStore } from "react";
 import {
   Activity,
+  AlertTriangle,
   CheckCircle2,
-  ChevronDown,
-  ChevronUp,
   History,
   Square,
-  Terminal,
   X,
   XCircle,
 } from "lucide-react";
@@ -20,8 +18,6 @@ interface LiveRunBannerProps {
   selectedJobId?: string;
   viewPriorDuringRun: boolean;
   onToggleViewPrior: () => void;
-  liveDrawerOpen: boolean;
-  onToggleLiveDrawer: () => void;
   onCancelRun?: (jobId: string) => void;
   onOpenHistoryModal?: () => void;
 }
@@ -44,8 +40,6 @@ export const LiveRunBanner = React.memo(function LiveRunBanner({
   selectedJobId,
   viewPriorDuringRun,
   onToggleViewPrior,
-  liveDrawerOpen,
-  onToggleLiveDrawer,
   onCancelRun,
   onOpenHistoryModal,
 }: LiveRunBannerProps) {
@@ -135,12 +129,12 @@ export const LiveRunBanner = React.memo(function LiveRunBanner({
             )}
             <span>
               {isRunning
-                ? "Live Eval Run"
+                ? "Running Tests"
                 : snap.status === "completed"
-                ? "Eval Run Completed"
+                ? "Test Run Completed"
                 : snap.status === "cancelled"
-                ? "Eval Run Cancelled"
-                : "Eval Run Failed"}
+                ? "Test Run Cancelled"
+                : "Test Run Failed"}
             </span>
           </div>
 
@@ -167,9 +161,9 @@ export const LiveRunBanner = React.memo(function LiveRunBanner({
 
           {/* Progress meter */}
           <div className="flex min-w-[180px] items-center gap-2">
-            <div className="h-2 w-28 overflow-hidden rounded-full bg-bea-border/80 sm:w-36">
+            <div className="h-2 w-28 overflow-hidden rounded bg-bea-border/80 sm:w-36">
               <div
-                className={`h-full rounded-full transition-all duration-200 ${
+                className={`h-full rounded transition-all duration-200 ${
                   isRunning
                     ? "bg-solar-orange"
                     : snap.status === "completed"
@@ -250,23 +244,6 @@ export const LiveRunBanner = React.memo(function LiveRunBanner({
             </button>
           )}
 
-          <button
-            type="button"
-            onClick={onToggleLiveDrawer}
-            aria-expanded={liveDrawerOpen}
-            className={`btn btn-sm ${
-              liveDrawerOpen ? "btn-primary" : "btn-secondary"
-            }`}
-          >
-            <Terminal className="size-3.5 shrink-0" aria-hidden="true" />
-            <span>Live Logs</span>
-            {liveDrawerOpen ? (
-              <ChevronUp className="size-3.5 shrink-0" aria-hidden="true" />
-            ) : (
-              <ChevronDown className="size-3.5 shrink-0" aria-hidden="true" />
-            )}
-          </button>
-
           {!isRunning && onOpenHistoryModal && (
             <button
               type="button"
@@ -302,6 +279,16 @@ export const LiveRunBanner = React.memo(function LiveRunBanner({
           )}
         </div>
       </div>
+
+      {snap.status === "failed" && snap.errorMessage && (
+        <div className="mt-2 flex items-start gap-1.5 rounded-md border border-solar-red/30 bg-bea-card/90 px-2.5 py-1.5 text-[11px] text-bea-burgundy">
+          <AlertTriangle
+            className="mt-0.5 size-3.5 shrink-0 text-solar-red"
+            aria-hidden="true"
+          />
+          <span className="min-w-0 break-words">{snap.errorMessage}</span>
+        </div>
+      )}
     </div>
   );
 });

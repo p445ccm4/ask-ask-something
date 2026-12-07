@@ -116,16 +116,16 @@ export function CaseEvalHistoryModal({
       <div
         role="dialog"
         aria-modal="true"
-        aria-label={`Eval History for ${caseId}`}
+        aria-label={`Run History for ${caseId}`}
         onClick={(e) => e.stopPropagation()}
         className="modal-panel flex max-h-[82vh] w-[95vw] max-w-4xl flex-col overflow-hidden p-0"
       >
         <div className="flex items-center justify-between gap-3 border-b border-bea-border px-5 py-3.5">
           <div className="flex min-w-0 items-center gap-2.5">
-            <History className="size-4 shrink-0 text-bea-blue" />
+            <History className="size-4 shrink-0 text-bea-blue" aria-hidden="true" />
             <div className="min-w-0">
               <h3 className="text-section-title truncate">
-                Eval History —{" "}
+                Run History —{" "}
                 <span className="font-mono">{caseId}</span>
               </h3>
               <p className="hint-text truncate">
@@ -138,10 +138,11 @@ export function CaseEvalHistoryModal({
           <button
             type="button"
             onClick={onClose}
-            aria-label="Close case eval history"
+            title="Close case run history"
+            aria-label="Close case run history"
             className="btn btn-sm btn-icon btn-ghost shrink-0"
           >
-            <X className="size-4 shrink-0" />
+            <X className="size-4 shrink-0" aria-hidden="true" />
           </button>
         </div>
 
@@ -151,13 +152,13 @@ export function CaseEvalHistoryModal({
               Loading run history for {caseId}...
             </div>
           ) : error ? (
-            <div className="alert alert-danger text-xs">
-              <AlertTriangle className="mt-0.5 size-4 shrink-0" />
-              <span>{error}</span>
+            <div className="alert alert-danger items-start gap-3 text-xs">
+              <AlertTriangle className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
+              <span className="min-w-0 flex-1">{error}</span>
             </div>
           ) : items.length === 0 ? (
             <div className="card border-dashed p-8 text-center text-xs text-bea-text-secondary">
-              No recorded eval runs for <span className="font-mono">{caseId}</span> yet.
+              No test runs recorded for <span className="font-mono">{caseId}</span> yet.
             </div>
           ) : (
             <div className="overflow-hidden rounded-xl border border-bea-border bg-bea-card">
@@ -167,7 +168,7 @@ export function CaseEvalHistoryModal({
                     <th>Run</th>
                     <th>Date &amp; Time</th>
                     <th>Status &amp; Score</th>
-                    <th>Notes</th>
+                    <th>AI Review</th>
                     <th aria-label="Open snapshot" className="w-10" />
                   </tr>
                 </thead>
