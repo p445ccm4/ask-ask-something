@@ -188,7 +188,7 @@ def _make_sample_pptx_bytes(*, include_overlap: bool = False) -> bytes:
     return buf.getvalue()
 
 
-def test_normalize_turns_preserves_multimodal_attachments_and_assertions(tmp_path: Path) -> None:
+def test_normalize_turns_preserves_multimodal_attachments(tmp_path: Path) -> None:
     raw = {
         "id": "PPT-001",
         "turns": [
@@ -207,9 +207,8 @@ def test_normalize_turns_preserves_multimodal_attachments_and_assertions(tmp_pat
                     },
                 ],
                 "assertions": {
-                    "required_tools": ["ContentStorylineAgent", "export_final_pptx"],
+                    "required_tools": ["ContentStorylineAgent"],
                     "min_slides": 3,
-                    "require_pptx": True,
                 },
                 "expected_answer": "Storyline outline",
                 "expected_behavior": "Call ContentStorylineAgent",
@@ -225,10 +224,7 @@ def test_normalize_turns_preserves_multimodal_attachments_and_assertions(tmp_pat
         turns[0]["attachments"][1]["mime_type"]
         == "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
     )
-    assert turns[0]["assertions"]["required_tools"] == [
-        "ContentStorylineAgent",
-        "export_final_pptx",
-    ]
+    assert "assertions" not in turns[0]
 
     db = AskWorkbenchDB(tmp_path / "test.db")
     db.create_project("PPT", {"dev": str(tmp_path)}, project_id="ppt")
@@ -236,7 +232,7 @@ def test_normalize_turns_preserves_multimodal_attachments_and_assertions(tmp_pat
     db.upsert_cases(suite["id"], [raw])
     detail = db.get_case_detail(suite["id"], "PPT-001")
     assert len(detail["turns"][0]["attachments"]) == 2
-    assert detail["turns"][0]["assertions"]["min_slides"] == 3
+    assert "assertions" not in detail["turns"][0]
 
 
 def test_build_request_body_adk_multimodal_inline_data(tmp_path: Path) -> None:
@@ -493,19 +489,18 @@ async def test_run_eval_batch_captures_tools_session_html_and_pptx_for_judge(
     thr.start()
 
     captured_judge_contents: list[Any] = []
+    captured_judge_configs: list[Any] = []
 
     class FakeJudgeModels:
         async def generate_content(self, *, model: str, contents: Any, config: Any) -> Any:
             captured_judge_contents.append(contents)
+            captured_judge_configs.append(config)
 
             class Resp:
                 text = json.dumps(
                     {
                         "status": "PASS",
-                        "score": 1.0,
-                        "behavior_check": "PASS - Tools called and deck inspected.",
-                        "answer_check": "PASS - Deck matches requirements.",
-                        "comment": "PASS",
+                        "notes": "Tools called, deck inspected, and output matches requirements.",
                     }
                 )
 
@@ -556,17 +551,11 @@ async def test_run_eval_batch_captures_tools_session_html_and_pptx_for_judge(
                             "attachments": [
                                 {"name": "brand.png", "mime_type": "image/png", "fixture_id": "fx_logo"}
                             ],
-                            "assertions": {"required_tools": ["DesignOptionsAgent"], "require_html_preview": True},
                             "expected_answer": "HTML design options preview",
                             "expected_behavior": "Inspect image and invoke DesignOptionsAgent",
                         },
                         {
                             "question": "Pick Option 1 and export PPTX",
-                            "assertions": {
-                                "required_tools": ["export_final_pptx"],
-                                "require_pptx": True,
-                                "min_slides": 2,
-                            },
                             "expected_answer": "Final downloadable PPTX deck",
                             "expected_behavior": "Export 2-slide PPTX without overlaps",
                         },
@@ -589,6 +578,14 @@ async def test_run_eval_batch_captures_tools_session_html_and_pptx_for_judge(
         assert len(results) == 1
         rec = results[0]
         assert rec["eval_review"]["status"] == "PASS"
+        assert rec["eval_review"]["score"] == 1.0
+        assert set(rec["turns"][0]["eval_review"].keys()) == {"status", "score", "notes"}
+
+        assert len(captured_judge_configs) == 2
+        for jcfg in captured_judge_configs:
+            schema = getattr(jcfg, "response_schema", None) or {}
+            assert set((schema.get("properties") or {}).keys()) == {"status", "notes"}
+            assert schema.get("required") == ["status", "notes"]
 
         t1 = rec["turns"][0]["raw_response"]
         t2 = rec["turns"][1]["raw_response"]
@@ -607,6 +604,7 @@ async def test_run_eval_batch_captures_tools_session_html_and_pptx_for_judge(
             assert isinstance(content, list)
             prompt_str = str(content[0])
             assert "Tool Calls" in prompt_str
+            assert "Deterministic Assertions" not in prompt_str
             assert len(content) >= 2  # at least 1 visual Part attached
         # Turn 2 prompt must include Python PPTX representation!
         assert "BEA Q3 Cloud FinOps" in str(captured_judge_contents[1][0])

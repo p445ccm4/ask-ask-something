@@ -7,14 +7,11 @@ import {
   parseUriAttachment,
 } from "./attachmentMentions.ts";
 import {
-  areTurnAssertionsEqual,
-  countActiveAssertions,
   countDraftMissingExpectations,
   createDraftCase,
   filterDraftCases,
   mergeDraftTurnsForApi,
   nextDraftCaseId,
-  normalizeTurnAssertions,
   removeTurnFromDraft,
   suggestPromoteCaseId,
 } from "./draftCases.ts";
@@ -54,7 +51,7 @@ test("suggestPromoteCaseId increments highest PG-NNN case ID", () => {
   );
 });
 
-test("countDraftMissingExpectations and mergeDraftTurnsForApi reflect edited expectations, attachments, and assertions", () => {
+test("countDraftMissingExpectations and mergeDraftTurnsForApi reflect edited expectations and attachments", () => {
   const draft = {
     turns: [
       {
@@ -62,18 +59,12 @@ test("countDraftMissingExpectations and mergeDraftTurnsForApi reflect edited exp
         question: "Summarize brief.pdf",
         expected: "",
         attachments: [{ name: "brief.pdf", fixture_id: "fx_123" }],
-        assertions: {
-          required_tools: [" read_brief ", ""],
-          require_pptx: true,
-          min_slides: 5,
-        },
         raw_response: { text: "Summary here", sources: [] },
       },
       {
         turn: 2,
         question: "Any risks?",
         expected: "List 2 risks",
-        assertions: {},
         raw_response: { text: "Risk A and B", sources: [] },
       },
     ],
@@ -94,17 +85,11 @@ test("countDraftMissingExpectations and mergeDraftTurnsForApi reflect edited exp
   assert.equal(merged.length, 2);
   assert.equal(merged[0].expected, "Must summarize Q4 targets");
   assert.deepEqual(merged[0].attachments, [{ name: "brief.pdf", fixture_id: "fx_123" }]);
-  assert.deepEqual(merged[0].assertions, {
-    required_tools: ["read_brief"],
-    require_pptx: true,
-    min_slides: 5,
-  });
   assert.equal(merged[1].expected, "List 2 risks");
   assert.equal("attachments" in merged[1], false);
-  assert.equal("assertions" in merged[1], false);
 });
 
-test("filterDraftCases matches draftId, tags, turn question, expectation, or judge comment", () => {
+test("filterDraftCases matches draftId, tags, turn question, expectation, or judge notes", () => {
   const d1 = {
     ...createDraftCase([], [], 1),
     draftId: "DRAFT-1",
@@ -127,7 +112,7 @@ test("filterDraftCases matches draftId, tags, turn question, expectation, or jud
         expected: "Export pptx",
       },
     ],
-    review: { status: "FAIL", score: 0, comment: "Missing chart" },
+    review: { status: "FAIL", score: 0, notes: "Missing chart" },
   };
 
   assert.equal(filterDraftCases([d1, d2], "").length, 2);
@@ -147,39 +132,6 @@ test("filterDraftCases matches draftId, tags, turn question, expectation, or jud
     filterDraftCases([d1, d2], "draft-2").map((d) => d.draftId),
     ["DRAFT-2"]
   );
-});
-
-test("normalizeTurnAssertions, countActiveAssertions, and areTurnAssertionsEqual behave consistently", () => {
-  const raw = {
-    required_tools: [" a ", ""],
-    forbidden_tools: [],
-    require_html_preview: false,
-    require_pptx: true,
-    min_slides: 3,
-  };
-  assert.deepEqual(normalizeTurnAssertions(raw), {
-    required_tools: ["a"],
-    require_pptx: true,
-    min_slides: 3,
-  });
-  assert.equal(countActiveAssertions(raw), 3);
-  assert.equal(
-    areTurnAssertionsEqual(raw, {
-      required_tools: ["a"],
-      require_pptx: true,
-      min_slides: 3,
-    }),
-    true
-  );
-  assert.equal(
-    areTurnAssertionsEqual(raw, {
-      required_tools: ["a"],
-      require_pptx: true,
-      min_slides: 4,
-    }),
-    false
-  );
-  assert.equal(areTurnAssertionsEqual({}, undefined), true);
 });
 
 test("attachmentMentions detects @query, parses gs:// URIs, extracts inline URIs, and deduplicates", () => {

@@ -258,7 +258,7 @@ def build_host_tools(
                             "id": c["id"],
                             "status": c["status"],
                             "score": c["score"],
-                            "comment": c["comment"],
+                            "notes": c["notes"],
                         }
                         for c in [*fail_res["cases"], *partial_res["cases"]]
                     ]

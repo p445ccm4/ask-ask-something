@@ -238,8 +238,8 @@ async def test_ask_host_tools_compare_and_sqlite_eval_queries(tmp_path: Path) ->
 
     dev_case = await tools["get_eval_case_detail"]("Q1", env="dev")
     uat_case = await tools["get_eval_case_detail"]("Q1", env="uat")
-    assert dev_case["case"]["eval_review"]["comment"] == "reviewed-dev"
-    assert uat_case["case"]["eval_review"]["comment"] == "reviewed-uat"
+    assert dev_case["case"]["eval_review"]["notes"] == "reviewed-dev"
+    assert uat_case["case"]["eval_review"]["notes"] == "reviewed-uat"
 
     dev_git = await tools["get_git_diff"](env="dev")
     uat_git = await tools["get_git_diff"](env="uat")

@@ -43,13 +43,13 @@ export function buildCaseTranscriptMarkdown(
   if (options.runIndex && options.runIndex > 0) {
     lines.push(`- **Iteration**: R${options.runIndex}`);
   }
-  if (review.comment) {
-    lines.push(`- **Judge Summary**: ${review.comment}`);
+  if (review.notes) {
+    lines.push(`- **Notes**: ${review.notes}`);
   }
   lines.push("");
 
   for (const t of turns) {
-    const trRev = t.eval_review || t.uat_review || {};
+    const trRev = t.eval_review || {};
     const trStatus = (trRev.status || "PENDING").toUpperCase();
     lines.push(
       `## Turn ${t.turn} (${trStatus}${
@@ -81,21 +81,6 @@ export function buildCaseTranscriptMarkdown(
       lines.push(`**Tool Calls (${t.raw_response.tool_calls.length}):**`);
       for (const tc of t.raw_response.tool_calls) {
         lines.push(`- \`${tc.name}\`${tc.author ? ` (${tc.author})` : ""}`);
-      }
-      lines.push("");
-    }
-    if (t.raw_response?.assertion_results?.checks?.length) {
-      const ar = t.raw_response.assertion_results;
-      const passedCount =
-        ar.passed_count ?? ar.checks.filter((chk) => chk.passed).length;
-      const totalCount = ar.total_count ?? ar.checks.length;
-      lines.push(
-        `**Deterministic Assertions (${passedCount}/${totalCount} passed):**`
-      );
-      for (const chk of ar.checks) {
-        lines.push(
-          `- [${chk.passed ? "PASS" : "FAIL"}] \`${chk.name}\`: ${chk.detail}`
-        );
       }
       lines.push("");
     }
@@ -141,17 +126,9 @@ export function buildCaseTranscriptMarkdown(
       lines.push(mergedExpectation);
       lines.push("");
     }
-    if (trRev.behavior_check || trRev.answer_check || trRev.comment) {
+    if (trRev.notes) {
       lines.push("### Judge Check");
-      if (trRev.behavior_check) {
-        lines.push(`- **Behavior Check**: ${trRev.behavior_check}`);
-      }
-      if (trRev.answer_check) {
-        lines.push(`- **Answer Check**: ${trRev.answer_check}`);
-      }
-      if (trRev.comment) {
-        lines.push(`- **Comment**: ${trRev.comment}`);
-      }
+      lines.push(`- **Notes**: ${trRev.notes}`);
       lines.push("");
     }
   }

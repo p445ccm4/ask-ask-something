@@ -76,8 +76,8 @@ export function caseSummaryToMentionItem(
     description: c.first_question || "",
     badge,
     tone: caseStatusToTone(status),
-    title: c.comment
-      ? `Case ${c.id} (${status}) — ${c.comment}`
+    title: c.notes
+      ? `Case ${c.id} (${status}) — ${c.notes}`
       : `Case ${c.id} (${status})${c.first_question ? ` · ${c.first_question}` : ""}`,
     keywords: [c.id, c.first_question, status, ...(c.tags || [])].filter(
       Boolean

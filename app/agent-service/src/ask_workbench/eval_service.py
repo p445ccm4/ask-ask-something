@@ -21,6 +21,7 @@ from .ask_workbench_db import (
     infer_mime_type,
     merge_expected_fields,
     normalize_attachments,
+    normalize_eval_review,
     slugify_id,
 )
 from .config import get_settings
@@ -760,13 +761,6 @@ class EvalService:
                 if atts:
                     turn_obj["attachments"] = atts
 
-                if "assertions" in t:
-                    raw_assertions = t.get("assertions")
-                    if isinstance(raw_assertions, dict) and raw_assertions:
-                        turn_obj["assertions"] = dict(raw_assertions)
-                elif isinstance(prev_t.get("assertions"), dict) and prev_t["assertions"]:
-                    turn_obj["assertions"] = dict(prev_t["assertions"])
-
                 merged_case_turns.append(turn_obj)
 
         self._db.upsert_cases(
@@ -938,26 +932,24 @@ class EvalService:
             case_turn: dict[str, Any] = {"question": q, "expected": exp}
             if atts:
                 case_turn["attachments"] = atts
-            if isinstance(t.get("assertions"), dict) and t["assertions"]:
-                case_turn["assertions"] = dict(t["assertions"])
             case_turns.append(case_turn)
 
             raw_resp = t.get("raw_response")
             if isinstance(raw_resp, dict):
                 has_any_response = True
-            rev = t.get("eval_review") or t.get("uat_review") or {"status": "PENDING_REVIEW"}
+            rev = normalize_eval_review(
+                t.get("eval_review") or t.get("uat_review"),
+                preserve_fractional_score=False,
+            )
             res_turn: dict[str, Any] = {
                 "turn": int(t.get("turn") or idx),
                 "question": q,
                 "expected": exp,
                 "raw_response": raw_resp,
                 "eval_review": rev,
-                "uat_review": rev,
             }
             if atts:
                 res_turn["attachments"] = atts
-            if isinstance(t.get("assertions"), dict) and t["assertions"]:
-                res_turn["assertions"] = dict(t["assertions"])
             result_turns.append(res_turn)
 
         upsert_payload: dict[str, Any] = {
@@ -976,13 +968,17 @@ class EvalService:
         )
 
         if has_any_response or req.eval_review:
-            conv_rev = req.eval_review or eval_runner._aggregate_conversation_review(
-                result_turns,
-                evaluate=any(
-                    str((rt.get("eval_review") or {}).get("status", "")).upper()
-                    in ("PASS", "PARTIAL", "FAIL")
-                    for rt in result_turns
-                ),
+            conv_rev = (
+                normalize_eval_review(req.eval_review, preserve_fractional_score=True)
+                if req.eval_review
+                else eval_runner._aggregate_conversation_review(
+                    result_turns,
+                    evaluate=any(
+                        str((rt.get("eval_review") or {}).get("status", "")).upper()
+                        in ("PASS", "PARTIAL", "FAIL")
+                        for rt in result_turns
+                    ),
+                )
             )
             self._db.record_case_result(
                 suite_id=suite["id"],
@@ -990,7 +986,6 @@ class EvalService:
                 record={
                     "id": cid,
                     "eval_review": conv_rev,
-                    "uat_review": conv_rev,
                     "turns": result_turns,
                 },
                 job_id=None,

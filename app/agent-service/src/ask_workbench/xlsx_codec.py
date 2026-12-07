@@ -461,7 +461,7 @@ def update_xlsx_from_records(
             answer_text = raw.get("text", "") or raw.get("error", "")
             sources_text = "; ".join(str(s) for s in (raw.get("sources") or []))
             status_text = str(rev.get("status", ""))
-            comment_text = str(rev.get("comment", ""))
+            comment_text = str(rev.get("notes") or rev.get("comment") or "")
             if not out_status and status_text and comment_text:
                 comment_text = f"[{status_text} ({rev.get('score', '')})] {comment_text}"
 
@@ -526,9 +526,7 @@ def export_records_to_csv(results_data: list[dict[str, Any]], output_path: Path)
                 "Retrieved Sources",
                 "Status",
                 "Score",
-                "Behavior Check",
-                "Answer Check",
-                "Review Comment",
+                "Notes",
             ]
         )
         writer.writerow(header)
@@ -550,9 +548,7 @@ def export_records_to_csv(results_data: list[dict[str, Any]], output_path: Path)
                         src_str,
                         rev.get("status", ""),
                         rev.get("score", ""),
-                        rev.get("behavior_check", ""),
-                        rev.get("answer_check", ""),
-                        rev.get("comment", ""),
+                        rev.get("notes") or rev.get("comment") or "",
                     ]
                 )
                 writer.writerow([_sanitize_csv_cell(cell) for cell in row])
