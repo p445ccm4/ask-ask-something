@@ -186,12 +186,13 @@ def test_legacy_sqlite_schema_migration_preserves_data_and_upgrades_composite_pk
     # Legacy row must have run_index = 1 and still accept additional iterations for the same job_id
     detail = db.get_case_detail("s1", "C1", job_id="job_old")
     assert detail["runs_count"] == 1
-    assert detail["eval_review"]["comment"] == "All good"
+    assert detail["eval_review"]["notes"] == "All good"
+    assert "comment" not in detail["eval_review"]
 
     db.record_case_result(
         suite_id="s1",
         case_id="C1",
-        record={"id": "C1", "eval_review": {"status": "FAIL", "score": 0.0, "comment": "Flaked"}, "turns": []},
+        record={"id": "C1", "eval_review": {"status": "FAIL", "score": 0.0, "notes": "Flaked"}, "turns": []},
         job_id="job_old",
         run_index=2,
     )
@@ -284,13 +285,13 @@ def test_arbitrary_n_runs_statistics_pinning_pruning_compare_and_history_api(
                     n = eval_calls.get(cid_label, 0) + 1
                     eval_calls[cid_label] = n
                 if cid_label.startswith("C_STABLE_PASS"):
-                    return {"status": "PASS", "score": 1.0, "behavior_check": "PASS", "answer_check": "PASS", "comment": "Exact"}
+                    return {"status": "PASS", "score": 1.0, "notes": "Exact"}
                 if cid_label.startswith("C_FLAKY"):
                     # Alternates PASS on odd calls, FAIL on even calls
                     if n % 2 == 1:
-                        return {"status": "PASS", "score": 1.0, "behavior_check": "PASS", "answer_check": "PASS", "comment": f"Attempt {n} ok"}
-                    return {"status": "FAIL", "score": 0.0, "behavior_check": "PASS", "answer_check": "FAIL - Missed", "comment": f"Attempt {n} failed"}
-                return {"status": "FAIL", "score": 0.0, "behavior_check": "PASS", "answer_check": "FAIL", "comment": "Always wrong"}
+                        return {"status": "PASS", "score": 1.0, "notes": f"Attempt {n} ok"}
+                    return {"status": "FAIL", "score": 0.0, "notes": f"Attempt {n} failed"}
+                return {"status": "FAIL", "score": 0.0, "notes": "Always wrong"}
 
             monkeypatch.setattr(eval_runner, "_get_judge_client_async", lambda cfg: __import__("asyncio").sleep(0, result=object()))
             monkeypatch.setattr(eval_runner, "evaluate_turn_result", _fake_judge)
@@ -350,7 +351,7 @@ def test_arbitrary_n_runs_statistics_pinning_pruning_compare_and_history_api(
 
             # Run a second job (2x, fixed PASS judge) without overwriting job_7x!
             async def _all_pass_judge(**kwargs: Any) -> dict[str, Any]:
-                return {"status": "PASS", "score": 1.0, "behavior_check": "PASS", "answer_check": "PASS", "comment": "Fixed!"}
+                return {"status": "PASS", "score": 1.0, "notes": "Fixed!"}
 
             monkeypatch.setattr(eval_runner, "evaluate_turn_result", _all_pass_judge)
             run2 = client.post(

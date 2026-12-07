@@ -342,22 +342,22 @@ def test_query_cases_multi_status_filter(tmp_path: Path) -> None:
     db.record_case_result(
         suite_id=suite_id,
         case_id="C_PASS",
-        record={"eval_review": {"status": "PASS", "score": 1.0, "comment": "ok"}},
+        record={"eval_review": {"status": "PASS", "score": 1.0, "notes": "ok"}},
     )
     db.record_case_result(
         suite_id=suite_id,
         case_id="C_FAIL",
-        record={"eval_review": {"status": "FAIL", "score": 0.0, "comment": "bad"}},
+        record={"eval_review": {"status": "FAIL", "score": 0.0, "notes": "bad"}},
     )
     db.record_case_result(
         suite_id=suite_id,
         case_id="C_PARTIAL",
-        record={"eval_review": {"status": "PARTIAL", "score": 0.5, "comment": "meh"}},
+        record={"eval_review": {"status": "PARTIAL", "score": 0.5, "notes": "meh"}},
     )
     db.record_case_result(
         suite_id=suite_id,
         case_id="C_PENDING_REV",
-        record={"eval_review": {"status": "PENDING_REVIEW", "score": 0.0, "comment": ""}},
+        record={"eval_review": {"status": "PENDING_REVIEW", "score": 0.0, "notes": ""}},
     )
 
     assert [c["id"] for c in db.query_cases(suite_id, status="ALL")["cases"]] == [
@@ -441,9 +441,7 @@ def test_export_records_to_csv_neutralizes_formula_injection(tmp_path: Path) -> 
                     "eval_review": {
                         "status": "PASS",
                         "score": 0.75,
-                        "behavior_check": "\t=cmd|' /C calc'!A0",
-                        "answer_check": "\r+cmd|calc",
-                        "comment": '  =HYPERLINK("http://evil.example","click")',
+                        "notes": '  =HYPERLINK("http://evil.example","click")',
                     },
                 },
                 {
@@ -453,9 +451,7 @@ def test_export_records_to_csv_neutralizes_formula_injection(tmp_path: Path) -> 
                     "eval_review": {
                         "status": "PASS",
                         "score": 1.0,
-                        "behavior_check": "OK",
-                        "answer_check": "OK",
-                        "comment": "Looks good",
+                        "notes": "Looks good",
                     },
                 },
             ],
@@ -469,6 +465,17 @@ def test_export_records_to_csv_neutralizes_formula_injection(tmp_path: Path) -> 
         rows = list(csv.reader(f))
 
     assert len(rows) == 3
+    assert rows[0] == [
+        "ID",
+        "Run",
+        "Turn",
+        "Question",
+        "Actual Answer",
+        "Retrieved Sources",
+        "Status",
+        "Score",
+        "Notes",
+    ]
     r1 = rows[1]
     assert r1[0] == "'=ID_INJECT"
     assert r1[1] == "2"
@@ -478,15 +485,266 @@ def test_export_records_to_csv_neutralizes_formula_injection(tmp_path: Path) -> 
     assert r1[5] == "'@SUM(A1:A2)"
     assert r1[6] == "PASS"
     assert r1[7] == "0.75"
-    assert r1[8] == "'\t=cmd|' /C calc'!A0"
-    assert r1[9] == "'\r+cmd|calc"
-    assert r1[10] == '\'  =HYPERLINK("http://evil.example","click")'
+    assert r1[8] == '\'  =HYPERLINK("http://evil.example","click")'
 
     r2 = rows[2]
     assert r2[3] == "Normal question?"
     assert r2[4] == "Normal answer"
     assert r2[5] == "doc.pdf"
     assert r2[7] == "1.0"
-    assert r2[10] == "Looks good"
+    assert r2[8] == "Looks good"
+
+
+def test_deterministic_judge_score_inference(monkeypatch: Any) -> None:
+    import asyncio
+    from ask_workbench import eval_runner
+    from ask_workbench.ask_workbench_db import score_from_status
+
+    assert score_from_status("PASS") == 1.0
+    assert score_from_status("partial") == 0.5
+    assert score_from_status("FAIL") == 0.0
+    assert score_from_status("PENDING_REVIEW") == 0.0
+
+    responses = iter(
+        [
+            '{"status": "PASS", "notes": "Complete and compliant."}',
+            '{"status": "PARTIAL", "notes": "Missing secondary detail."}',
+            '{"status": "FAIL", "notes": "Factually incorrect."}',
+            '{"status": "UNKNOWN_BAD", "notes": "Invalid enum fallback."}',
+        ]
+    )
+
+    class FakeModels:
+        async def generate_content(self, *, model: str, contents: Any, config: Any) -> Any:
+            payload = next(responses)
+
+            class Resp:
+                text = payload
+
+            return Resp()
+
+    class FakeClient:
+        class aio:
+            models = FakeModels()
+
+    async def fake_client(_cfg: Any) -> Any:
+        return FakeClient()
+
+    monkeypatch.setattr(eval_runner, "_get_judge_client_async", fake_client)
+
+    async def _run() -> list[dict[str, Any]]:
+        out = []
+        for _ in range(4):
+            out.append(
+                await eval_runner.evaluate_turn_result(
+                    record={
+                        "id": "T1",
+                        "turn": 1,
+                        "question": "Q?",
+                        "expected": "Expected",
+                        "raw_response": {"text": "Answer"},
+                    },
+                    history=None,
+                    agent_name="Bot",
+                    judge_cfg={"backend": "api-key", "model": "gemini-2.5-flash"},
+                )
+            )
+        return out
+
+    results = asyncio.run(_run())
+    assert results[0] == {"status": "PASS", "score": 1.0, "notes": "Complete and compliant."}
+    assert results[1] == {"status": "PARTIAL", "score": 0.5, "notes": "Missing secondary detail."}
+    assert results[2] == {"status": "FAIL", "score": 0.0, "notes": "Factually incorrect."}
+    assert results[3] == {"status": "FAIL", "score": 0.0, "notes": "Invalid enum fallback."}
+
+
+def test_sqlite_v2_migration_strips_assertions_and_normalizes_reviews(tmp_path: Path) -> None:
+    import sqlite3
+
+    db_path = tmp_path / "legacy_v1.db"
+    conn = sqlite3.connect(str(db_path))
+    conn.executescript(
+        """
+        CREATE TABLE projects (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            active_env TEXT NOT NULL DEFAULT 'dev',
+            created_at REAL NOT NULL,
+            updated_at REAL NOT NULL
+        );
+        CREATE TABLE project_environments (
+            project_id TEXT NOT NULL,
+            env TEXT NOT NULL,
+            repo_path TEXT NOT NULL,
+            PRIMARY KEY (project_id, env)
+        );
+        CREATE TABLE eval_suites (
+            id TEXT PRIMARY KEY,
+            project_id TEXT NOT NULL,
+            env TEXT NOT NULL,
+            slug TEXT NOT NULL,
+            name TEXT NOT NULL,
+            description TEXT NOT NULL DEFAULT '',
+            endpoint TEXT NOT NULL DEFAULT '',
+            config_json TEXT NOT NULL DEFAULT '{}',
+            rubric_md TEXT NOT NULL DEFAULT '',
+            source_xlsx_path TEXT NOT NULL DEFAULT '',
+            is_default INTEGER NOT NULL DEFAULT 0,
+            created_at REAL NOT NULL,
+            updated_at REAL NOT NULL
+        );
+        CREATE TABLE eval_cases (
+            suite_id TEXT NOT NULL,
+            case_id TEXT NOT NULL,
+            sort_order INTEGER NOT NULL DEFAULT 0,
+            first_question TEXT NOT NULL DEFAULT '',
+            turn_count INTEGER NOT NULL DEFAULT 0,
+            turns_json TEXT NOT NULL DEFAULT '[]',
+            tags_json TEXT NOT NULL DEFAULT '[]',
+            updated_at REAL NOT NULL,
+            PRIMARY KEY (suite_id, case_id)
+        );
+        CREATE TABLE eval_runs (
+            job_id TEXT PRIMARY KEY,
+            project_id TEXT NOT NULL,
+            env TEXT NOT NULL,
+            suite_id TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'running',
+            exit_code INTEGER,
+            endpoint TEXT NOT NULL DEFAULT '',
+            command_json TEXT NOT NULL DEFAULT '[]',
+            summary_json TEXT NOT NULL DEFAULT '{}',
+            started_at REAL NOT NULL,
+            finished_at REAL,
+            runs_requested INTEGER NOT NULL DEFAULT 1,
+            git_sha TEXT NOT NULL DEFAULT '',
+            pinned INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE eval_run_results (
+            job_id TEXT NOT NULL,
+            suite_id TEXT NOT NULL,
+            case_id TEXT NOT NULL,
+            run_index INTEGER NOT NULL DEFAULT 1,
+            status TEXT NOT NULL DEFAULT 'PENDING_REVIEW',
+            score REAL NOT NULL DEFAULT 0.0,
+            comment TEXT NOT NULL DEFAULT '',
+            result_json TEXT NOT NULL DEFAULT '{}',
+            updated_at REAL NOT NULL,
+            PRIMARY KEY (job_id, case_id, run_index)
+        );
+        CREATE TABLE eval_latest_results (
+            suite_id TEXT NOT NULL,
+            case_id TEXT NOT NULL,
+            job_id TEXT,
+            status TEXT NOT NULL DEFAULT 'PENDING_REVIEW',
+            score REAL NOT NULL DEFAULT 0.0,
+            comment TEXT NOT NULL DEFAULT '',
+            result_json TEXT NOT NULL DEFAULT '{}',
+            updated_at REAL NOT NULL,
+            PRIMARY KEY (suite_id, case_id)
+        );
+        """
+    )
+    now = time.time()
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    conn.execute("INSERT INTO projects VALUES ('p1', 'Proj', 'dev', ?, ?)", (now, now))
+    conn.execute("INSERT INTO project_environments VALUES ('p1', 'dev', ?)", (str(repo),))
+    conn.execute(
+        "INSERT INTO eval_suites(id, project_id, env, slug, name, is_default, created_at, updated_at) VALUES ('s1', 'p1', 'dev', 'default', 'Default', 1, ?, ?)",
+        (now, now),
+    )
+    conn.execute(
+        "INSERT INTO eval_cases VALUES ('s1', 'C1', 0, 'Q1', 1, ?, '[]', ?)",
+        (
+            json.dumps(
+                [
+                    {
+                        "turn": 1,
+                        "question": "Q1",
+                        "expected": "Exp1",
+                        "assertions": {"require_pptx": True, "min_slides": 3},
+                    }
+                ]
+            ),
+            now,
+        ),
+    )
+    conn.execute(
+        "INSERT INTO eval_runs(job_id, project_id, env, suite_id, status, exit_code, endpoint, command_json, summary_json, started_at, finished_at) VALUES ('j1', 'p1', 'dev', 's1', 'completed', 0, '', '[]', '{}', ?, ?)",
+        (now - 2, now),
+    )
+    legacy_result = {
+        "id": "C1",
+        "uat_review": {
+            "status": "PARTIAL",
+            "score": 0.5,
+            "behavior_check": "PASS - Called tool.",
+            "answer_check": "PARTIAL - Missing caveat.",
+            "comment": "Legacy comment",
+        },
+        "turns": [
+            {
+                "turn": 1,
+                "question": "Q1",
+                "expected": "Exp1",
+                "assertions": {"require_pptx": True},
+                "raw_response": {
+                    "text": "Ans",
+                    "assertion_results": {"passed": True, "checks": [{"name": "require_pptx", "passed": True}]},
+                },
+                "eval_review": {
+                    "status": "PARTIAL",
+                    "score": 0.5,
+                    "behavior_check": "PASS",
+                    "answer_check": "Missing detail",
+                    "comment": "",
+                },
+            }
+        ],
+    }
+    conn.execute(
+        "INSERT INTO eval_run_results VALUES ('j1', 's1', 'C1', 1, 'PARTIAL', 0.5, 'Legacy comment', ?, ?)",
+        (json.dumps(legacy_result), now),
+    )
+    conn.execute(
+        "INSERT INTO eval_latest_results VALUES ('s1', 'C1', 'j1', 'PARTIAL', 0.5, 'Legacy comment', ?, ?)",
+        (json.dumps(legacy_result), now),
+    )
+    conn.commit()
+    conn.close()
+
+    # Open DB -> runs automatic schema & v2 data migration
+    db = AskWorkbenchDB(db_path)
+
+    with sqlite3.connect(str(db_path)) as check_conn:
+        version = check_conn.execute("PRAGMA user_version").fetchone()[0]
+        assert version == 2
+        run_cols = {r[1] for r in check_conn.execute("PRAGMA table_info(eval_run_results)").fetchall()}
+        latest_cols = {r[1] for r in check_conn.execute("PRAGMA table_info(eval_latest_results)").fetchall()}
+        assert "notes" in run_cols and "comment" not in run_cols
+        assert "notes" in latest_cols and "comment" not in latest_cols
+
+        raw_case = json.loads(
+            check_conn.execute("SELECT turns_json FROM eval_cases WHERE case_id='C1'").fetchone()[0]
+        )
+        assert "assertions" not in raw_case[0]
+
+        raw_res = json.loads(
+            check_conn.execute("SELECT result_json FROM eval_run_results WHERE case_id='C1'").fetchone()[0]
+        )
+        assert "uat_review" not in raw_res
+        assert set(raw_res["eval_review"].keys()) == {"status", "score", "notes"}
+        assert "Legacy comment" in raw_res["eval_review"]["notes"]
+        assert "assertions" not in raw_res["turns"][0]
+        assert "assertion_results" not in raw_res["turns"][0]["raw_response"]
+        assert set(raw_res["turns"][0]["eval_review"].keys()) == {"status", "score", "notes"}
+        assert "Missing detail" in raw_res["turns"][0]["eval_review"]["notes"]
+
+    detail = db.get_case_detail("s1", "C1")
+    assert detail["eval_review"]["status"] == "PARTIAL"
+    assert detail["eval_review"]["score"] == 0.5
+    assert "Legacy comment" in detail["eval_review"]["notes"]
+
 
 

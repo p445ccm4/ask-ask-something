@@ -78,7 +78,6 @@ import {
   createDraftCase,
   filterDraftCases,
   mergeDraftTurnsForApi,
-  normalizeTurnAssertions,
   removeTurnFromDraft,
   suggestPromoteCaseId,
   type DraftCaseRecord,
@@ -112,7 +111,6 @@ import type {
   EvalOverview,
   EvalRunCompareResult,
   EvalRunRecord,
-  EvalTurnAssertions,
   EvalTurnResult,
   PlaygroundChatSseEvent,
   PlaygroundJudgeResponse,
@@ -283,9 +281,7 @@ function renderAssistantSourcesAndArtifactsFooter(
   const sources = rawResp?.sources;
   const hasSources = Boolean(sources && sources.length > 0);
   const hasMultimodalPreview = Boolean(
-    rawResp?.artifacts?.length ||
-      rawResp?.assertion_results?.checks?.length ||
-      rawResp?.verification_receipt
+    rawResp?.artifacts?.length || rawResp?.verification_receipt
   );
   if (!hasSources && !hasMultimodalPreview) return null;
   return (
@@ -419,16 +415,13 @@ export function EvalDashboard({
     []
   );
 
-  // Per-turn expectations & assertions state in Cases view
+  // Per-turn expectations state in Cases view
   const [expandedTurns, setExpandedTurns] = useState<Record<number, boolean>>(
     {}
   );
   const [judgeSummaryExpanded, setJudgeSummaryExpanded] = useState(false);
   const [caseDraftExpectations, setCaseDraftExpectations] = useState<
     Record<number, string>
-  >({});
-  const [caseDraftAssertions, setCaseDraftAssertions] = useState<
-    Record<number, EvalTurnAssertions>
   >({});
   const [caseSaveState, setCaseSaveState] = useState<
     Record<number, { saving: boolean; error: string | null }>
@@ -659,12 +652,11 @@ export function EvalDashboard({
     };
   }, []);
 
-  // Reset per-turn expectations, assertions & inline edit state when selected case changes
+  // Reset per-turn expectations & inline edit state when selected case changes
   useEffect(() => {
     setExpandedTurns({});
     setJudgeSummaryExpanded(false);
     setCaseDraftExpectations({});
-    setCaseDraftAssertions({});
     setCaseSaveState({});
     setEditingCaseTags(false);
     setEditingDraftTags(false);
@@ -1262,23 +1254,16 @@ export function EvalDashboard({
       const targetIdx = baseTurns.findIndex((t) => t.turn === turnNum);
       if (targetIdx === -1) return;
 
-      const updatedTurns = baseTurns.map((t) => {
-        const nextAssertions =
-          t.turn in caseDraftAssertions
-            ? normalizeTurnAssertions(caseDraftAssertions[t.turn])
-            : normalizeTurnAssertions(t.assertions);
-        return {
-          turn: t.turn,
-          question: t.question,
-          expected: (
-            caseDraftExpectations[t.turn] ?? getTurnExpectation(t)
-          ).trim(),
-          ...(t.attachments && t.attachments.length > 0
-            ? { attachments: t.attachments }
-            : {}),
-          assertions: nextAssertions,
-        };
-      });
+      const updatedTurns = baseTurns.map((t) => ({
+        turn: t.turn,
+        question: t.question,
+        expected: (
+          caseDraftExpectations[t.turn] ?? getTurnExpectation(t)
+        ).trim(),
+        ...(t.attachments && t.attachments.length > 0
+          ? { attachments: t.attachments }
+          : {}),
+      }));
 
       const targetPayload = updatedTurns[targetIdx];
       if (!targetPayload?.expected) {
@@ -1300,7 +1285,6 @@ export function EvalDashboard({
       try {
         await patchActiveCase(displayCaseDetail.id, { turns: updatedTurns });
         setCaseDraftExpectations({});
-        setCaseDraftAssertions({});
         setCaseSaveState((prev) => ({
           ...prev,
           [turnNum]: { saving: false, error: null },
@@ -1321,7 +1305,6 @@ export function EvalDashboard({
       displayCaseDetail,
       selectedJobId,
       caseDraftExpectations,
-      caseDraftAssertions,
       patchActiveCase,
     ]
   );
@@ -1370,10 +1353,6 @@ export function EvalDashboard({
         ...(t.attachments && t.attachments.length > 0
           ? { attachments: t.attachments }
           : {}),
-        assertions:
-          t.turn in caseDraftAssertions
-            ? normalizeTurnAssertions(caseDraftAssertions[t.turn])
-            : normalizeTurnAssertions(t.assertions),
       }));
       setSavingPrompt(true);
       setPromptError(null);
@@ -1393,7 +1372,6 @@ export function EvalDashboard({
       selectedJobId,
       editingPromptText,
       caseDraftExpectations,
-      caseDraftAssertions,
       patchActiveCase,
     ]
   );
@@ -1414,17 +1392,12 @@ export function EvalDashboard({
           ...(t.attachments && t.attachments.length > 0
             ? { attachments: t.attachments }
             : {}),
-          assertions:
-            t.turn in caseDraftAssertions
-              ? normalizeTurnAssertions(caseDraftAssertions[t.turn])
-              : normalizeTurnAssertions(t.assertions),
         }));
       setSavingPrompt(true);
       setPromptError(null);
       try {
         await patchActiveCase(displayCaseDetail.id, { turns: remainingTurns });
         setCaseDraftExpectations({});
-        setCaseDraftAssertions({});
         setExpandedTurns({});
         setEditingPromptKey(null);
       } catch (err) {
@@ -1439,7 +1412,6 @@ export function EvalDashboard({
       displayCaseDetail,
       selectedJobId,
       caseDraftExpectations,
-      caseDraftAssertions,
       patchActiveCase,
     ]
   );
@@ -1755,26 +1727,19 @@ export function EvalDashboard({
 
   const buildCombinedCaseAndFollowUpTurns = useCallback(
     (base: EvalCaseDetail, followUp: DraftCaseRecord) => {
-      const savedApiTurns = (base.turns || []).map((t) => {
-        const normA =
-          t.turn in caseDraftAssertions
-            ? normalizeTurnAssertions(caseDraftAssertions[t.turn])
-            : normalizeTurnAssertions(t.assertions);
-        return {
-          turn: t.turn,
-          question: t.question,
-          expected: (caseDraftExpectations[t.turn] ?? getTurnExpectation(t)).trim(),
-          ...(t.attachments && t.attachments.length > 0
-            ? { attachments: t.attachments }
-            : {}),
-          ...(Object.keys(normA).length > 0 ? { assertions: normA } : {}),
-          raw_response: t.raw_response,
-          eval_review: t.eval_review || t.uat_review,
-        };
-      });
+      const savedApiTurns = (base.turns || []).map((t) => ({
+        turn: t.turn,
+        question: t.question,
+        expected: (caseDraftExpectations[t.turn] ?? getTurnExpectation(t)).trim(),
+        ...(t.attachments && t.attachments.length > 0
+          ? { attachments: t.attachments }
+          : {}),
+        raw_response: t.raw_response,
+        eval_review: t.eval_review,
+      }));
       return [...savedApiTurns, ...mergeDraftTurnsForApi(followUp)];
     },
-    [caseDraftAssertions, caseDraftExpectations]
+    [caseDraftExpectations]
   );
 
   const handleRunFollowUpJudge = useCallback(
@@ -1912,7 +1877,6 @@ export function EvalDashboard({
         handleResetFollowUpSession(caseId);
         setCaseDetail(saved.case);
         setCaseDraftExpectations({});
-        setCaseDraftAssertions({});
         setCaseDetailVersion((v) => v + 1);
         onRefresh();
       } catch (err) {
@@ -2026,7 +1990,6 @@ export function EvalDashboard({
           <ExpectationCommentCard
             turnNumber={turnNumber}
             expectation={draftVal}
-            assertions={pt.assertions}
             editable={!pt.streaming && !activeFollowUp.judging}
             expanded={true}
             onToggleExpand={() =>
@@ -2047,16 +2010,6 @@ export function EvalDashboard({
                 },
               }))
             }
-            onChangeAssertions={(nextAssertions) =>
-              updateFollowUpByCaseId(caseId, (d) => ({
-                ...d,
-                turns: d.turns.map((item) =>
-                  item.turn === turnNumber
-                    ? { ...item, assertions: nextAssertions }
-                    : item
-                ),
-              }))
-            }
             review={pt.eval_review}
           />
         );
@@ -2066,11 +2019,6 @@ export function EvalDashboard({
       const savedTurn = turn as EvalTurnResult;
       const baseExpected = getTurnExpectation(savedTurn);
       const draftVal = caseDraftExpectations[turnNumber] ?? baseExpected;
-      const baseAssertions = savedTurn.assertions;
-      const draftAssertions =
-        turnNumber in caseDraftAssertions
-          ? caseDraftAssertions[turnNumber]
-          : baseAssertions;
       const saveInfo = caseSaveState[turnNumber];
       const canEditTurn = !selectedJobId && !isViewingLiveRun;
       return (
@@ -2078,8 +2026,6 @@ export function EvalDashboard({
           turnNumber={turnNumber}
           expectation={draftVal}
           originalExpectation={baseExpected}
-          assertions={draftAssertions}
-          originalAssertions={baseAssertions}
           editable={canEditTurn}
           expanded={true}
           onToggleExpand={() => toggleTurnExpectation(turnNumber)}
@@ -2101,24 +2047,6 @@ export function EvalDashboard({
                 }
               : undefined
           }
-          onChangeAssertions={
-            canEditTurn
-              ? (nextAssertions) => {
-                  setCaseDraftAssertions((prev) => ({
-                    ...prev,
-                    [turnNumber]: nextAssertions,
-                  }));
-                  setCaseSaveState((prev) =>
-                    prev[turnNumber]?.error
-                      ? {
-                          ...prev,
-                          [turnNumber]: { saving: false, error: null },
-                        }
-                      : prev
-                  );
-                }
-              : undefined
-          }
           onSaveExpectation={
             canEditTurn
               ? () => void handleSaveCaseTurnExpectation(turnNumber)
@@ -2126,7 +2054,7 @@ export function EvalDashboard({
           }
           saving={Boolean(saveInfo?.saving)}
           saveError={saveInfo?.error ?? null}
-          review={savedTurn.eval_review || savedTurn.uat_review}
+          review={savedTurn.eval_review}
         />
       );
     },
@@ -2138,7 +2066,6 @@ export function EvalDashboard({
       updateFollowUpByCaseId,
       expandedTurns,
       caseDraftExpectations,
-      caseDraftAssertions,
       caseSaveState,
       selectedJobId,
       isViewingLiveRun,
@@ -2235,9 +2162,7 @@ export function EvalDashboard({
           </>
         );
       }
-      const trRev =
-        turn.eval_review ||
-        ("uat_review" in turn ? turn.uat_review : undefined);
+      const trRev = turn.eval_review;
       const isTurnStreaming = "streaming" in turn && Boolean(turn.streaming);
       const st = (trRev?.status || (isFollowUp ? "" : "PENDING")).toUpperCase();
       const hasStatusTag = Boolean(st) && !(isTurnStreaming && st === "PENDING");
@@ -2452,9 +2377,7 @@ export function EvalDashboard({
       if (msg.role !== "assistant") return "";
       const meta = caseTranscript.metaByMsgIndex[idx];
       if (!meta) return "";
-      const trRev =
-        meta.turn.eval_review ||
-        ("uat_review" in meta.turn ? meta.turn.uat_review : undefined);
+      const trRev = meta.turn.eval_review;
       const st = (trRev?.status || "").toUpperCase();
       if (st === "PASS" || st === "PARTIAL" || st === "FAIL") {
         return getBubbleToneClass(st);
@@ -3179,7 +3102,6 @@ export function EvalDashboard({
         <ExpectationCommentCard
           turnNumber={turnNumber}
           expectation={draftVal}
-          assertions={turn.assertions}
           editable={!turn.streaming && !activeDraft.judging}
           expanded={true}
           onToggleExpand={() =>
@@ -3198,16 +3120,6 @@ export function EvalDashboard({
                 ...d.draftExpectations,
                 [turnNumber]: val,
               },
-            }))
-          }
-          onChangeAssertions={(nextAssertions) =>
-            updateDraftById(draftId, (d) => ({
-              ...d,
-              turns: d.turns.map((item) =>
-                item.turn === turnNumber
-                  ? { ...item, assertions: nextAssertions }
-                  : item
-              ),
             }))
           }
           review={turn.eval_review}
@@ -4991,12 +4903,12 @@ export function EvalDashboard({
                   >
                     {activeDraft.review.status || "PENDING"}
                   </span>
-                  {activeDraft.review.comment && (
+                  {activeDraft.review.notes && (
                     <span className="min-w-0 text-bea-text-primary">
                       <span className="font-semibold text-bea-text-strong">
-                        Judge Summary:{" "}
+                        Notes:{" "}
                       </span>
-                      {activeDraft.review.comment}
+                      {activeDraft.review.notes}
                     </span>
                   )}
                 </div>
@@ -5004,19 +4916,19 @@ export function EvalDashboard({
             </div>
           )}
 
-        {/* Morphed Case Hero Row 2: Iteration Tabs (R1/R2/...) & Clamped Judge Summary */}
+        {/* Morphed Case Hero Row 2: Iteration Tabs (R1/R2/...) & Clamped Judge Notes */}
         {isCaseHeroActive &&
           displayCaseDetail &&
           (activeIterations.length > 1 ||
-            displayCaseDetail.eval_review?.comment ||
-            activeIteration?.eval_review?.comment) &&
+            displayCaseDetail.eval_review?.notes ||
+            activeIteration?.eval_review?.notes) &&
           (() => {
-            const activeComment = activeIteration?.eval_review?.comment || "";
-            const overallComment = displayCaseDetail.eval_review?.comment || "";
-            const totalCommentLen =
-              (activeIterations.length > 1 ? activeComment.length : 0) +
-              overallComment.length;
-            const canToggleComment = totalCommentLen > 160;
+            const activeNotes = activeIteration?.eval_review?.notes || "";
+            const overallNotes = displayCaseDetail.eval_review?.notes || "";
+            const totalNotesLen =
+              (activeIterations.length > 1 ? activeNotes.length : 0) +
+              overallNotes.length;
+            const canToggleNotes = totalNotesLen > 160;
             return (
               <div className="mt-2 space-y-1.5 border-t border-bea-border/70 pt-2">
                 {activeIterations.length > 1 && (
@@ -5082,7 +4994,7 @@ export function EvalDashboard({
                   </div>
                 )}
 
-                {(activeComment || overallComment) && (
+                {(activeNotes || overallNotes) && (
                   <div className="flex items-start justify-between gap-2 text-xs leading-snug text-bea-text-primary">
                     <div
                       className={`min-w-0 flex-1 space-y-0.5 ${
@@ -5091,10 +5003,10 @@ export function EvalDashboard({
                     >
                       {activeIterations.length > 1 && activeIteration ? (
                         <>
-                          {activeComment && (
+                          {activeNotes && (
                             <p>
                               <span className="font-semibold text-bea-text-strong">
-                                Run #{activeIteration.run_index} Judge (
+                                Run #{activeIteration.run_index} Notes (
                                 {activeIteration.eval_review?.status || "PENDING"}
                                 {typeof activeIteration.eval_review?.score ===
                                 "number"
@@ -5102,31 +5014,31 @@ export function EvalDashboard({
                                   : ""}
                                 ):{" "}
                               </span>
-                              {activeComment}
+                              {activeNotes}
                             </p>
                           )}
-                          {overallComment &&
-                            overallComment !== activeComment && (
+                          {overallNotes &&
+                            overallNotes !== activeNotes && (
                               <p className="text-bea-text-secondary">
                                 <span className="font-semibold text-bea-text-strong">
-                                  Overall Summary:{" "}
+                                  Overall Notes:{" "}
                                 </span>
-                                {overallComment}
+                                {overallNotes}
                               </p>
                             )}
                         </>
                       ) : (
-                        overallComment && (
+                        overallNotes && (
                           <p>
                             <span className="font-semibold text-bea-text-strong">
-                              Judge Summary:{" "}
+                              Notes:{" "}
                             </span>
-                            {overallComment}
+                            {overallNotes}
                           </p>
                         )
                       )}
                     </div>
-                    {canToggleComment && (
+                    {canToggleNotes && (
                       <button
                         type="button"
                         onClick={() =>
@@ -5220,7 +5132,7 @@ export function EvalDashboard({
                     type="text"
                     value={caseSearch}
                     onChange={(e) => setCaseSearch(e.target.value)}
-                    placeholder="Search ID, question, comment..."
+                    placeholder="Search ID, question, notes..."
                     className="input input-sm pr-7 pl-8"
                   />
                   {caseSearch && (
@@ -5498,7 +5410,7 @@ export function EvalDashboard({
                                 ? "Streaming..."
                                 : d.judging
                                 ? "Judging..."
-                                : d.review?.comment || "Live draft"}
+                                : d.review?.notes || "Live draft"}
                             </span>
                           </div>
                         </button>
@@ -5592,8 +5504,8 @@ export function EvalDashboard({
                             <span className="shrink-0">
                               {c.turn_count} {c.turn_count === 1 ? "turn" : "turns"}
                             </span>
-                            {c.comment && (
-                              <span className="truncate">{c.comment}</span>
+                            {c.notes && (
+                              <span className="truncate">{c.notes}</span>
                             )}
                           </div>
                         </button>
@@ -6289,9 +6201,9 @@ export function EvalDashboard({
                                 <div className="line-clamp-1 text-xs font-medium text-bea-text-strong">
                                   {c.first_question || "(No question)"}
                                 </div>
-                                {c.comment && (
+                                {c.notes && (
                                   <div className="line-clamp-1 text-[11px] text-bea-text-secondary">
-                                    {c.comment}
+                                    {c.notes}
                                   </div>
                                 )}
                               </div>
@@ -6456,12 +6368,12 @@ export function EvalDashboard({
                                     ? ` · ${activeFollowUp.review.score}`
                                     : ""}
                                 </span>
-                                {activeFollowUp.review.comment && (
+                                {activeFollowUp.review.notes && (
                                   <span
                                     className="line-clamp-1 max-w-md text-bea-text-secondary"
-                                    title={activeFollowUp.review.comment}
+                                    title={activeFollowUp.review.notes}
                                   >
-                                    {activeFollowUp.review.comment}
+                                    {activeFollowUp.review.notes}
                                   </span>
                                 )}
                               </span>

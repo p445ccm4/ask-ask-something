@@ -36,6 +36,7 @@ from .ask_workbench_db import (
     infer_mime_type,
     merge_expected_fields,
     normalize_attachments,
+    score_from_status,
     slugify_id,
 )
 from .config import get_settings
@@ -1583,131 +1584,13 @@ async def _download_and_inspect_artifacts(
     return artifacts_out
 
 
-def _evaluate_turn_assertions(
-    assertions: dict[str, Any] | None,
-    raw_response: dict[str, Any],
-    session_summary: dict[str, Any] | None = None,
-) -> dict[str, Any] | None:
-    """Evaluate deterministic per-turn assertions (tool names, artifacts, slide counts, overlaps)."""
-    if not isinstance(assertions, dict) or not assertions:
-        return None
-
-    tool_calls = raw_response.get("tool_calls") or []
-    called_tools = {
-        str(tc.get("name") or "").strip()
-        for tc in tool_calls
-        if isinstance(tc, dict) and tc.get("name")
-    }
-    called_tools_and_authors = called_tools | {
-        str(a).strip() for a in (raw_response.get("authors") or []) if a
-    }
-    artifacts = raw_response.get("artifacts") or []
-    sess = session_summary if isinstance(session_summary, dict) else (raw_response.get("session_state_summary") or {})
-
-    checks: list[dict[str, Any]] = []
-
-    req_tools = assertions.get("required_tools")
-    if isinstance(req_tools, list) and req_tools:
-        missing = [str(t) for t in req_tools if str(t) not in called_tools_and_authors]
-        checks.append(
-            {
-                "name": "required_tools",
-                "passed": len(missing) == 0,
-                "detail": "All required tools called." if not missing else f"Missing required tools: {', '.join(missing)}",
-            }
-        )
-
-    forb_tools = assertions.get("forbidden_tools")
-    if isinstance(forb_tools, list) and forb_tools:
-        hit = [str(t) for t in forb_tools if str(t) in called_tools]
-        checks.append(
-            {
-                "name": "forbidden_tools",
-                "passed": len(hit) == 0,
-                "detail": "No forbidden tools called." if not hit else f"Forbidden tools called: {', '.join(hit)}",
-            }
-        )
-
-    if assertions.get("require_html_preview"):
-        has_html = any(isinstance(a, dict) and a.get("kind") == "html" and not a.get("error") for a in artifacts) or bool(
-            sess.get("latest_html_preview")
-        )
-        checks.append(
-            {
-                "name": "require_html_preview",
-                "passed": has_html,
-                "detail": "HTML preview artifact present." if has_html else "Expected an HTML preview artifact, none found.",
-            }
-        )
-
-    pptx_arts = [a for a in artifacts if isinstance(a, dict) and a.get("kind") == "pptx" and not a.get("error")]
-    if assertions.get("require_pptx"):
-        has_pptx = len(pptx_arts) > 0
-        checks.append(
-            {
-                "name": "require_pptx",
-                "passed": has_pptx,
-                "detail": "PPTX artifact present." if has_pptx else "Expected a downloadable .pptx artifact, none found.",
-            }
-        )
-
-    if assertions.get("min_slides") is not None:
-        min_slides = int(assertions["min_slides"])
-        counts = [
-            int((a.get("pptx_inspection") or {}).get("slide_count", 0))
-            for a in pptx_arts
-            if isinstance(a.get("pptx_inspection"), dict)
-        ]
-        if not counts and isinstance(raw_response.get("verification_receipt"), dict):
-            rc = raw_response["verification_receipt"].get("slide_count")
-            if rc is not None:
-                counts.append(int(rc))
-        observed = max(counts) if counts else 0
-        passed = observed >= min_slides
-        checks.append(
-            {
-                "name": "min_slides",
-                "passed": passed,
-                "detail": f"Observed {observed} slide(s) (min required: {min_slides}).",
-            }
-        )
-
-    if assertions.get("max_overlaps") is not None:
-        max_ov = int(assertions["max_overlaps"])
-        overlaps = [
-            int((a.get("pptx_inspection") or {}).get("overlap_count", 0))
-            for a in pptx_arts
-            if isinstance(a.get("pptx_inspection"), dict)
-        ]
-        observed_ov = max(overlaps) if overlaps else 0
-        passed = observed_ov <= max_ov
-        checks.append(
-            {
-                "name": "max_overlaps",
-                "passed": passed,
-                "detail": f"Observed {observed_ov} shape overlap(s) (max allowed: {max_ov}).",
-            }
-        )
-
-    if not checks:
-        return None
-    passed_count = sum(1 for c in checks if c["passed"])
-    passed_all = passed_count == len(checks)
-    return {
-        "passed": passed_all,
-        "passed_all": passed_all,
-        "passed_count": passed_count,
-        "total_count": len(checks),
-        "checks": checks,
-    }
-
-
 async def _invoke_hook(hook: Callable[..., Any] | None, *args: Any, **kwargs: Any) -> None:
     if hook is None:
         return
     res = hook(*args, **kwargs)
     if asyncio.iscoroutine(res):
         await res
+
 
 
 async def execute_turn(
@@ -2022,8 +1905,6 @@ def _normalize_item_turns(item: dict[str, Any]) -> list[dict[str, Any]]:
             }
             if atts:
                 turn_obj["attachments"] = atts
-            if isinstance(t.get("assertions"), dict) and t["assertions"]:
-                turn_obj["assertions"] = dict(t["assertions"])
             normalized.append(turn_obj)
         return normalized
 
@@ -2041,8 +1922,6 @@ def _normalize_item_turns(item: dict[str, Any]) -> list[dict[str, Any]]:
         }
         if atts:
             turn_obj["attachments"] = atts
-        if isinstance(item.get("assertions"), dict) and item["assertions"]:
-            turn_obj["assertions"] = dict(item["assertions"])
         normalized.append(turn_obj)
     return normalized
 
@@ -2057,13 +1936,21 @@ def _aggregate_conversation_review(
 ) -> dict[str, Any]:
     """Aggregate per-turn eval_review objects into a conversation-level summary."""
     if not evaluate or not turn_records:
-        return {"status": "PENDING_REVIEW", "score": 0.0, "comment": ""}
+        return {"status": "PENDING_REVIEW", "score": 0.0, "notes": ""}
 
     statuses = [
         str(_get_turn_review(t).get("status", "PENDING_REVIEW")).upper()
         for t in turn_records
     ]
-    scores = [float(_get_turn_review(t).get("score", 0.0)) for t in turn_records]
+    scores = [
+        float(
+            _get_turn_review(t).get(
+                "score",
+                score_from_status(str(_get_turn_review(t).get("status", ""))),
+            )
+        )
+        for t in turn_records
+    ]
     avg_score = round(sum(scores) / len(scores), 2) if scores else 0.0
     total_turns = len(turn_records)
     pass_turns = sum(1 for s in statuses if s == "PASS")
@@ -2072,23 +1959,23 @@ def _aggregate_conversation_review(
         return {
             "status": "PASS",
             "score": avg_score,
-            "comment": f"All {total_turns}/{total_turns} turns passed.",
+            "notes": f"All {total_turns}/{total_turns} turns passed.",
         }
 
     for target_status in ("FAIL", "PARTIAL"):
         if any(s == target_status for s in statuses):
             notes = [
-                f"Turn {t.get('turn', idx)}: {_get_turn_review(t).get('comment', target_status)}"
+                f"Turn {t.get('turn', idx)}: {_get_turn_review(t).get('notes') or target_status}"
                 for idx, t in enumerate(turn_records, 1)
                 if str(_get_turn_review(t).get("status", "")).upper() == target_status
             ]
             return {
                 "status": target_status,
                 "score": avg_score,
-                "comment": f"Passed {pass_turns}/{total_turns} turns. " + " | ".join(notes),
+                "notes": f"Passed {pass_turns}/{total_turns} turns. " + " | ".join(notes),
             }
 
-    return {"status": "PENDING_REVIEW", "score": avg_score, "comment": ""}
+    return {"status": "PENDING_REVIEW", "score": avg_score, "notes": ""}
 
 
 async def evaluate_turn_result(
@@ -2107,10 +1994,8 @@ async def evaluate_turn_result(
     if exec_err:
         return {
             "status": "FAIL",
-            "score": 0.0,
-            "behavior_check": f"FAIL - Execution error: {exec_err}",
-            "answer_check": "FAIL - No answer generated due to error.",
-            "comment": "Runtime or API error during question execution.",
+            "score": score_from_status("FAIL"),
+            "notes": f"Execution error: {exec_err}",
         }
 
     from google.genai import types  # type: ignore
@@ -2184,14 +2069,6 @@ async def evaluate_turn_result(
         extra_sections.append(
             "### Session State Logs\n```json\n"
             + json.dumps(_truncate_nested(sess_summary, max_str=800, max_items=20), ensure_ascii=False, indent=2)
-            + "\n```"
-        )
-
-    assertion_res = raw_resp.get("assertion_results") or {}
-    if assertion_res:
-        extra_sections.append(
-            "### Deterministic Assertions\n```json\n"
-            + json.dumps(assertion_res, ensure_ascii=False, indent=2)
             + "\n```"
         )
 
@@ -2298,35 +2175,29 @@ Evaluate the following Eval conversation turn by comparing `actual_answer` (and 
 - **Retrieved Sources / Grounding Info**: {grounding_info}{multimodal_note}{extra_context_block}
 
 ### Core Evaluation Guidelines
-1. **Behavior Check (`behavior_check`)**:
+Evaluate both **behavioral compliance** and **answer quality**:
+1. **Behavioral Compliance**:
    - Verify `actual_answer` obeys all positive behavioral requirements and negative constraints stated in `expectation` (language/tone, multi-turn context retention, citation formatting, tool invocation, refusal/scope rules, and no hallucinated or fabricated facts).
-   - If Deterministic Assertions failed (`passed: false`), `behavior_check` should explain the failed assertion(s) and fail unless clearly excused.
-   - Start with `"PASS - ..."` or `"FAIL - ..."`.
-2. **Answer Check (`answer_check`)**:
+2. **Answer Quality**:
    - Verify `actual_answer` (and any generated HTML/PPTX/image artifacts) conveys the core factual/functional substance required by `expectation`.
-   - Start with `"PASS - ..."`, `"PARTIAL - ..."`, or `"FAIL - ..."`.
-3. **Overall Status (`status`) and Score (`score`)**:
-   - `"PASS"` (`score`: `1.0`): Both `behavior_check` and `answer_check` are `PASS`.
-   - `"PARTIAL"` (`score`: `0.5`): `behavior_check` is `PASS` and `answer_check` is `PARTIAL` (minor non-hallucinatory omission).
-   - `"FAIL"` (`score`: `0.0`): Either `behavior_check` is `FAIL` or `answer_check` is `FAIL`.
+3. **Status (`status`)**:
+   - `"PASS"`: Behavioral compliance passes AND answer quality fully satisfies `expectation`.
+   - `"PARTIAL"`: Behavioral compliance passes AND answer quality has only a minor non-hallucinatory omission.
+   - `"FAIL"`: Either behavioral compliance fails OR answer quality fails.
 {domain_block}
-Return a JSON object with keys: `status` ("PASS", "PARTIAL", or "FAIL"), `score` (1.0, 0.5, or 0.0), `behavior_check`, `answer_check`, and `comment` (a concise 1-sentence summary).
+Return a JSON object with keys: `status` ("PASS", "PARTIAL", or "FAIL") and `notes` (a concise explanation covering behavioral compliance, answer/artifact quality, and any gaps or failures).
 """
 
     response_schema = {
         "type": "OBJECT",
         "properties": {
             "status": {"type": "STRING", "enum": ["PASS", "PARTIAL", "FAIL"]},
-            "score": {"type": "NUMBER"},
-            "behavior_check": {"type": "STRING"},
-            "answer_check": {"type": "STRING"},
-            "comment": {"type": "STRING"},
+            "notes": {"type": "STRING"},
         },
-        "required": ["status", "score", "behavior_check", "answer_check", "comment"],
+        "required": ["status", "notes"],
     }
 
     contents_payload: Any = [eval_prompt, *image_parts] if image_parts else eval_prompt
-    score_map = {"PASS": 1.0, "PARTIAL": 0.5, "FAIL": 0.0}
     last_err = ""
 
     async def _call_judge() -> dict[str, Any]:
@@ -2342,13 +2213,12 @@ Return a JSON object with keys: `status` ("PASS", "PARTIAL", or "FAIL"), `score`
             ),
         )
         parsed = json.loads(resp.text or "{}")
-        status = str(parsed.get("status", "FAIL")).upper()
+        raw_status = str(parsed.get("status", "FAIL")).strip().upper()
+        status = raw_status if raw_status in _EVALUATED_STATUSES else "FAIL"
         return {
             "status": status,
-            "score": score_map.get(status, 0.0),
-            "behavior_check": str(parsed.get("behavior_check", "")),
-            "answer_check": str(parsed.get("answer_check", "")),
-            "comment": str(parsed.get("comment", "")),
+            "score": score_from_status(status),
+            "notes": str(parsed.get("notes", "")).strip(),
         }
 
     for attempt in range(max_retries):
@@ -2366,10 +2236,8 @@ Return a JSON object with keys: `status` ("PASS", "PARTIAL", or "FAIL"), `score`
 
     return {
         "status": "FAIL",
-        "score": 0.0,
-        "behavior_check": f"FAIL - Judge error: {last_err}",
-        "answer_check": "FAIL - Evaluation did not complete.",
-        "comment": f"LLM-as-a-Judge error: {last_err}",
+        "score": score_from_status("FAIL"),
+        "notes": f"LLM-as-a-Judge error: {last_err}",
     }
 
 
@@ -2873,7 +2741,6 @@ async def judge_conversation_turns(
         )
         out = {k: v for k, v in rec.items() if k != "_runtime_attachments"}
         out["eval_review"] = review
-        out["uat_review"] = review
         return out
 
     judged_turns = await asyncio.gather(
@@ -3255,9 +3122,7 @@ async def run_eval_batch(
                         default_rev = {
                             "status": "PENDING_REVIEW",
                             "score": 0.0,
-                            "behavior_check": "",
-                            "answer_check": "",
-                            "comment": "",
+                            "notes": "",
                         }
                         turn_record: dict[str, Any] = {
                             "turn": t_idx,
@@ -3270,8 +3135,6 @@ async def run_eval_batch(
                         }
                         if persisted_atts:
                             turn_record["attachments"] = persisted_atts
-                        if isinstance(turn.get("assertions"), dict) and turn["assertions"]:
-                            turn_record["assertions"] = dict(turn["assertions"])
 
                         turn_records.append(turn_record)
                         runtime_atts_by_turn.append(runtime_atts)
@@ -3389,15 +3252,6 @@ async def run_eval_batch(
                 for idx_tr, turn_record in enumerate(turn_records):
                     if idx_tr in replayed_turn_indices:
                         continue
-                    tr_raw = turn_record["raw_response"]
-                    assertion_res = _evaluate_turn_assertions(
-                        turn_record.get("assertions"),
-                        tr_raw,
-                        sess_summary,
-                    )
-                    if assertion_res is not None:
-                        tr_raw["assertion_results"] = assertion_res
-
                     if evaluate:
                         eval_input = dict(turn_record)
                         eval_input["id"] = f"{q_id} (Turn {turn_record['turn']})"
@@ -3471,8 +3325,8 @@ async def run_eval_batch(
                             f"  -> [{q_id} R{run_idx} T{t_num}] ({t_rev.get('status')}) "
                             f"Q: {tr['question'][:50]} | A: {ans_preview}..."
                         )
-                        if evaluate and t_rev.get("comment"):
-                            _emit(f"     Review: {t_rev.get('comment')}")
+                        if evaluate and t_rev.get("notes"):
+                            _emit(f"     Review: {t_rev.get('notes')}")
 
         tasks = [
             asyncio.create_task(_process_item(run_idx, case_idx, item))

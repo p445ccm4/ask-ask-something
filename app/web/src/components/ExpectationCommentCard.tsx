@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useMemo, useState } from "react";
+import React from "react";
 import {
   AlertTriangle,
   ChevronDown,
@@ -8,26 +8,17 @@ import {
   Loader2,
   MessageSquareText,
   Save,
-  ShieldCheck,
 } from "lucide-react";
-import {
-  areTurnAssertionsEqual,
-  countActiveAssertions,
-  normalizeTurnAssertions,
-} from "@/lib/draftCases";
-import type { EvalReview, EvalTurnAssertions } from "@/lib/types";
+import type { EvalReview } from "@/lib/types";
 
 export interface ExpectationCommentCardProps {
   turnNumber: number;
   expectation: string;
   originalExpectation?: string;
-  assertions?: EvalTurnAssertions;
-  originalAssertions?: EvalTurnAssertions;
   editable?: boolean;
   expanded: boolean;
   onToggleExpand: () => void;
   onChangeExpectation?: (value: string) => void;
-  onChangeAssertions?: (next: EvalTurnAssertions) => void;
   onSaveExpectation?: () => void | Promise<void>;
   saving?: boolean;
   saveError?: string | null;
@@ -51,71 +42,24 @@ function getReviewDotClass(status?: string): string {
   return "bg-bea-border-strong";
 }
 
-function parseToolsCsv(raw: string): string[] {
-  return raw
-    .split(",")
-    .map((s) => s.trim())
-    .filter(Boolean);
-}
-
-function arraysEqual(a: readonly string[], b: readonly string[]): boolean {
-  return a.length === b.length && a.every((v, i) => v === b[i]);
-}
-
 export const ExpectationCommentCard = React.memo(function ExpectationCommentCard({
   turnNumber,
   expectation,
   originalExpectation,
-  assertions,
-  originalAssertions,
   editable = true,
   expanded,
   onToggleExpand,
   onChangeExpectation,
-  onChangeAssertions,
   onSaveExpectation,
   saving = false,
   saveError = null,
   review,
   placeholder = "Describe expected answer facts, required tool calls, sources, or behavior...",
 }: ExpectationCommentCardProps) {
-  const [assertionsOpen, setAssertionsOpen] = useState(false);
-
-  const normalizedAssertions = useMemo(
-    () => normalizeTurnAssertions(assertions),
-    [assertions]
-  );
-  const activeAssertionsCount = useMemo(
-    () => countActiveAssertions(normalizedAssertions),
-    [normalizedAssertions]
-  );
-
-  const [reqToolsText, setReqToolsText] = useState(() =>
-    (normalizedAssertions.required_tools || []).join(", ")
-  );
-  const [forbToolsText, setForbToolsText] = useState(() =>
-    (normalizedAssertions.forbidden_tools || []).join(", ")
-  );
-
-  useEffect(() => {
-    const extReq = normalizedAssertions.required_tools || [];
-    setReqToolsText((prev) =>
-      arraysEqual(parseToolsCsv(prev), extReq) ? prev : extReq.join(", ")
-    );
-    const extForb = normalizedAssertions.forbidden_tools || [];
-    setForbToolsText((prev) =>
-      arraysEqual(parseToolsCsv(prev), extForb) ? prev : extForb.join(", ")
-    );
-  }, [normalizedAssertions]);
-
   const trimmed = expectation.trim();
   const isMissing = trimmed.length === 0;
-  const isExpectationDirty =
+  const isDirty =
     originalExpectation !== undefined && expectation !== originalExpectation;
-  const isAssertionsDirty =
-    originalAssertions !== undefined &&
-    !areTurnAssertionsEqual(normalizedAssertions, originalAssertions);
-  const isDirty = isExpectationDirty || isAssertionsDirty;
 
   const statusUpper = (review?.status || "PENDING").toUpperCase();
   const hasEvaluatedStatus =
@@ -132,16 +76,6 @@ export const ExpectationCommentCard = React.memo(function ExpectationCommentCard
     : hasEvaluatedStatus && statusUpper === "PASS"
     ? "border-bea-emerald/40"
     : "border-bea-border";
-
-  const emitAssertions = (patch: Partial<EvalTurnAssertions>) => {
-    if (!onChangeAssertions) return;
-    onChangeAssertions(
-      normalizeTurnAssertions({
-        ...normalizedAssertions,
-        ...patch,
-      })
-    );
-  };
 
   if (!expanded) {
     return (
@@ -175,11 +109,6 @@ export const ExpectationCommentCard = React.memo(function ExpectationCommentCard
                 <span className={`tag py-0 text-[10px] ${getReviewTagClass(statusUpper)}`}>
                   {statusUpper}
                   {scoreLabel}
-                </span>
-              )}
-              {activeAssertionsCount > 0 && (
-                <span className="tag tag-neutral py-0 font-mono text-[10px]">
-                  {activeAssertionsCount} checks
                 </span>
               )}
               {isMissing && (
@@ -301,184 +230,6 @@ export const ExpectationCommentCard = React.memo(function ExpectationCommentCard
         )}
       </div>
 
-      {/* Collapsible Deterministic Assertions */}
-      {(editable || activeAssertionsCount > 0) && (
-        <div className="rounded-lg border border-bea-border bg-bea-surface-subtle">
-          <button
-            type="button"
-            onClick={() => setAssertionsOpen((v) => !v)}
-            aria-expanded={assertionsOpen}
-            className="flex w-full items-center justify-between gap-2 px-2.5 py-1.5 text-left text-[11px] font-semibold text-bea-text-strong transition hover:bg-bea-card/60"
-          >
-            <span className="inline-flex items-center gap-1.5">
-              <ShieldCheck
-                className="size-3.5 shrink-0 text-bea-teal"
-                aria-hidden="true"
-              />
-              <span>Assertions</span>
-              {activeAssertionsCount > 0 && (
-                <span className="tag tag-neutral py-0 font-mono text-[10px]">
-                  {activeAssertionsCount}
-                </span>
-              )}
-            </span>
-            {assertionsOpen ? (
-              <ChevronUp
-                className="size-3.5 shrink-0 text-bea-text-secondary"
-                aria-hidden="true"
-              />
-            ) : (
-              <ChevronDown
-                className="size-3.5 shrink-0 text-bea-text-secondary"
-                aria-hidden="true"
-              />
-            )}
-          </button>
-
-          {assertionsOpen && (
-            <div className="space-y-2 border-t border-bea-border/70 p-2.5 text-[11px]">
-              <div>
-                <label
-                  htmlFor={`req-tools-turn-${turnNumber}`}
-                  className="mb-1 block font-semibold text-bea-text-secondary"
-                >
-                  Required Tools (comma-separated)
-                </label>
-                <input
-                  id={`req-tools-turn-${turnNumber}`}
-                  type="text"
-                  disabled={!editable || !onChangeAssertions || saving}
-                  value={reqToolsText}
-                  onChange={(e) => {
-                    const nextRaw = e.target.value;
-                    setReqToolsText(nextRaw);
-                    emitAssertions({ required_tools: parseToolsCsv(nextRaw) });
-                  }}
-                  placeholder="render_html_preview, export_pptx"
-                  className="input input-sm font-mono text-[11px]"
-                />
-              </div>
-
-              <div>
-                <label
-                  htmlFor={`forb-tools-turn-${turnNumber}`}
-                  className="mb-1 block font-semibold text-bea-text-secondary"
-                >
-                  Forbidden Tools (comma-separated)
-                </label>
-                <input
-                  id={`forb-tools-turn-${turnNumber}`}
-                  type="text"
-                  disabled={!editable || !onChangeAssertions || saving}
-                  value={forbToolsText}
-                  onChange={(e) => {
-                    const nextRaw = e.target.value;
-                    setForbToolsText(nextRaw);
-                    emitAssertions({ forbidden_tools: parseToolsCsv(nextRaw) });
-                  }}
-                  placeholder="delete_all"
-                  className="input input-sm font-mono text-[11px]"
-                />
-              </div>
-
-              <div className="grid grid-cols-2 gap-2">
-                <div>
-                  <label
-                    htmlFor={`min-slides-turn-${turnNumber}`}
-                    className="mb-1 block font-semibold text-bea-text-secondary"
-                  >
-                    Min Slides
-                  </label>
-                  <input
-                    id={`min-slides-turn-${turnNumber}`}
-                    type="number"
-                    min={0}
-                    disabled={!editable || !onChangeAssertions || saving}
-                    value={
-                      typeof normalizedAssertions.min_slides === "number"
-                        ? normalizedAssertions.min_slides
-                        : ""
-                    }
-                    onChange={(e) => {
-                      const raw = e.target.value.trim();
-                      if (raw === "") {
-                        emitAssertions({ min_slides: undefined });
-                      } else {
-                        const n = parseInt(raw, 10);
-                        if (!Number.isNaN(n) && n >= 0) {
-                          emitAssertions({ min_slides: n });
-                        }
-                      }
-                    }}
-                    placeholder="Optional"
-                    className="input input-sm font-mono text-[11px]"
-                  />
-                </div>
-                <div>
-                  <label
-                    htmlFor={`max-overlaps-turn-${turnNumber}`}
-                    className="mb-1 block font-semibold text-bea-text-secondary"
-                  >
-                    Max Overlaps
-                  </label>
-                  <input
-                    id={`max-overlaps-turn-${turnNumber}`}
-                    type="number"
-                    min={0}
-                    disabled={!editable || !onChangeAssertions || saving}
-                    value={
-                      typeof normalizedAssertions.max_overlaps === "number"
-                        ? normalizedAssertions.max_overlaps
-                        : ""
-                    }
-                    onChange={(e) => {
-                      const raw = e.target.value.trim();
-                      if (raw === "") {
-                        emitAssertions({ max_overlaps: undefined });
-                      } else {
-                        const n = parseInt(raw, 10);
-                        if (!Number.isNaN(n) && n >= 0) {
-                          emitAssertions({ max_overlaps: n });
-                        }
-                      }
-                    }}
-                    placeholder="0"
-                    className="input input-sm font-mono text-[11px]"
-                  />
-                </div>
-              </div>
-
-              <div className="flex flex-col gap-1.5 pt-0.5">
-                <label className="inline-flex cursor-pointer items-center gap-2 text-[11px] font-medium text-bea-text-strong">
-                  <input
-                    type="checkbox"
-                    disabled={!editable || !onChangeAssertions || saving}
-                    checked={Boolean(normalizedAssertions.require_html_preview)}
-                    onChange={(e) =>
-                      emitAssertions({ require_html_preview: e.target.checked })
-                    }
-                    className="checkbox"
-                  />
-                  <span>Require HTML Preview</span>
-                </label>
-                <label className="inline-flex cursor-pointer items-center gap-2 text-[11px] font-medium text-bea-text-strong">
-                  <input
-                    type="checkbox"
-                    disabled={!editable || !onChangeAssertions || saving}
-                    checked={Boolean(normalizedAssertions.require_pptx)}
-                    onChange={(e) =>
-                      emitAssertions({ require_pptx: e.target.checked })
-                    }
-                    className="checkbox"
-                  />
-                  <span>Require .pptx Output</span>
-                </label>
-              </div>
-            </div>
-          )}
-        </div>
-      )}
-
       {saveError && (
         <div className="flex items-start gap-1.5 rounded-md border border-solar-red/40 bg-solar-red/10 px-2 py-1.5 text-[11px] leading-snug text-bea-burgundy">
           <AlertTriangle
@@ -505,49 +256,18 @@ export const ExpectationCommentCard = React.memo(function ExpectationCommentCard
             ) : (
               <Save className="size-3.5 shrink-0" aria-hidden="true" />
             )}
-            <span>
-              {saving
-                ? "Saving..."
-                : isAssertionsDirty && isExpectationDirty
-                ? "Save Changes"
-                : isAssertionsDirty
-                ? "Save Assertions"
-                : "Save Expectation"}
-            </span>
+            <span>{saving ? "Saving..." : "Save Expectation"}</span>
           </button>
         </div>
       )}
 
-      {/* Judge Breakdown (if evaluated) */}
-      {(review?.behavior_check || review?.answer_check || review?.comment) && (
+      {/* Judge Notes (if evaluated) */}
+      {review?.notes && (
         <div className="space-y-1.5 rounded-lg border border-bea-border bg-bea-surface-subtle p-2.5 text-xs leading-relaxed break-words text-bea-text-primary">
           <div className="text-[10px] font-bold tracking-wide text-bea-text-secondary uppercase">
-            Judge Check
+            Notes
           </div>
-          {review.answer_check && (
-            <div>
-              <span className="font-semibold text-bea-text-strong">
-                Answer:{" "}
-              </span>
-              {review.answer_check}
-            </div>
-          )}
-          {review.behavior_check && (
-            <div>
-              <span className="font-semibold text-bea-text-strong">
-                Behavior:{" "}
-              </span>
-              {review.behavior_check}
-            </div>
-          )}
-          {review.comment && (
-            <div>
-              <span className="font-semibold text-bea-text-strong">
-                Note:{" "}
-              </span>
-              {review.comment}
-            </div>
-          )}
+          <div>{review.notes}</div>
         </div>
       )}
     </aside>

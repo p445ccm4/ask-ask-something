@@ -185,7 +185,7 @@ export function mergeLiveCases(
         job_id: activeJobId ?? c.job_id,
         status: cs.status,
         score: cs.score,
-        comment: cs.comment,
+        notes: cs.notes,
         runs_count: cs.runs_count,
         run_pass_count: cs.run_pass_count,
         run_partial_count: cs.run_partial_count,
@@ -207,7 +207,7 @@ export function mergeLiveCases(
         job_id: activeJobId,
         status: "PENDING",
         score: null,
-        comment: "",
+        notes: "",
         runs_count: 0,
         run_pass_count: 0,
         run_partial_count: 0,
@@ -272,7 +272,7 @@ function mergeTurnsWithLiveMap(
       },
       eval_review:
         lt.eval_review ??
-        bt.eval_review ?? { status: "PENDING", score: 0, comment: "" },
+        bt.eval_review ?? { status: "PENDING", score: 0, notes: "" },
       streaming: Boolean(lt.streaming),
     });
   });
@@ -300,7 +300,7 @@ function mergeTurnsWithLiveMap(
       eval_review: lt.eval_review ?? {
         status: "PENDING",
         score: 0,
-        comment: "",
+        notes: "",
       },
       streaming: Boolean(lt.streaming),
     });
@@ -351,15 +351,15 @@ export function mergeLiveCaseDetail(
         ? {
             status: liveIter.status,
             score: liveIter.score,
-            comment: liveIter.comment,
+            notes: liveIter.notes,
           }
-        : existing?.eval_review || { status: "PENDING", score: 0, comment: "" };
+        : existing?.eval_review || { status: "PENDING", score: 0, notes: "" };
 
       mergedIterations.push({
         run_index: rIdx,
         status: liveIter?.status || existing?.status || "PENDING",
         score: liveIter?.score ?? existing?.score ?? 0,
-        comment: liveIter?.comment ?? existing?.comment ?? "",
+        notes: liveIter?.notes ?? existing?.notes ?? "",
         eval_review: review,
         turns: mergedTurns,
         updated_at: liveIter?.updated_at ?? existing?.updated_at ?? null,
@@ -375,11 +375,11 @@ export function mergeLiveCaseDetail(
           ...existing,
           status: liveIter.status,
           score: liveIter.score,
-          comment: liveIter.comment,
+          notes: liveIter.notes,
           eval_review: {
             status: liveIter.status,
             score: liveIter.score,
-            comment: liveIter.comment,
+            notes: liveIter.notes,
           },
           updated_at: liveIter.updated_at,
         });
@@ -391,11 +391,11 @@ export function mergeLiveCaseDetail(
         run_index: rIdx,
         status: liveIter.status,
         score: liveIter.score,
-        comment: liveIter.comment,
+        notes: liveIter.notes,
         eval_review: {
           status: liveIter.status,
           score: liveIter.score,
-          comment: liveIter.comment,
+          notes: liveIter.notes,
         },
         turns: baseTurns.map((t) => ({ ...t })),
         updated_at: liveIter.updated_at,
@@ -414,7 +414,7 @@ export function mergeLiveCaseDetail(
       ? {
           status: nextSummary.status,
           score: nextSummary.score ?? 0,
-          comment: nextSummary.comment,
+          notes: nextSummary.notes,
         }
       : detail.eval_review,
     runs_count: nextSummary?.runs_count ?? detail.runs_count,

@@ -167,7 +167,7 @@ export function CaseEvalHistoryModal({
                     <th>Run</th>
                     <th>Date &amp; Time</th>
                     <th>Status &amp; Score</th>
-                    <th>Judge Summary</th>
+                    <th>Notes</th>
                     <th aria-label="Open snapshot" className="w-10" />
                   </tr>
                 </thead>
@@ -244,7 +244,7 @@ export function CaseEvalHistoryModal({
 
                         <td className="max-w-xs text-xs text-bea-text-secondary">
                           <div className="line-clamp-2">
-                            {row.comment || "—"}
+                            {row.notes || "—"}
                           </div>
                         </td>
 

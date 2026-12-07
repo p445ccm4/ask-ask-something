@@ -460,9 +460,7 @@ def test_playground_stream_session_judge_and_promote_flow(
             return {
                 "status": "PASS",
                 "score": 1.0,
-                "behavior_check": "Called lookup_policy.",
-                "answer_check": f"Matched expectation: {record['expected']}",
-                "comment": "Looks great",
+                "notes": f"Called lookup_policy. Matched expectation: {record['expected']}",
             }
 
         monkeypatch.setattr(eval_runner, "_get_judge_client_async", _fake_get_judge_client)
@@ -647,9 +645,7 @@ def test_playground_attachments_preserved_through_chat_judge_and_promote(
             return {
                 "status": "PASS",
                 "score": 1.0,
-                "behavior_check": "Inspected image.",
-                "answer_check": "Confirmed brief.png.",
-                "comment": "PASS",
+                "notes": "Inspected image and confirmed brief.png.",
             }
 
         monkeypatch.setattr(eval_runner, "_get_judge_client_async", _fake_get_judge_client)
@@ -704,7 +700,7 @@ def test_playground_attachments_preserved_through_chat_judge_and_promote(
         server.server_close()
 
 
-def test_patch_case_tags_attachments_assertions_and_promote_sort_order(
+def test_patch_case_tags_attachments_and_promote_sort_order(
     tmp_path: Path,
 ) -> None:
     client, pid, sid, _ = _seed_project_and_suite(tmp_path)
@@ -723,15 +719,10 @@ def test_patch_case_tags_attachments_assertions_and_promote_sort_order(
                             "question": "Check brief.png",
                             "expected": "Summarize brief.png",
                             "attachments": [{"name": "brief.png", "fixture_id": "fx_1"}],
-                            "assertions": {
-                                "required_tools": ["inspect_brief"],
-                                "require_html_preview": True,
-                            },
                         },
                         {
                             "question": "Export deck",
                             "expected": "Export .pptx",
-                            "assertions": {"require_pptx": True, "min_slides": 4},
                         },
                     ],
                 },
@@ -746,7 +737,7 @@ def test_patch_case_tags_attachments_assertions_and_promote_sort_order(
     )
     assert post_resp.status_code == 200
 
-    # 1. Tag-only PATCH leaves turns, attachments, and assertions intact
+    # 1. Tag-only PATCH leaves turns and attachments intact
     tag_patch = client.patch(
         f"/projects/{pid}/eval/suites/{sid}/cases/C-FIRST",
         json={"tags": ["smoke", "multimodal"]},
@@ -756,11 +747,8 @@ def test_patch_case_tags_attachments_assertions_and_promote_sort_order(
     assert c1["tags"] == ["smoke", "multimodal"]
     assert len(c1["turns"]) == 2
     assert c1["turns"][0]["attachments"][0]["fixture_id"] == "fx_1"
-    assert c1["turns"][0]["assertions"]["required_tools"] == ["inspect_brief"]
-    assert c1["turns"][1]["assertions"]["min_slides"] == 4
 
-    # 2. Updating expected on Turn 1 without sending attachments/assertions preserves them;
-    # sending explicit assertions={} clears assertions on Turn 2
+    # 2. Updating expected on Turn 1 without sending attachments preserves them
     turn_patch = client.patch(
         f"/projects/{pid}/eval/suites/{sid}/cases/C-FIRST",
         json={
@@ -770,7 +758,6 @@ def test_patch_case_tags_attachments_assertions_and_promote_sort_order(
                     "turn": 2,
                     "question": "Export deck",
                     "expected": "Export .pptx",
-                    "assertions": {},
                 },
             ]
         },
@@ -780,11 +767,10 @@ def test_patch_case_tags_attachments_assertions_and_promote_sort_order(
     assert c1_after["turns"][0]["question"] == "Check brief.png v2"
     assert c1_after["turns"][0]["expected"] == "New Exp 1"
     assert c1_after["turns"][0]["attachments"][0]["fixture_id"] == "fx_1"
-    assert c1_after["turns"][0]["assertions"]["require_html_preview"] is True
-    assert not c1_after["turns"][1].get("assertions")
+    assert "assertions" not in c1_after["turns"][0]
 
-    # 3. Updating assertions explicitly updates them
-    assert_patch = client.patch(
+    # 3. Updating turns explicitly trims turn count while preserving case
+    trim_patch = client.patch(
         f"/projects/{pid}/eval/suites/{sid}/cases/C-FIRST",
         json={
             "turns": [
@@ -793,21 +779,13 @@ def test_patch_case_tags_attachments_assertions_and_promote_sort_order(
                     "question": "Check brief.png v2",
                     "expected": "New Exp 1",
                     "attachments": [{"name": "brief.png", "fixture_id": "fx_1"}],
-                    "assertions": {
-                        "forbidden_tools": ["delete_slide"],
-                        "max_overlaps": 0,
-                    },
                 }
             ]
         },
     )
-    assert assert_patch.status_code == 200
-    c1_asserted = assert_patch.json()["case"]
-    assert len(c1_asserted["turns"]) == 1
-    assert c1_asserted["turns"][0]["assertions"] == {
-        "forbidden_tools": ["delete_slide"],
-        "max_overlaps": 0,
-    }
+    assert trim_patch.status_code == 200
+    c1_trimmed = trim_patch.json()["case"]
+    assert len(c1_trimmed["turns"]) == 1
 
     # 4. Promote with overwrite=True preserves C-FIRST's original sort_order (0)
     overwrite_resp = client.post(

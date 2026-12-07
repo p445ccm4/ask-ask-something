@@ -200,7 +200,7 @@ async def test_live_eval_service_streams_events_and_coalesced_deltas(
                 "sources": ["kb.md"],
                 "tool_events": [{"type": "tool_call", "name": "lookup", "args": {"k": 1}}],
             },
-            "eval_review": {"status": "PASS", "score": 1.0, "comment": "Exact match"},
+            "eval_review": {"status": "PASS", "score": 1.0, "notes": "Exact match"},
         }
         on_turn_event(
             {
@@ -225,7 +225,7 @@ async def test_live_eval_service_streams_events_and_coalesced_deltas(
         )
         rec = {
             "id": "C1",
-            "eval_review": {"status": "PASS", "score": 1.0, "comment": "Exact match"},
+            "eval_review": {"status": "PASS", "score": 1.0, "notes": "Exact match"},
             "turns": [turn_rec],
         }
         if db and suite_id and job_id:
@@ -332,14 +332,14 @@ async def test_stream_job_reconnect_replays_live_snapshot_and_case_detail_overla
         # Finish C1 first
         c1_rec = {
             "id": "C1",
-            "eval_review": {"status": "PASS", "score": 1.0, "comment": "OK"},
+            "eval_review": {"status": "PASS", "score": 1.0, "notes": "OK"},
             "turns": [
                 {
                     "turn": 1,
                     "question": "Q1?",
                     "expected": "A1",
                     "raw_response": {"text": "A1", "sources": []},
-                    "eval_review": {"status": "PASS", "score": 1.0, "comment": "OK"},
+                    "eval_review": {"status": "PASS", "score": 1.0, "notes": "OK"},
                 }
             ],
         }
@@ -397,7 +397,7 @@ async def test_stream_job_reconnect_replays_live_snapshot_and_case_detail_overla
                 "sources": ["doc.pdf"],
                 "tool_events": [{"type": "tool_call", "name": "search", "args": {}}],
             },
-            "eval_review": {"status": "PASS", "score": 1.0, "comment": "Great"},
+            "eval_review": {"status": "PASS", "score": 1.0, "notes": "Great"},
         }
         on_turn_event(
             {
@@ -410,7 +410,7 @@ async def test_stream_job_reconnect_replays_live_snapshot_and_case_detail_overla
         )
         c2_rec = {
             "id": "C2",
-            "eval_review": {"status": "PASS", "score": 1.0, "comment": "Great"},
+            "eval_review": {"status": "PASS", "score": 1.0, "notes": "Great"},
             "turns": [c2_turn],
         }
         if db and suite_id and job_id:

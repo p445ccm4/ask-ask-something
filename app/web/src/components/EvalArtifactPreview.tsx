@@ -15,7 +15,6 @@ import {
   Image as ImageIcon,
   Layers,
   Presentation,
-  XCircle,
 } from "lucide-react";
 import { apiUrl } from "@/lib/basePath";
 import type {
@@ -539,12 +538,10 @@ export function EvalArtifactPreview({ rawResponse }: EvalArtifactPreviewProps) {
   if (!rawResponse) return null;
 
   const artifacts = rawResponse.artifacts || [];
-  const assertionResults = rawResponse.assertion_results;
   const verificationReceipt = rawResponse.verification_receipt;
 
   const hasContent =
     artifacts.length > 0 ||
-    Boolean(assertionResults?.checks?.length) ||
     Boolean(verificationReceipt && Object.keys(verificationReceipt).length > 0);
 
   if (!hasContent) return null;
@@ -558,58 +555,6 @@ export function EvalArtifactPreview({ rawResponse }: EvalArtifactPreviewProps) {
 
   return (
     <div data-no-turn-toggle className="space-y-3 border-t border-bea-border pt-3">
-      {/* Deterministic Assertions */}
-      {assertionResults && assertionResults.checks && assertionResults.checks.length > 0 && (() => {
-        const checks = assertionResults.checks;
-        const passedAll =
-          assertionResults.passed ??
-          assertionResults.passed_all ??
-          checks.every((c) => c.passed);
-        const passedCount =
-          assertionResults.passed_count ??
-          checks.filter((c) => c.passed).length;
-        const totalCount = assertionResults.total_count ?? checks.length;
-        return (
-          <div className="rounded-lg border border-bea-border bg-bea-surface-subtle p-3">
-            <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
-              <span className="inline-flex items-center gap-1.5 text-xs font-bold text-bea-text-strong">
-                {passedAll ? (
-                  <CheckCircle2 className="size-4 shrink-0 text-bea-emerald" aria-hidden="true" />
-                ) : (
-                  <XCircle className="size-4 shrink-0 text-solar-red" aria-hidden="true" />
-                )}
-                <span>Deterministic Assertions</span>
-              </span>
-              <span
-                className={`tag font-mono text-[11px] ${
-                  passedAll ? "tag-success" : "tag-danger"
-                }`}
-              >
-                {passedCount}/{totalCount} passed
-              </span>
-            </div>
-            <div className="space-y-1.5">
-              {checks.map((chk, idx) => (
-                <div
-                  key={`${chk.name}-${idx}`}
-                  className="flex items-start gap-2 rounded border border-bea-border bg-bea-card px-2.5 py-1.5 text-xs"
-                >
-                  {chk.passed ? (
-                    <CheckCircle2 className="mt-0.5 size-3.5 shrink-0 text-bea-emerald" aria-hidden="true" />
-                  ) : (
-                    <XCircle className="mt-0.5 size-3.5 shrink-0 text-solar-red" aria-hidden="true" />
-                  )}
-                  <span className="shrink-0 font-mono font-semibold text-bea-text-strong">
-                    {chk.name}
-                  </span>
-                  <span className="min-w-0 flex-1 text-bea-text-primary">{chk.detail}</span>
-                </div>
-              ))}
-            </div>
-          </div>
-        );
-      })()}
-
       {/* HTML Preview Mockups */}
       {htmlArtifacts.map((art, i) => (
         <HtmlArtifactCard key={`html-${art.filename}-${i}`} artifact={art} />

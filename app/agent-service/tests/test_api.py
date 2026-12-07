@@ -154,7 +154,7 @@ def test_fastapi_endpoints_projects_eval_xlsx_and_workbench(tmp_path: Path) -> N
 
     detail = client.get(f"/projects/{pid}/eval/suites/{default_suite_id}/cases/Q1")
     assert detail.status_code == 200
-    assert detail.json()["case"]["eval_review"]["comment"] == "Mismatch"
+    assert detail.json()["case"]["eval_review"]["notes"] == "Mismatch"
 
     # Switch active_env -> uat
     patched = client.patch(f"/projects/{pid}", json={"active_env": "uat"})

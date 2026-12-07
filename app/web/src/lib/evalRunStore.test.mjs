@@ -171,7 +171,7 @@ test("createEvalRunStore coalesces high-frequency turn deltas and clears active 
     case_summary: {
       status: "PASS",
       score: 1,
-      comment: "OK",
+      notes: "OK",
       runs_count: 1,
       run_pass_count: 1,
       run_partial_count: 0,
@@ -186,7 +186,7 @@ test("createEvalRunStore coalesces high-frequency turn deltas and clears active 
       run_index: 1,
       status: "PASS",
       score: 1,
-      comment: "OK",
+      notes: "OK",
       updated_at: 2000,
     },
     summary: {

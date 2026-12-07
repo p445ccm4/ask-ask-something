@@ -19,7 +19,7 @@ test("buildCaseTranscriptMarkdown includes status, turns, sources, and expectati
       sort_order: 0,
       turn_count: 1,
       tags: [],
-      eval_review: { status: "PASS", score: 1, comment: "Exact match" },
+      eval_review: { status: "PASS", score: 1, notes: "Exact match" },
       turns: [
         {
           turn: 1,
@@ -92,14 +92,14 @@ test("buildCaseExportJson produces valid JSON with case metadata and turns", () 
   assert.equal(parsed.turns.length, 1);
 });
 
-test("buildCaseTranscriptMarkdown includes attachments, tool_calls, assertions, and PPTX artifacts", () => {
+test("buildCaseTranscriptMarkdown includes attachments, tool_calls, and PPTX artifacts", () => {
   const md = buildCaseTranscriptMarkdown({
     id: "PPT-01",
     suite_id: "s_ppt",
     sort_order: 0,
     turn_count: 1,
     tags: ["pptx"],
-    eval_review: { status: "PASS", score: 1 },
+    eval_review: { status: "PASS", score: 1, notes: "Deck generated accurately" },
     turns: [
       {
         turn: 1,
@@ -115,14 +115,6 @@ test("buildCaseTranscriptMarkdown includes attachments, tool_calls, assertions, 
         raw_response: {
           text: "Here is your presentation.",
           tool_calls: [{ name: "export_presentation_pptx", author: "ppt_agent" }],
-          assertion_results: {
-            passed_all: true,
-            passed_count: 1,
-            total_count: 1,
-            checks: [
-              { name: "require_pptx", passed: true, detail: "PPTX artifact present." },
-            ],
-          },
           artifacts: [
             {
               kind: "pptx",
@@ -155,7 +147,7 @@ test("buildCaseTranscriptMarkdown includes attachments, tool_calls, assertions, 
   assert.match(md, /`q3_brief\.pdf`/);
   assert.match(md, /\*\*Tool Calls \(1\):\*\*/);
   assert.match(md, /`export_presentation_pptx`/);
-  assert.match(md, /Deterministic Assertions \(1\/1 passed\)/);
+  assert.match(md, /Deck generated accurately/);
   assert.match(md, /`q3_deck\.pptx` \(pptx, 8 slides, 16:9, warnings: 1\)/);
   assert.match(md, /Warning: Slide 4: text extends slightly/);
 });

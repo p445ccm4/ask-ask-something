@@ -156,30 +156,6 @@ export interface EvalAttachment {
   size_bytes?: number;
 }
 
-export interface EvalTurnAssertions {
-  required_tools?: string[];
-  forbidden_tools?: string[];
-  require_html_preview?: boolean;
-  require_pptx?: boolean;
-  min_slides?: number;
-  max_overlaps?: number;
-  [key: string]: unknown;
-}
-
-export interface EvalAssertionCheck {
-  name: string;
-  passed: boolean;
-  detail: string;
-}
-
-export interface EvalAssertionResult {
-  passed?: boolean;
-  passed_all?: boolean;
-  passed_count?: number;
-  total_count?: number;
-  checks: EvalAssertionCheck[];
-}
-
 export interface EvalToolCall {
   id?: string;
   name: string;
@@ -278,9 +254,7 @@ export interface EvalFixtureMeta {
 export interface EvalReview {
   status?: string;
   score?: number;
-  behavior_check?: string;
-  answer_check?: string;
-  comment?: string;
+  notes?: string;
 }
 
 export interface EvalTurnResult {
@@ -290,7 +264,6 @@ export interface EvalTurnResult {
   expected_answer?: string;
   expected_behavior?: string;
   attachments?: EvalAttachment[];
-  assertions?: EvalTurnAssertions;
   raw_response?: {
     text?: string;
     sources?: string[];
@@ -303,10 +276,8 @@ export interface EvalTurnResult {
     artifacts?: EvalOutputArtifact[];
     session_state_summary?: Record<string, unknown>;
     verification_receipt?: Record<string, unknown>;
-    assertion_results?: EvalAssertionResult;
   };
   eval_review?: EvalReview;
-  uat_review?: EvalReview;
   streaming?: boolean;
 }
 
@@ -317,7 +288,6 @@ export interface PlaygroundTurn {
   expected_answer?: string;
   expected_behavior?: string;
   attachments?: EvalAttachment[];
-  assertions?: EvalTurnAssertions;
   raw_response?: {
     text?: string;
     sources?: string[];
@@ -370,7 +340,7 @@ export interface EvalCaseSummary {
   tags: string[];
   status: EvalCaseStatus;
   score: number | null;
-  comment: string;
+  notes: string;
   updated_at: number | null;
   job_id: string | null;
   runs_count?: number;
@@ -386,7 +356,7 @@ export interface EvalCaseIteration {
   run_index: number;
   status: string;
   score: number;
-  comment: string;
+  notes: string;
   eval_review: EvalReview;
   turns: EvalTurnResult[];
   updated_at: number | null;
@@ -428,7 +398,7 @@ export interface EvalCaseHistoryItem {
   score: number | null;
   mean_score: number | null;
   stddev_score: number;
-  comment: string;
+  notes: string;
   runs_count: number;
   evaluated_runs: number;
   run_pass_count: number;
@@ -660,14 +630,14 @@ export interface EvalLiveIterationReview {
   run_index: number;
   status: EvalCaseStatus;
   score: number;
-  comment: string;
+  notes: string;
   updated_at: number;
 }
 
 export interface EvalLiveCaseSummaryResult {
   status: EvalCaseStatus;
   score: number | null;
-  comment: string;
+  notes: string;
   runs_count: number;
   run_pass_count: number;
   run_partial_count: number;

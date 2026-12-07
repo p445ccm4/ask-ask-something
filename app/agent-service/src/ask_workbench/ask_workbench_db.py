@@ -15,6 +15,111 @@ VALID_ENVS: tuple[EnvName, ...] = ("sbx", "dev", "uat", "prod")
 
 _SLUG_RE = re.compile(r"[^a-z0-9]+")
 _EVALUATED_STATUSES = ("PASS", "PARTIAL", "FAIL")
+SCORE_BY_STATUS: dict[str, float] = {
+    "PASS": 1.0,
+    "PARTIAL": 0.5,
+    "FAIL": 0.0,
+}
+
+
+def score_from_status(status: str) -> float:
+    """Deterministically map PASS/PARTIAL/FAIL status to numeric score."""
+    return SCORE_BY_STATUS.get(str(status or "").strip().upper(), 0.0)
+
+
+def status_from_score(score: float | int | None) -> str:
+    """Deterministically infer PASS/PARTIAL/FAIL status from a numeric score."""
+    if score is None:
+        return "PENDING"
+    val = float(score)
+    if val >= 1.0:
+        return "PASS"
+    if val > 0.0:
+        return "PARTIAL"
+    return "FAIL"
+
+
+def normalize_eval_review(
+    raw_rev: Any,
+    *,
+    preserve_fractional_score: bool = False,
+) -> dict[str, Any]:
+    """Normalize an eval_review payload into canonical {status, score, notes}."""
+    if not isinstance(raw_rev, dict):
+        return {"status": "PENDING", "score": 0.0, "notes": ""}
+
+    raw_status = str(raw_rev.get("status") or "").strip().upper()
+    raw_score = raw_rev.get("score")
+    if raw_status in _EVALUATED_STATUSES:
+        status = raw_status
+    elif raw_status in ("PENDING", "PENDING_REVIEW"):
+        status = raw_status
+    elif isinstance(raw_score, (int, float)) and not isinstance(raw_score, bool):
+        status = status_from_score(float(raw_score))
+    else:
+        status = "PENDING"
+
+    if status in _EVALUATED_STATUSES:
+        if (
+            preserve_fractional_score
+            and isinstance(raw_score, (int, float))
+            and not isinstance(raw_score, bool)
+        ):
+            score = round(float(raw_score), 4)
+        else:
+            score = score_from_status(status)
+    else:
+        score = 0.0
+
+    raw_notes = raw_rev.get("notes")
+    if raw_notes is None:
+        raw_notes = raw_rev.get("comment")
+    notes = str(raw_notes or "").strip()
+    if not notes:
+        parts = [
+            str(raw_rev.get("behavior_check") or "").strip(),
+            str(raw_rev.get("answer_check") or "").strip(),
+        ]
+        notes = " ".join(p for p in parts if p).strip()
+
+    return {
+        "status": status,
+        "score": score,
+        "notes": notes,
+    }
+
+
+def sanitize_result_record(record: dict[str, Any]) -> dict[str, Any]:
+    """Strip deprecated assertion/check fields and normalize eval_review to {status, score, notes}."""
+    cleaned: dict[str, Any] = {
+        k: v for k, v in record.items() if k not in ("uat_review", "eval_review", "turns")
+    }
+    raw_top_rev = record.get("eval_review") or record.get("uat_review")
+    cleaned["eval_review"] = normalize_eval_review(
+        raw_top_rev, preserve_fractional_score=True
+    )
+
+    cleaned_turns: list[dict[str, Any]] = []
+    for t in record.get("turns") or []:
+        if not isinstance(t, dict):
+            continue
+        t_clean = {
+            k: v
+            for k, v in t.items()
+            if k not in ("assertions", "uat_review", "eval_review")
+        }
+        raw_resp = t_clean.get("raw_response")
+        if isinstance(raw_resp, dict) and "assertion_results" in raw_resp:
+            t_clean["raw_response"] = {
+                rk: rv for rk, rv in raw_resp.items() if rk != "assertion_results"
+            }
+        raw_turn_rev = t.get("eval_review") or t.get("uat_review")
+        t_clean["eval_review"] = normalize_eval_review(
+            raw_turn_rev, preserve_fractional_score=False
+        )
+        cleaned_turns.append(t_clean)
+    cleaned["turns"] = cleaned_turns
+    return cleaned
 
 
 def parse_case_ids_filter(raw: str | None) -> set[str]:
@@ -164,8 +269,6 @@ def normalize_turns(raw_item: dict[str, Any]) -> list[dict[str, Any]]:
             }
             if atts:
                 turn_obj["attachments"] = atts
-            if isinstance(t.get("assertions"), dict) and t["assertions"]:
-                turn_obj["assertions"] = dict(t["assertions"])
             out.append(turn_obj)
         return out
 
@@ -184,8 +287,6 @@ def normalize_turns(raw_item: dict[str, Any]) -> list[dict[str, Any]]:
         }
         if atts:
             turn_obj["attachments"] = atts
-        if isinstance(raw_item.get("assertions"), dict) and raw_item["assertions"]:
-            turn_obj["assertions"] = dict(raw_item["assertions"])
         out.append(turn_obj)
     return out
 
@@ -238,14 +339,14 @@ def aggregate_case_iterations(rows: Sequence[Mapping[str, Any] | sqlite3.Row]) -
     is_flaky = evaluated_runs > 1 and 0 < pass_cnt < evaluated_runs
     latest_row = rows[-1] if rows else None
     if evaluated_runs > 1:
-        comment = (
+        notes = (
             f"{pass_cnt}/{evaluated_runs} runs passed "
             f"(mean {round(mean_score * 100.0, 1)}%)"
         )
     elif latest_row is not None:
-        comment = str(latest_row["comment"] or "")
+        notes = str(latest_row["notes"] or "")
     else:
-        comment = ""
+        notes = ""
 
     return {
         "status": agg_status,
@@ -258,7 +359,7 @@ def aggregate_case_iterations(rows: Sequence[Mapping[str, Any] | sqlite3.Row]) -
         "run_partial_count": partial_cnt,
         "run_fail_count": fail_cnt,
         "is_flaky": is_flaky,
-        "comment": comment,
+        "notes": notes,
         "updated_at": max((float(r["updated_at"]) for r in rows if r["updated_at"] is not None), default=None),
     }
 
@@ -524,7 +625,7 @@ class AskWorkbenchDB:
                     case_id TEXT NOT NULL,
                     status TEXT NOT NULL DEFAULT 'PENDING_REVIEW',
                     score REAL NOT NULL DEFAULT 0.0,
-                    comment TEXT NOT NULL DEFAULT '',
+                    notes TEXT NOT NULL DEFAULT '',
                     result_json TEXT NOT NULL DEFAULT '{}',
                     updated_at REAL NOT NULL,
                     PRIMARY KEY (job_id, run_index, case_id)
@@ -536,7 +637,7 @@ class AskWorkbenchDB:
                     job_id TEXT,
                     status TEXT NOT NULL DEFAULT 'PENDING_REVIEW',
                     score REAL NOT NULL DEFAULT 0.0,
-                    comment TEXT NOT NULL DEFAULT '',
+                    notes TEXT NOT NULL DEFAULT '',
                     result_json TEXT NOT NULL DEFAULT '{}',
                     updated_at REAL NOT NULL,
                     PRIMARY KEY (suite_id, case_id)
@@ -557,7 +658,7 @@ class AskWorkbenchDB:
             self._migrate_existing_tables_locked(conn)
 
     def _migrate_existing_tables_locked(self, conn: sqlite3.Connection) -> None:
-        """Idempotently migrate existing SQLite schemas for multi-run history support."""
+        """Idempotently migrate existing SQLite schemas for multi-run history and simplified eval results."""
         run_cols = {
             row["name"]
             for row in conn.execute("PRAGMA table_info(eval_runs)").fetchall()
@@ -583,6 +684,7 @@ class AskWorkbenchDB:
                 conn.commit()
             conn.execute("PRAGMA foreign_keys=OFF;")
             try:
+                legacy_notes_col = "comment" if "comment" in res_cols else "notes"
                 conn.execute("ALTER TABLE eval_run_results RENAME TO eval_run_results_legacy")
                 conn.execute(
                     """
@@ -593,7 +695,7 @@ class AskWorkbenchDB:
                         case_id TEXT NOT NULL,
                         status TEXT NOT NULL DEFAULT 'PENDING_REVIEW',
                         score REAL NOT NULL DEFAULT 0.0,
-                        comment TEXT NOT NULL DEFAULT '',
+                        notes TEXT NOT NULL DEFAULT '',
                         result_json TEXT NOT NULL DEFAULT '{}',
                         updated_at REAL NOT NULL,
                         PRIMARY KEY (job_id, run_index, case_id)
@@ -601,11 +703,11 @@ class AskWorkbenchDB:
                     """
                 )
                 conn.execute(
-                    """
+                    f"""
                     INSERT INTO eval_run_results(
-                        job_id, run_index, suite_id, case_id, status, score, comment, result_json, updated_at
+                        job_id, run_index, suite_id, case_id, status, score, notes, result_json, updated_at
                     )
-                    SELECT job_id, 1, suite_id, case_id, status, score, comment, result_json, updated_at
+                    SELECT job_id, 1, suite_id, case_id, status, score, {legacy_notes_col}, result_json, updated_at
                     FROM eval_run_results_legacy
                     """
                 )
@@ -615,6 +717,126 @@ class AskWorkbenchDB:
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_eval_run_results_job_case ON eval_run_results(job_id, case_id, run_index)"
         )
+
+        renamed_legacy_col = False
+        for tbl in ("eval_run_results", "eval_latest_results"):
+            cols = {
+                row["name"]
+                for row in conn.execute(f"PRAGMA table_info({tbl})").fetchall()
+            }
+            if "comment" in cols and "notes" not in cols:
+                conn.execute(f"ALTER TABLE {tbl} RENAME COLUMN comment TO notes")
+                renamed_legacy_col = True
+
+        user_ver_row = conn.execute("PRAGMA user_version").fetchone()
+        user_version = int(user_ver_row[0]) if user_ver_row else 0
+        if user_version < 2 or renamed_legacy_col:
+            self._migrate_simplified_eval_data_locked(conn)
+            conn.execute("PRAGMA user_version = 2")
+
+    def migrate_simplified_eval_data(self) -> dict[str, int]:
+        """Publicly trigger idempotent migration stripping assertions/checks and normalizing notes."""
+        with self._connect() as conn:
+            stats = self._migrate_simplified_eval_data_locked(conn)
+            conn.execute("PRAGMA user_version = 2")
+            return stats
+
+    def _migrate_simplified_eval_data_locked(self, conn: sqlite3.Connection) -> dict[str, int]:
+        """Strip assertions/behavior_check/answer_check/uat_review and normalize notes across SQLite rows."""
+        cases_updated = 0
+        run_results_updated = 0
+        latest_results_updated = 0
+
+        case_rows = conn.execute(
+            "SELECT suite_id, case_id, turns_json FROM eval_cases"
+        ).fetchall()
+        for row in case_rows:
+            turns = self._safe_json_list(row["turns_json"])
+            changed = False
+            cleaned_turns: list[Any] = []
+            for t in turns:
+                if isinstance(t, dict) and "assertions" in t:
+                    changed = True
+                    cleaned_turns.append({k: v for k, v in t.items() if k != "assertions"})
+                else:
+                    cleaned_turns.append(t)
+            if changed:
+                conn.execute(
+                    "UPDATE eval_cases SET turns_json = ? WHERE suite_id = ? AND case_id = ?",
+                    (json.dumps(cleaned_turns, ensure_ascii=False), row["suite_id"], row["case_id"]),
+                )
+                cases_updated += 1
+
+        def _clean_result_row(
+            raw_json_str: str | None,
+            row_status: str | None,
+            row_score: float | None,
+            row_notes: str | None,
+        ) -> tuple[bool, str, float, str, str]:
+            rec = self._safe_json_obj(raw_json_str)
+            if "eval_review" not in rec and "uat_review" not in rec:
+                rec["eval_review"] = {
+                    "status": row_status or "PENDING_REVIEW",
+                    "score": float(row_score or 0.0),
+                    "notes": row_notes or "",
+                }
+            cleaned = sanitize_result_record(rec)
+            if not cleaned["eval_review"]["notes"] and str(row_notes or "").strip():
+                cleaned["eval_review"]["notes"] = str(row_notes).strip()
+
+            next_status = str(cleaned["eval_review"]["status"] or "PENDING_REVIEW").upper()
+            next_score = float(cleaned["eval_review"]["score"] or 0.0)
+            next_notes = str(cleaned["eval_review"]["notes"] or "")
+            next_json = json.dumps(cleaned, ensure_ascii=False)
+            changed = (
+                next_json != (raw_json_str or "")
+                or next_status != str(row_status or "")
+                or abs(next_score - float(row_score or 0.0)) > 1e-9
+                or next_notes != str(row_notes or "")
+            )
+            return changed, next_status, next_score, next_notes, next_json
+
+        rr_rows = conn.execute(
+            "SELECT job_id, run_index, case_id, status, score, notes, result_json FROM eval_run_results"
+        ).fetchall()
+        for row in rr_rows:
+            changed, next_status, next_score, next_notes, next_json = _clean_result_row(
+                row["result_json"], row["status"], row["score"], row["notes"]
+            )
+            if changed:
+                conn.execute(
+                    """
+                    UPDATE eval_run_results
+                    SET status = ?, score = ?, notes = ?, result_json = ?
+                    WHERE job_id = ? AND run_index = ? AND case_id = ?
+                    """,
+                    (next_status, next_score, next_notes, next_json, row["job_id"], row["run_index"], row["case_id"]),
+                )
+                run_results_updated += 1
+
+        lr_rows = conn.execute(
+            "SELECT suite_id, case_id, status, score, notes, result_json FROM eval_latest_results"
+        ).fetchall()
+        for row in lr_rows:
+            changed, next_status, next_score, next_notes, next_json = _clean_result_row(
+                row["result_json"], row["status"], row["score"], row["notes"]
+            )
+            if changed:
+                conn.execute(
+                    """
+                    UPDATE eval_latest_results
+                    SET status = ?, score = ?, notes = ?, result_json = ?
+                    WHERE suite_id = ? AND case_id = ?
+                    """,
+                    (next_status, next_score, next_notes, next_json, row["suite_id"], row["case_id"]),
+                )
+                latest_results_updated += 1
+
+        return {
+            "cases_updated": cases_updated,
+            "run_results_updated": run_results_updated,
+            "latest_results_updated": latest_results_updated,
+        }
 
     # ------------------------------------------------------------------
     # Projects & Environments
@@ -1160,7 +1382,7 @@ class AskWorkbenchDB:
 
             rows = conn.execute(
                 """
-                SELECT run_index, case_id, status, score, comment, updated_at
+                SELECT run_index, case_id, status, score, notes, updated_at
                 FROM eval_run_results
                 WHERE job_id = ?
                 ORDER BY run_index ASC, case_id ASC
@@ -1336,7 +1558,7 @@ class AskWorkbenchDB:
             q = f"%{search.strip().lower()}%"
             where_parts.append(
                 "(LOWER(c.case_id) LIKE ? OR LOWER(c.first_question) LIKE ? "
-                "OR LOWER(COALESCE(r.comment, '')) LIKE ? OR LOWER(c.turns_json) LIKE ? "
+                "OR LOWER(COALESCE(r.notes, '')) LIKE ? OR LOWER(c.turns_json) LIKE ? "
                 "OR LOWER(COALESCE(r.result_json, '')) LIKE ?)"
             )
             params.extend([q, q, q, q, q])
@@ -1367,7 +1589,7 @@ class AskWorkbenchDB:
 
             select_cols = (
                 "c.case_id, c.sort_order, c.first_question, c.turn_count, c.tags_json, "
-                "c.turns_json, r.status, r.score, r.comment, r.updated_at, r.job_id"
+                "c.turns_json, r.status, r.score, r.notes, r.updated_at, r.job_id"
             )
             if include_details:
                 select_cols += ", r.result_json"
@@ -1392,7 +1614,7 @@ class AskWorkbenchDB:
                 placeholders = ", ".join("?" for _ in job_ids)
                 iter_rows = conn.execute(
                     f"""
-                    SELECT job_id, case_id, run_index, status, score, comment, updated_at
+                    SELECT job_id, case_id, run_index, status, score, notes, updated_at
                     FROM eval_run_results
                     WHERE job_id IN ({placeholders})
                     ORDER BY run_index ASC
@@ -1419,7 +1641,7 @@ class AskWorkbenchDB:
                     "tags": self._safe_json_list(row["tags_json"]),
                     "status": st,
                     "score": float(row["score"]) if row["score"] is not None else None,
-                    "comment": row["comment"] or "",
+                    "notes": row["notes"] or "",
                     "updated_at": row["updated_at"],
                     "job_id": row["job_id"],
                 }
@@ -1484,7 +1706,7 @@ class AskWorkbenchDB:
 
             run_res_rows = conn.execute(
                 """
-                SELECT run_index, case_id, status, score, comment, result_json, updated_at
+                SELECT run_index, case_id, status, score, notes, result_json, updated_at
                 FROM eval_run_results
                 WHERE job_id = ?
                 ORDER BY run_index ASC
@@ -1523,14 +1745,14 @@ class AskWorkbenchDB:
                     agg = self._aggregate_case_iterations(iters)
                     st = agg["status"]
                     score = agg["score"]
-                    comment = agg["comment"]
+                    notes = agg["notes"]
                     updated_at = agg["updated_at"]
                     first_res_json = iters[-1]["result_json"]
                 else:
                     agg = None
                     st = "PENDING"
                     score = None
-                    comment = ""
+                    notes = ""
                     updated_at = crow["updated_at"]
                     first_res_json = None
 
@@ -1542,7 +1764,7 @@ class AskWorkbenchDB:
                         [
                             cid.lower(),
                             str(crow["first_question"] or "").lower(),
-                            comment.lower(),
+                            notes.lower(),
                             str(crow["turns_json"] or "").lower(),
                             " ".join(str(ir["result_json"] or "").lower() for ir in iters),
                         ]
@@ -1558,7 +1780,7 @@ class AskWorkbenchDB:
                     "tags": self._safe_json_list(crow["tags_json"]),
                     "status": st,
                     "score": score,
-                    "comment": comment,
+                    "notes": notes,
                     "updated_at": updated_at,
                     "job_id": job_id,
                 }
@@ -1620,7 +1842,7 @@ class AskWorkbenchDB:
                 case_turns = self._safe_json_list(case_row["turns_json"])
                 iter_rows = conn.execute(
                     """
-                    SELECT run_index, status, score, comment, result_json, updated_at
+                    SELECT run_index, status, score, notes, result_json, updated_at
                     FROM eval_run_results
                     WHERE job_id = ? AND LOWER(case_id) = LOWER(?)
                     ORDER BY run_index ASC
@@ -1634,13 +1856,13 @@ class AskWorkbenchDB:
                     eval_review = {
                         "status": agg["status"],
                         "score": float(agg["mean_score"] or 0.0),
-                        "comment": agg["comment"],
+                        "notes": agg["notes"],
                     }
                     primary_turns = iterations[0]["turns"] if iterations else self._merge_case_and_result_turns(case_turns, None)
                     updated_at = agg["updated_at"] or case_row["updated_at"]
                 else:
                     agg = None
-                    eval_review = {"status": "PENDING", "score": 0.0, "comment": ""}
+                    eval_review = {"status": "PENDING", "score": 0.0, "notes": ""}
                     primary_turns = self._merge_case_and_result_turns(case_turns, None)
                     updated_at = case_row["updated_at"]
 
@@ -1674,7 +1896,7 @@ class AskWorkbenchDB:
                 """
                 SELECT c.case_id, c.sort_order, c.first_question, c.turn_count,
                        c.turns_json, c.tags_json, c.updated_at AS case_updated_at,
-                       r.job_id, r.status, r.score, r.comment, r.result_json, r.updated_at AS eval_updated_at
+                       r.job_id, r.status, r.score, r.notes, r.result_json, r.updated_at AS eval_updated_at
                 FROM eval_cases c
                 LEFT JOIN eval_latest_results r
                     ON r.suite_id = c.suite_id AND r.case_id = c.case_id
@@ -1697,7 +1919,7 @@ class AskWorkbenchDB:
             if row["job_id"]:
                 iter_rows = conn.execute(
                     """
-                    SELECT run_index, status, score, comment, result_json, updated_at
+                    SELECT run_index, status, score, notes, result_json, updated_at
                     FROM eval_run_results
                     WHERE job_id = ? AND LOWER(case_id) = LOWER(?)
                     ORDER BY run_index ASC
@@ -1713,9 +1935,9 @@ class AskWorkbenchDB:
                 "score": float(agg_multi["mean_score"] or 0.0)
                 if (agg_multi and agg_multi["runs_count"] > 1)
                 else (float(row["score"]) if row["score"] is not None else 0.0),
-                "comment": agg_multi["comment"]
+                "notes": agg_multi["notes"]
                 if (agg_multi and agg_multi["runs_count"] > 1)
-                else (row["comment"] or ""),
+                else (row["notes"] or ""),
             }
             out = {
                 "id": row["case_id"],
@@ -1758,7 +1980,7 @@ class AskWorkbenchDB:
                     "eval_review": {
                         "status": ist,
                         "score": float(ir["score"]) if ir["score"] is not None else 0.0,
-                        "comment": ir["comment"] or "",
+                        "notes": ir["notes"] or "",
                     },
                     "turns": self._merge_case_and_result_turns(case_turns, r_obj),
                     "updated_at": ir["updated_at"],
@@ -1792,7 +2014,7 @@ class AskWorkbenchDB:
                 SELECT
                     r.job_id, r.status AS run_status, r.runs_requested, r.git_sha,
                     r.pinned, r.started_at, r.finished_at,
-                    rr.run_index, rr.status, rr.score, rr.comment, rr.updated_at
+                    rr.run_index, rr.status, rr.score, rr.notes, rr.updated_at
                 FROM eval_run_results rr
                 JOIN eval_runs r ON r.job_id = rr.job_id
                 WHERE rr.suite_id = ? AND LOWER(rr.case_id) = LOWER(?)
@@ -1832,7 +2054,7 @@ class AskWorkbenchDB:
                     "score": agg["score"],
                     "mean_score": agg["mean_score"],
                     "stddev_score": agg["stddev_score"],
-                    "comment": agg["comment"],
+                    "notes": agg["notes"],
                     "runs_count": agg["runs_count"],
                     "evaluated_runs": agg["evaluated_runs"],
                     "run_pass_count": agg["run_pass_count"],
@@ -1870,7 +2092,7 @@ class AskWorkbenchDB:
                         params.append(clean_case)
                     rows = conn.execute(
                         f"""
-                        SELECT c.case_id, c.turns_json, rr.run_index, rr.status, rr.score, rr.comment, rr.result_json
+                        SELECT c.case_id, c.turns_json, rr.run_index, rr.status, rr.score, rr.notes, rr.result_json
                         FROM eval_run_results rr
                         JOIN eval_cases c
                             ON c.suite_id = rr.suite_id AND c.case_id = rr.case_id
@@ -1888,14 +2110,13 @@ class AskWorkbenchDB:
                         rev = {
                             "status": st,
                             "score": float(row["score"]) if row["score"] is not None else 0.0,
-                            "comment": row["comment"] or "",
+                            "notes": row["notes"] or "",
                         }
                         out.append(
                             {
                                 "id": row["case_id"],
                                 "run_index": int(row["run_index"]),
                                 "eval_review": rev,
-                                "uat_review": rev,
                                 "turns": merged_turns,
                             }
                         )
@@ -1911,7 +2132,7 @@ class AskWorkbenchDB:
                     params.append(clean_case)
                 rows = conn.execute(
                     f"""
-                    SELECT c.case_id, c.turns_json, rr.status, rr.score, rr.comment, rr.result_json
+                    SELECT c.case_id, c.turns_json, rr.status, rr.score, rr.notes, rr.result_json
                     FROM eval_cases c
                     {join_kw} eval_run_results rr
                         ON rr.suite_id = c.suite_id AND rr.case_id = c.case_id
@@ -1929,7 +2150,7 @@ class AskWorkbenchDB:
                     params.append(clean_case)
                 rows = conn.execute(
                     f"""
-                    SELECT c.case_id, c.turns_json, r.status, r.score, r.comment, r.result_json
+                    SELECT c.case_id, c.turns_json, r.status, r.score, r.notes, r.result_json
                     FROM eval_cases c
                     LEFT JOIN eval_latest_results r
                         ON r.suite_id = c.suite_id AND r.case_id = c.case_id
@@ -1948,13 +2169,12 @@ class AskWorkbenchDB:
                 rev = {
                     "status": st,
                     "score": float(row["score"]) if row["score"] is not None else 0.0,
-                    "comment": row["comment"] or "",
+                    "notes": row["notes"] or "",
                 }
                 out.append(
                     {
                         "id": row["case_id"],
                         "eval_review": rev,
-                        "uat_review": rev,
                         "turns": merged_turns,
                     }
                 )
@@ -2149,11 +2369,12 @@ class AskWorkbenchDB:
         run_index: int = 1,
     ) -> None:
         now = time.time()
-        rev = record.get("eval_review") or record.get("uat_review") or {}
+        cleaned = sanitize_result_record(record)
+        rev = cleaned.get("eval_review") or {}
         status = str(rev.get("status") or "PENDING_REVIEW").upper()
         score = float(rev.get("score") or 0.0)
-        comment = str(rev.get("comment") or "")
-        res_json = json.dumps(record, ensure_ascii=False)
+        notes = str(rev.get("notes") or "")
+        res_json = json.dumps(cleaned, ensure_ascii=False)
         safe_run_idx = max(1, int(run_index))
 
         with self._connect() as conn:
@@ -2161,31 +2382,31 @@ class AskWorkbenchDB:
                 conn.execute(
                     """
                     INSERT INTO eval_run_results(
-                        job_id, run_index, suite_id, case_id, status, score, comment, result_json, updated_at
+                        job_id, run_index, suite_id, case_id, status, score, notes, result_json, updated_at
                     )
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(job_id, run_index, case_id) DO UPDATE SET
                         status = excluded.status,
                         score = excluded.score,
-                        comment = excluded.comment,
+                        notes = excluded.notes,
                         result_json = excluded.result_json,
                         updated_at = excluded.updated_at
                     """,
-                    (job_id, safe_run_idx, suite_id, case_id, status, score, comment, res_json, now),
+                    (job_id, safe_run_idx, suite_id, case_id, status, score, notes, res_json, now),
                 )
             conn.execute(
                 """
-                INSERT INTO eval_latest_results(suite_id, case_id, job_id, status, score, comment, result_json, updated_at)
+                INSERT INTO eval_latest_results(suite_id, case_id, job_id, status, score, notes, result_json, updated_at)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(suite_id, case_id) DO UPDATE SET
                     job_id = COALESCE(excluded.job_id, eval_latest_results.job_id),
                     status = excluded.status,
                     score = excluded.score,
-                    comment = excluded.comment,
+                    notes = excluded.notes,
                     result_json = excluded.result_json,
                     updated_at = excluded.updated_at
                 """,
-                (suite_id, case_id, job_id, status, score, comment, res_json, now),
+                (suite_id, case_id, job_id, status, score, notes, res_json, now),
             )
 
     def get_run(self, job_id: str) -> dict[str, Any]:
@@ -2265,11 +2486,11 @@ class AskWorkbenchDB:
                 ).fetchall()
             }
             base_rows = conn.execute(
-                "SELECT run_index, case_id, status, score, comment, updated_at FROM eval_run_results WHERE job_id = ? ORDER BY run_index ASC",
+                "SELECT run_index, case_id, status, score, notes, updated_at FROM eval_run_results WHERE job_id = ? ORDER BY run_index ASC",
                 (base_job_id,),
             ).fetchall()
             target_rows = conn.execute(
-                "SELECT run_index, case_id, status, score, comment, updated_at FROM eval_run_results WHERE job_id = ? ORDER BY run_index ASC",
+                "SELECT run_index, case_id, status, score, notes, updated_at FROM eval_run_results WHERE job_id = ? ORDER BY run_index ASC",
                 (target_job_id,),
             ).fetchall()
 
@@ -2394,15 +2615,27 @@ class AskWorkbenchDB:
         if not case_turns and res_turns_by_num:
             out_turns: list[dict[str, Any]] = []
             for k in sorted(res_turns_by_num.keys()):
-                rt = dict(res_turns_by_num[k])
+                rt = {
+                    rk: rv
+                    for rk, rv in res_turns_by_num[k].items()
+                    if rk not in ("assertions", "uat_review", "eval_review")
+                }
                 rt.setdefault("expected", merge_expected_fields(rt))
+                rt["eval_review"] = normalize_eval_review(
+                    res_turns_by_num[k].get("eval_review")
+                    or res_turns_by_num[k].get("uat_review"),
+                    preserve_fractional_score=False,
+                )
                 out_turns.append(rt)
             return out_turns
 
         merged: list[dict[str, Any]] = []
         for idx, ct in enumerate(case_turns, 1):
             rt = res_turns_by_num.get(idx) or {}
-            rev = rt.get("eval_review") or rt.get("uat_review") or {"status": "PENDING"}
+            rev = normalize_eval_review(
+                rt.get("eval_review") or rt.get("uat_review"),
+                preserve_fractional_score=False,
+            )
             exp_ans = ct.get("expected_answer") or rt.get("expected_answer") or ""
             exp_beh = ct.get("expected_behavior") or rt.get("expected_behavior") or ""
             unified_exp = (
@@ -2411,20 +2644,19 @@ class AskWorkbenchDB:
                 or merge_expected_fields(None, exp_ans, exp_beh)
             )
             atts = ct.get("attachments") or rt.get("attachments")
-            assertions = ct.get("assertions") or rt.get("assertions")
+            raw_resp = rt.get("raw_response")
+            if isinstance(raw_resp, dict) and "assertion_results" in raw_resp:
+                raw_resp = {rk: rv for rk, rv in raw_resp.items() if rk != "assertion_results"}
             item: dict[str, Any] = {
                 "turn": idx,
                 "question": ct.get("question") or rt.get("question") or "",
                 "expected": unified_exp,
                 "expected_answer": exp_ans,
                 "expected_behavior": exp_beh,
-                "raw_response": rt.get("raw_response"),
+                "raw_response": raw_resp,
                 "eval_review": rev,
-                "uat_review": rev,
             }
             if atts:
                 item["attachments"] = atts
-            if assertions:
-                item["assertions"] = assertions
             merged.append(item)
         return merged

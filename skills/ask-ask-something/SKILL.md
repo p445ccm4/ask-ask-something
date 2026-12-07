@@ -60,7 +60,7 @@ Single runs can mask LLM/RAG non-determinism. AskAsk* supports repeating any sui
 ## Mandatory Eval Debug & Regression Loop
 
 1. **Baseline:** Call `get_eval_summary` / run `run_eval_check(case_ids="")` to establish a baseline score and identify `FAIL`/`PARTIAL` case IDs.
-2. **Diagnose:** Call `get_eval_case_detail(case_id=...)` to inspect `behavior_check`, `answer_check`, iteration variance (`iterations`), and `raw_response.sources` (RAG gap vs. prompt rule vs. multi-turn context vs. rubric ambiguity). Use `compare_envs(source_env=..., target_env=...)` when behavior differs across `sbx` / `dev` / `uat` / `prod`.
+2. **Diagnose:** Call `get_eval_case_detail(case_id=...)` to inspect `eval_review.notes`, iteration variance (`iterations`), and `raw_response.sources` (RAG gap vs. prompt rule vs. multi-turn context vs. rubric ambiguity). Use `compare_envs(source_env=..., target_env=...)` when behavior differs across `sbx` / `dev` / `uat` / `prod`.
 3. **Targeted Fix:** Edit code/prompt/retrieval in the target repo, then re-test **only** failing IDs (`run_eval_check(case_ids="Q1,E003")`; use `turn=N` to replay earlier turns from SQLite without re-running turns `1..N-1`).
 4. **Multi-Run Stability Check:** Run `run_eval_check(case_ids="...", runs=N)` (e.g. `runs=5` or `runs=10`, or whatever `N` confidence demands) and check `pass^N` and `flaky_count` to confirm the fix holds under LLM/RAG non-determinism.
 5. **REGRESSION GATE (Required After Every Change):** Prompt and retrieval tweaks frequently break unrelated questions. **Always run the full Eval Suite (`run_eval_check(case_ids="")`) after every change** and compare against your baseline run snapshot before handing off to the user to Deploy / Promote.
