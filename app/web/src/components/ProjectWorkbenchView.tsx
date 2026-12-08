@@ -492,7 +492,6 @@ export function ProjectWorkbenchView({
     workspaceId: activeProjectId,
     workspaceName: activeProject?.name,
     apiBase: WORKBENCH_API_BASE,
-    initialMode: "ask_before_fix",
     isChatVisible: widgetOpen,
     onEvent: (ev) => {
       if (ev.type === "git_diff_updated") {
