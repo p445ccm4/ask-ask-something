@@ -49,6 +49,16 @@ def _col_to_index(col: str) -> int:
     return idx - 1
 
 
+def _index_to_col(idx: int) -> str:
+    """Convert 0-based column index to Excel column letters (e.g. 0 -> 'A', 26 -> 'AA')."""
+    n = idx + 1
+    out = ""
+    while n > 0:
+        n, rem = divmod(n - 1, 26)
+        out = chr(ord("A") + rem) + out
+    return out or "A"
+
+
 def _read_shared_strings(zf: zipfile.ZipFile) -> list[str]:
     """Read xl/sharedStrings.xml into a list of strings."""
     if "xl/sharedStrings.xml" not in zf.namelist():
@@ -189,53 +199,261 @@ def _header_map(rows: list[tuple[int, dict[str, str]]], header_row: int) -> dict
     return {}
 
 
-def auto_detect_mapping(
-    xlsx_source: XlsxSource, sheet_name: str | None = None
-) -> dict[str, Any]:
-    """Best-effort auto-detection of sheet, header row, and input/output columns."""
-    chosen_sheet, rows = read_sheet_rows(xlsx_source, sheet_name)
+def _detect_mapping_for_sheet(
+    chosen_sheet: str, rows: list[tuple[int, dict[str, str]]]
+) -> tuple[float, dict[str, Any]]:
+    """Score a single sheet and infer its header_row, input columns, and output columns."""
     best_row = rows[0][0] if rows else 1
-    best_score = -1
-    for rnum, cells in rows[:6]:
-        vals = [v.strip().lower() for v in cells.values()]
-        score = 0
-        for v in vals:
-            if any(k in v for k in ("question", "query", "queries", "prompt")):
-                score += 4
-            if any(k in v for k in ("expected", "answer")):
-                score += 2
-            if v in ("id", "case id", "case_id", "test id", "no", "#") or v.endswith(" id"):
-                score += 2
+    best_score = -1.0
+    for rnum, cells in rows[:10]:
+        score = 0.0
+        matched_core = False
+        for raw_val in cells.values():
+            raw_clean = raw_val.strip()
+            if not raw_clean or len(raw_clean) > 120:
+                continue
+            first_line = raw_clean.splitlines()[0].strip().lower()
+            if len(first_line) > 55:
+                continue
+            if any(
+                k in first_line
+                for k in ("question", "queries", "query", "prompt", "user input", "utterance")
+            ) and "suggested question" not in first_line:
+                score += 5.0
+                matched_core = True
+            if any(
+                k in first_line
+                for k in (
+                    "expected answer",
+                    "expected answers",
+                    "expected result",
+                    "expected results",
+                    "expected output",
+                    "golden answer",
+                    "ground truth",
+                    "expected",
+                )
+            ):
+                score += 4.0
+                matched_core = True
+            elif "answer" in first_line and "actual" not in first_line:
+                score += 2.0
+            if (
+                first_line
+                in (
+                    "id",
+                    "case id",
+                    "case_id",
+                    "test id",
+                    "test case id",
+                    "case reference no.",
+                    "case ref",
+                    "no.",
+                    "no",
+                    "#",
+                )
+                or first_line.endswith(" id")
+                or "reference no" in first_line
+            ):
+                score += 3.0
+            if any(
+                k in first_line
+                for k in ("actual", "testing result", "pass/fail", "llm judge", "retrieved source")
+            ):
+                score += 2.0
+        if matched_core and len(cells) >= 2:
+            score += min(len(cells), 8) * 0.25
         if score > best_score:
             best_score = score
             best_row = rnum
 
-    hmap = _header_map(rows, best_row)
+    header_cells: dict[str, str] = {}
+    for rn, cs in rows:
+        if rn == best_row:
+            header_cells = cs
+            break
 
-    def _find_header(*candidates: str) -> str | None:
+    # Ordered list of (col_letter, raw_header, norm_full_lower, first_line_lower)
+    ordered_headers: list[tuple[str, str, str, str]] = []
+    for col_l, raw_txt in sorted(header_cells.items(), key=lambda kv: _col_to_index(kv[0])):
+        clean_txt = raw_txt.strip()
+        if not clean_txt:
+            continue
+        norm_full = re.sub(r"\s+", " ", clean_txt.lower())
+        first_low = clean_txt.splitlines()[0].strip().lower()
+        ordered_headers.append((col_l, clean_txt, norm_full, first_low))
+
+    used_cols: set[str] = set()
+
+    def _claim(
+        *candidates: str,
+        exact_tokens: tuple[str, ...] = (),
+        exclude_substrings: tuple[str, ...] = (),
+    ) -> tuple[str | None, str | None]:
+        def _excluded(norm_full: str, first_low: str) -> bool:
+            return any(ex in norm_full or ex in first_low for ex in exclude_substrings)
+
+        # Pass 1: exact match on first line or normalized full header
+        for cand in (*candidates, *exact_tokens):
+            for col_l, raw_txt, norm_full, first_low in ordered_headers:
+                if col_l in used_cols or _excluded(norm_full, first_low):
+                    continue
+                if first_low == cand or norm_full == cand:
+                    used_cols.add(col_l)
+                    return raw_txt, col_l
+
+        # Pass 2: phrase/substring match for multi-char candidates
         for cand in candidates:
-            for h_text in hmap:
-                if cand == h_text or cand in h_text:
-                    col_l = hmap[h_text]
-                    for rn, cs in rows:
-                        if rn == best_row and col_l in cs:
-                            return cs[col_l].strip()
-        return None
+            for col_l, raw_txt, norm_full, first_low in ordered_headers:
+                if col_l in used_cols or _excluded(norm_full, first_low):
+                    continue
+                if cand == "id":
+                    if first_low.endswith(" id") or norm_full.endswith(" id"):
+                        used_cols.add(col_l)
+                        return raw_txt, col_l
+                    continue
+                if cand in first_low or cand in norm_full:
+                    used_cols.add(col_l)
+                    return raw_txt, col_l
+        return None, None
 
-    col_id = _find_header("case id", "case_id", "test id", "id")
-    col_q = _find_header("queries", "question", "query", "prompt")
-    col_ans = _find_header("expected answer", "expected answers", "expected output", "answer")
-    col_beh = _find_header("expected behavior", "behavior", "behaviour", "rubric")
-    col_src = _find_header("expected source", "expected sources", "source", "reference")
-    col_rem = _find_header("remarks", "notes", "comment")
-    col_att = _find_header("attachments", "attachment", "input files", "files")
+    col_q, col_q_letter = _claim(
+        "queries",
+        "test question",
+        "question",
+        "query",
+        "prompt",
+        "user input",
+        "utterance",
+        exclude_substrings=("suggested question", "actual", "expected"),
+    )
+    col_id, _ = _claim(
+        "case id",
+        "case_id",
+        "case reference no.",
+        "case reference",
+        "test case id",
+        "test id",
+        "id",
+        exact_tokens=("no.", "no", "#"),
+        exclude_substrings=("incident id", "requirement"),
+    )
+    col_ans, _ = _claim(
+        "expected answer",
+        "expected answers",
+        "expected result",
+        "expected results",
+        "expected output",
+        "golden answer",
+        "golden response",
+        "ground truth",
+        "expected",
+        "answer",
+        exclude_substrings=("actual", "source", "behavior", "behaviour"),
+    )
+    col_src, _ = _claim(
+        "expected source",
+        "expected sources",
+        "source document",
+        "document/category",
+        "source",
+        "reference",
+        exclude_substrings=("actual", "retrieved", "case reference"),
+    )
+    col_beh, _ = _claim(
+        "expected behavior",
+        "expected behaviour",
+        "testing objective",
+        "behavior",
+        "behaviour",
+        "rubric",
+        exclude_substrings=("actual",),
+    )
+    col_att, _ = _claim("attachments", "attachment", "input files", "files")
+    col_rem, _ = _claim(
+        "remarks",
+        "remark",
+        "notes",
+        "note",
+        exclude_substrings=("retest", "internal", "it team", "judge", "review", "llm"),
+    )
 
-    out_ans = _find_header("actual answer", "actual answers", "response", "actual output")
-    out_src = _find_header("actual source", "retrieved source", "retrieved sources")
-    out_status = _find_header("status", "pass/fail", "result")
-    out_comment = _find_header("review comment", "judge comment", "remarks")
+    out_ans, _ = _claim(
+        "actual answer",
+        "actual answers",
+        "actual ai output",
+        "actual output",
+        "ai output",
+        "model response",
+        "bot response",
+        "actual response",
+        "response",
+    )
+    out_src, _ = _claim(
+        "actual source retrieved",
+        "actual sources",
+        "actual source",
+        "retrieved sources",
+        "retrieved source",
+    )
+    out_status, _ = _claim(
+        "llm judge status",
+        "judge status",
+        "testing result",
+        "pass/fail",
+        "eval status",
+        "status",
+        exclude_substrings=("retest", "expected", "document"),
+    )
+    out_score, _ = _claim("llm judge score", "judge score", "eval score", "score")
+    out_comment, _ = _claim(
+        "llm judge notes",
+        "judge notes",
+        "judge comment",
+        "review comment",
+        "eval notes",
+    )
 
-    return {
+    # Sheet-level quality score for multi-sheet workbooks
+    sheet_score = best_score
+    if col_q_letter:
+        valid_q_rows = sum(
+            1
+            for rnum, cs in rows
+            if rnum > best_row and cs.get(col_q_letter, "").strip()
+        )
+        sheet_score += 50.0 + (min(valid_q_rows, 50) * 0.5 if valid_q_rows > 0 else -40.0)
+    else:
+        sheet_score -= 100.0
+    if col_ans:
+        sheet_score += 15.0
+    if out_ans or out_src:
+        sheet_score += 10.0
+
+    sname_low = chosen_sheet.strip().lower()
+    if any(
+        bad in sname_low
+        for bad in (
+            "template",
+            "sample",
+            "description",
+            "progress",
+            "summary",
+            "backlog",
+            "back log",
+            "requirement",
+            "cover",
+            "readme",
+            "instruction",
+        )
+    ):
+        sheet_score -= 25.0
+    if any(good in sname_low for good in ("queries", "query", "eval", "questions", "chatbot")):
+        sheet_score += 20.0
+    elif any(good in sname_low for good in ("test cases", "test_cases", "cases")):
+        sheet_score += 12.0
+
+    mapping = {
         "sheet": chosen_sheet,
         "header_row": best_row,
         "group_blank_id": False,
@@ -252,9 +470,37 @@ def auto_detect_mapping(
             "actual_answer": out_ans,
             "actual_sources": out_src,
             "status": out_status,
+            **({"score": out_score} if out_score else {}),
             "review_comment": out_comment,
         },
     }
+    return sheet_score, mapping
+
+
+def auto_detect_mapping(
+    xlsx_source: XlsxSource, sheet_name: str | None = None
+) -> dict[str, Any]:
+    """Best-effort auto-detection of sheet, header row, and input/output columns across workbook sheets."""
+    if sheet_name:
+        chosen_sheet, rows = read_sheet_rows(xlsx_source, sheet_name)
+        _, mapping = _detect_mapping_for_sheet(chosen_sheet, rows)
+        return mapping
+
+    with _open_zip(xlsx_source) as zf:
+        sheets = [s[0] for s in _list_sheets(zf)]
+        if not sheets:
+            raise ValueError("No sheets found in workbook.")
+        shared = _read_shared_strings(zf)
+        best_mapping: dict[str, Any] | None = None
+        best_sheet_score = float("-inf")
+        for sname in sheets:
+            _, rows = _read_sheet_rows_from_zip(zf, shared, sname)
+            s_score, cand_map = _detect_mapping_for_sheet(sname, rows)
+            if best_mapping is None or s_score > best_sheet_score:
+                best_sheet_score = s_score
+                best_mapping = cand_map
+        assert best_mapping is not None
+        return best_mapping
 
 
 def parse_xlsx_cases(
@@ -361,29 +607,32 @@ def update_xlsx_from_records(
     template_path: Path,
     results_data: list[dict[str, Any]],
     output_path: Path,
-    mapping: dict[str, Any],
+    mapping: dict[str, Any] | None = None,
 ) -> tuple[str, int]:
-    """Write result records back into a copy of template .xlsx preserving all styles/formatting."""
+    """Write result records back into a copy of template .xlsx preserving styles and appending missing Judge columns."""
     if not template_path.is_file():
         raise FileNotFoundError(f"Template Excel file not found: {template_path}")
 
-    sheet = mapping.get("sheet")
-    header_row = int(mapping.get("header_row") or 1)
-    cols_cfg = mapping.get("columns") or {}
-    out_cfg = mapping.get("output_columns") or {}
-    group_blank_id = bool(mapping.get("group_blank_id", False))
+    effective_map = dict(mapping or {})
+    if not (effective_map.get("columns") or {}).get("question"):
+        effective_map = auto_detect_mapping(
+            template_path, sheet_name=effective_map.get("sheet")
+        )
+
+    sheet = effective_map.get("sheet")
+    header_row = int(effective_map.get("header_row") or 1)
+    cols_cfg = effective_map.get("columns") or {}
+    out_cfg = effective_map.get("output_columns") or {}
+    group_blank_id = bool(effective_map.get("group_blank_id", False))
+    append_judge_columns = bool(effective_map.get("append_judge_columns", True))
 
     col_id_spec = cols_cfg.get("id")
     col_q_spec = cols_cfg.get("question")
     out_ans_spec = out_cfg.get("actual_answer")
     out_src_spec = out_cfg.get("actual_sources")
     out_status_spec = out_cfg.get("status")
+    out_score_spec = out_cfg.get("score")
     out_comment_spec = out_cfg.get("review_comment")
-
-    if not any([out_ans_spec, out_src_spec, out_status_spec, out_comment_spec]):
-        raise ValueError(
-            "Specify at least one output column via mapping output_columns or CLI flags."
-        )
 
     turn_lookup: dict[tuple[str, int], dict[str, Any]] = {}
     for rec in results_data:
@@ -395,12 +644,77 @@ def update_xlsx_from_records(
     chosen_sheet, rows = read_sheet_rows(template_path, sheet)
     hmap = _header_map(rows, header_row)
 
-    col_id = _resolve_col(col_id_spec, hmap)
-    col_q = _resolve_col(col_q_spec, hmap)
-    out_ans = _resolve_col(out_ans_spec, hmap)
-    out_src = _resolve_col(out_src_spec, hmap)
-    out_status = _resolve_col(out_status_spec, hmap)
-    out_comment = _resolve_col(out_comment_spec, hmap)
+    def _safe_resolve(spec: str | None) -> str | None:
+        if not spec:
+            return None
+        try:
+            return _resolve_col(spec, hmap)
+        except ValueError:
+            return None
+
+    col_id = _safe_resolve(col_id_spec)
+    col_q = _safe_resolve(col_q_spec)
+    input_col_letters = {
+        c
+        for c in (
+            col_id,
+            col_q,
+            _safe_resolve(cols_cfg.get("expected_answer")),
+            _safe_resolve(cols_cfg.get("expected_behavior")),
+            _safe_resolve(cols_cfg.get("expected_source")),
+            _safe_resolve(cols_cfg.get("remarks")),
+            _safe_resolve(cols_cfg.get("attachments")),
+        )
+        if c
+    }
+
+    out_ans = _safe_resolve(out_ans_spec)
+    out_src = _safe_resolve(out_src_spec)
+    out_status = _safe_resolve(out_status_spec)
+    out_score = _safe_resolve(out_score_spec)
+    out_comment = _safe_resolve(out_comment_spec)
+
+    # Never clobber input columns (e.g. legacy mappings where Remarks was mapped to both input and review_comment)
+    if out_ans in input_col_letters:
+        out_ans = None
+    if out_src in input_col_letters:
+        out_src = None
+    if out_status in input_col_letters:
+        out_status = None
+    if out_score in input_col_letters:
+        out_score = None
+    if out_comment in input_col_letters:
+        out_comment = None
+
+    appended_headers: list[tuple[str, str]] = []
+    if append_judge_columns:
+        max_existing_idx = max(
+            (_col_to_index(c) for _, cs in rows for c in cs.keys()),
+            default=-1,
+        )
+        next_idx = max_existing_idx + 1
+
+        def _alloc_col(title: str) -> str:
+            nonlocal next_idx
+            col_l = _index_to_col(next_idx)
+            next_idx += 1
+            appended_headers.append((col_l, title))
+            return col_l
+
+        if not out_ans:
+            out_ans = _alloc_col("Actual Answer")
+        if not out_src:
+            out_src = _alloc_col("Actual Sources")
+        if not out_status:
+            out_status = _alloc_col("LLM Judge Status")
+        if not out_score:
+            out_score = _alloc_col("LLM Judge Score")
+        if not out_comment:
+            out_comment = _alloc_col("LLM Judge Notes")
+    elif not any([out_ans, out_src, out_status, out_score, out_comment]):
+        raise ValueError(
+            "Specify at least one output column via mapping output_columns or CLI flags."
+        )
 
     row_to_turn: dict[int, dict[str, Any]] = {}
     turn_counts: dict[str, int] = {}
@@ -441,14 +755,36 @@ def update_xlsx_from_records(
         sheet_root = ET.fromstring(zin.read(target_xml_path))
 
         col_styles: dict[str, str] = {}
+        default_data_style: str | None = None
+        header_row_el: ET.Element | None = None
+        header_fallback_style: str | None = None
+
         for row_el in sheet_root.findall(".//m:sheetData/m:row", _NS):
             rnum = int(row_el.attrib.get("r", "0"))
-            if rnum <= header_row:
+            if rnum == header_row:
+                header_row_el = row_el
+                for cell in row_el.findall("m:c", _NS):
+                    if "s" in cell.attrib:
+                        header_fallback_style = cell.attrib["s"]
+                continue
+            if rnum < header_row:
                 continue
             for cell in row_el.findall("m:c", _NS):
                 m = _CELL_REF_RE.match(cell.attrib.get("r", ""))
-                if m and "s" in cell.attrib and m.group(1) not in col_styles:
-                    col_styles[m.group(1)] = cell.attrib["s"]
+                if m and "s" in cell.attrib:
+                    if m.group(1) not in col_styles:
+                        col_styles[m.group(1)] = cell.attrib["s"]
+                    default_data_style = cell.attrib["s"]
+
+        if appended_headers and header_row_el is not None:
+            for col_l, title in appended_headers:
+                _set_inline_cell(header_row_el, header_row, col_l, title, header_fallback_style)
+
+        max_written_col_idx = max(
+            [_col_to_index(col_l) for col_l, _ in appended_headers],
+            default=-1,
+        )
+        max_written_row = header_row if appended_headers else 1
 
         for row_el in sheet_root.findall(".//m:sheetData/m:row", _NS):
             rnum = int(row_el.attrib.get("r", "0"))
@@ -456,24 +792,55 @@ def update_xlsx_from_records(
             if not tr:
                 continue
 
+            row_style = default_data_style
+            for cell in row_el.findall("m:c", _NS):
+                if "s" in cell.attrib:
+                    row_style = cell.attrib["s"]
+
             raw = tr.get("raw_response") or {}
             rev = tr.get("eval_review") or tr.get("uat_review") or {}
-            answer_text = raw.get("text", "") or raw.get("error", "")
+            answer_text = str(raw.get("text", "") or raw.get("error", "") or "")
             sources_text = "; ".join(str(s) for s in (raw.get("sources") or []))
-            status_text = str(rev.get("status", ""))
+            status_text = str(rev.get("status") or "")
+            raw_score = rev.get("score")
+            score_text = "" if raw_score is None else str(raw_score)
             comment_text = str(rev.get("notes") or rev.get("comment") or "")
             if not out_status and status_text and comment_text:
-                comment_text = f"[{status_text} ({rev.get('score', '')})] {comment_text}"
+                comment_text = f"[{status_text} ({score_text})] {comment_text}"
 
-            if out_ans:
-                _set_inline_cell(row_el, rnum, out_ans, answer_text, col_styles.get(out_ans))
-            if out_src and sources_text:
-                _set_inline_cell(row_el, rnum, out_src, sources_text, col_styles.get(out_src))
-            if out_status:
-                _set_inline_cell(row_el, rnum, out_status, status_text, col_styles.get(out_status))
-            if out_comment and comment_text:
-                _set_inline_cell(row_el, rnum, out_comment, comment_text, col_styles.get(out_comment))
+            def _write_out(col_l: str | None, val: str, *, allow_empty: bool = False) -> None:
+                nonlocal max_written_col_idx, max_written_row
+                if not col_l or (not val and not allow_empty):
+                    return
+                _set_inline_cell(
+                    row_el,
+                    rnum,
+                    col_l,
+                    val,
+                    col_styles.get(col_l) or row_style,
+                )
+                max_written_col_idx = max(max_written_col_idx, _col_to_index(col_l))
+                max_written_row = max(max_written_row, rnum)
+
+            _write_out(out_ans, answer_text, allow_empty=True)
+            _write_out(out_src, sources_text)
+            _write_out(out_status, status_text, allow_empty=bool(status_text))
+            _write_out(out_score, score_text)
+            _write_out(out_comment, comment_text)
             updated_rows += 1
+
+        # Expand <dimension ref="..."/> if present so spreadsheet viewers show appended columns
+        dim_el = sheet_root.find("m:dimension", _NS)
+        if dim_el is not None and max_written_col_idx >= 0:
+            cur_ref = dim_el.attrib.get("ref", "")
+            parts = cur_ref.split(":")
+            start_ref = parts[0] if parts and parts[0] else "A1"
+            end_ref = parts[1] if len(parts) > 1 else start_ref
+            m_end = _CELL_REF_RE.match(end_ref)
+            if m_end:
+                end_col_idx = max(_col_to_index(m_end.group(1)), max_written_col_idx)
+                end_row_num = max(int(m_end.group(2)), max_written_row)
+                dim_el.attrib["ref"] = f"{start_ref}:{_index_to_col(end_col_idx)}{end_row_num}"
 
         patched_xml = ET.tostring(sheet_root, encoding="utf-8", xml_declaration=True)
 

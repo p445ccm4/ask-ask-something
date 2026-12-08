@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 import asyncio
+from collections import Counter
 from collections.abc import Awaitable, Callable
+import json
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlencode
 
 import ag_workbench
 from ag_workbench.approval_broker import ApprovalBroker
@@ -21,6 +24,7 @@ from ag_workbench.runner import (
     is_destructive_command,
 )
 
+from . import xlsx_codec
 from .ask_workbench_db import VALID_ENVS, EnvName
 from .config import SKILLS_ROOT
 from .deploy_service import compare_envs as _compare_envs
@@ -39,6 +43,8 @@ _ASK_READ_ONLY_TOOL_NAMES = {
     "get_eval_summary",
     "query_eval_cases",
     "get_eval_case_detail",
+    "inspect_xlsx_file",
+    "export_xlsx_suite",
     "get_git_diff",
     "compare_envs",
 }
@@ -76,6 +82,141 @@ def _as_project(project_or_ws: ProjectEntry | WorkspaceEntry) -> ProjectEntry:
     return project_or_ws.to_project_entry()
 
 
+def _resolve_xlsx_filename(path: Path, explicit_name: str | None = None) -> str:
+    """Resolve original .xlsx filename when uploaded chat attachments are stored as <id>.bin."""
+    if explicit_name and explicit_name.strip():
+        return Path(explicit_name.strip()).name
+    if path.suffix.lower() == ".bin":
+        meta_path = path.with_suffix(".meta.json")
+        if meta_path.is_file():
+            try:
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                raw_fn = str(meta.get("filename") or "").strip()
+                if raw_fn:
+                    return Path(raw_fn).name
+            except Exception:
+                pass
+    return path.name
+
+
+def _extract_iteration_signals(it: dict[str, Any]) -> dict[str, Any]:
+    rev = it.get("eval_review") or {}
+    status = str(rev.get("status") or "PENDING").upper()
+    score = float(rev.get("score") or 0.0)
+    notes = str(rev.get("notes") or "").strip()
+    tools: list[str] = []
+    sources: list[str] = []
+    seen_sources: set[str] = set()
+    errors: list[str] = []
+    ans_parts: list[str] = []
+
+    for tr in it.get("turns") or []:
+        raw = tr.get("raw_response") or {}
+        for tev in raw.get("tool_events") or []:
+            if isinstance(tev, dict):
+                tname = str(
+                    tev.get("name")
+                    or tev.get("tool")
+                    or tev.get("tool_name")
+                    or tev.get("type")
+                    or ""
+                ).strip()
+                if tname:
+                    tools.append(tname)
+            elif isinstance(tev, str) and tev.strip():
+                tools.append(tev.strip())
+        for s in raw.get("sources") or []:
+            s_clean = str(s).strip()
+            if s_clean and s_clean not in seen_sources:
+                seen_sources.add(s_clean)
+                sources.append(s_clean)
+        err = str(raw.get("error") or "").strip()
+        if err:
+            errors.append(err)
+        txt = str(raw.get("text") or "").strip()
+        if txt:
+            ans_parts.append(txt)
+
+    answer_full = "\n".join(ans_parts)
+    return {
+        "run_index": int(it.get("run_index") or 0),
+        "status": status,
+        "score": score,
+        "tools": tools,
+        "sources": sources,
+        "error": "; ".join(errors) if errors else None,
+        "answer_preview": answer_full[:240],
+        "notes": notes[:240],
+        "_answer_sample": answer_full[:600],
+        "_notes_sample": notes[:450],
+    }
+
+
+def _compute_behavior_analysis(iterations: list[dict[str, Any]]) -> dict[str, Any]:
+    """Compute exact status, score, tool-call, source, and behavioral cluster distributions across N runs."""
+    total = len(iterations)
+    if total == 0:
+        return {"total_runs": 0}
+
+    raw_digests = [_extract_iteration_signals(it) for it in iterations]
+    status_counts: Counter[str] = Counter(d["status"] for d in raw_digests)
+    score_counts: Counter[float] = Counter(round(float(d["score"]), 4) for d in raw_digests)
+    tool_counts: Counter[tuple[str, ...]] = Counter(tuple(d["tools"]) for d in raw_digests)
+    source_counts: Counter[tuple[str, ...]] = Counter(tuple(d["sources"]) for d in raw_digests)
+    error_count = sum(1 for d in raw_digests if d["error"])
+
+    clusters: dict[tuple[str, tuple[str, ...], tuple[str, ...]], dict[str, Any]] = {}
+    for d in raw_digests:
+        key = (d["status"], tuple(d["tools"]), tuple(d["sources"]))
+        bucket = clusters.get(key)
+        if bucket is None:
+            bucket = {
+                "status": d["status"],
+                "tools": list(d["tools"]),
+                "sources": list(d["sources"]),
+                "count": 0,
+                "sample_run_indices": [],
+                "sample_answer": d["_answer_sample"],
+                "sample_judge_notes": d["_notes_sample"],
+            }
+            clusters[key] = bucket
+        bucket["count"] += 1
+        if len(bucket["sample_run_indices"]) < 10:
+            bucket["sample_run_indices"].append(d["run_index"])
+
+    ordered_clusters = sorted(
+        clusters.values(),
+        key=lambda c: (-int(c["count"]), str(c["status"])),
+    )
+    for c in ordered_clusters:
+        c["pct"] = round(int(c["count"]) * 100.0 / total, 2)
+
+    return {
+        "total_runs": total,
+        "status_breakdown": {
+            st: {"count": cnt, "pct": round(cnt * 100.0 / total, 2)}
+            for st, cnt in sorted(
+                status_counts.items(),
+                key=lambda kv: (-kv[1], kv[0]),
+            )
+        },
+        "score_distribution": [
+            {"score": sc, "count": cnt, "pct": round(cnt * 100.0 / total, 2)}
+            for sc, cnt in sorted(score_counts.items(), key=lambda kv: (-kv[1], -kv[0]))
+        ],
+        "tool_sequences": [
+            {"tools": list(seq), "count": cnt, "pct": round(cnt * 100.0 / total, 2)}
+            for seq, cnt in sorted(tool_counts.items(), key=lambda kv: (-kv[1], kv[0]))
+        ],
+        "source_combinations": [
+            {"sources": list(srcs), "count": cnt, "pct": round(cnt * 100.0 / total, 2)}
+            for srcs, cnt in sorted(source_counts.items(), key=lambda kv: (-kv[1], kv[0]))
+        ],
+        "error_runs": {"count": error_count, "pct": round(error_count * 100.0 / total, 2)},
+        "behavior_clusters": ordered_clusters,
+    }
+
+
 def build_policies(
     mode: ExecutionMode,
     conversation_id: str,
@@ -100,12 +241,13 @@ def build_system_instructions(
     mode_note = {
         "read_only": (
             "CURRENT EXECUTION MODE: READ-ONLY INSPECT. "
-            "You can inspect files, git diffs, and Eval results/logs, but you MUST NOT attempt edits, suite mutations, or shell commands. "
-            "Provide concrete root-cause analysis and exact proposed file/line fixes."
+            "You can inspect files, git diffs, Excel workbooks (`inspect_xlsx_file`), and Eval results/logs/exports (`export_xlsx_suite`), "
+            "but you MUST NOT attempt edits, suite imports/mutations, or eval runs. "
+            "If the user asks to import an Excel file, modify cases, or run evaluations, politely ask them to switch the mode dropdown at the bottom of the chatbox to 'Ask before fix' or 'Auto-fix'."
         ),
         "ask_before_fix": (
             "CURRENT EXECUTION MODE: ASK-BEFORE-FIX (Human-in-the-Loop). "
-            "Read/search/eval-query tools run automatically, while file edits, shell commands, eval suite edits, and eval runs pause for user approval in the UI."
+            "Read/search/eval-query/Excel-inspect/export tools run automatically, while file edits, shell commands, eval suite imports/edits, and eval runs pause for user approval in the UI."
         ),
         "sandboxed_auto": (
             "CURRENT EXECUTION MODE: SANDBOXED AUTO-FIX. "
@@ -160,7 +302,10 @@ def build_system_instructions(
         "SQLITE EVAL SSOT & ZERO TARGET-REPO POLLUTION RULE:\n"
         "- ALL Eval Suites, Eval Cases, Judge Rubrics, Endpoint Configs, Run History, Iterations, and Logs are stored centrally in the workbench SQLite database (Single Source of Truth) — NOT in `<repo>/scripts/uat/`.\n"
         "- NEVER create, update, or commit `scripts/uat/*`, `.json`, `.csv`, or `.xlsx` eval files inside any target agent repository.\n"
-        "- Always use the DB-backed Eval host tools (`list_eval_suites`, `get_eval_summary`, `query_eval_cases`, `get_eval_case_detail`, `create_or_update_eval_suite`, `upsert_eval_cases`, `import_xlsx_suite`, `run_eval_check`) instead of shelling out to scripts or writing JSON files.\n\n"
+        "- Always use the DB-backed Eval host tools (`list_eval_suites`, `get_eval_summary`, `query_eval_cases`, `get_eval_case_detail`, `inspect_xlsx_file`, `import_xlsx_suite`, `export_xlsx_suite`, `create_or_update_eval_suite`, `upsert_eval_cases`, `run_eval_check`) instead of shelling out to scripts or writing JSON files.\n"
+        "- When a user attaches an Excel `.xlsx` file in chat (shown as `[Attached binary file: ... Stored at: /.../attachments/<id>.bin]`), pass that `Stored at` path directly to `inspect_xlsx_file(xlsx_path=...)` and `import_xlsx_suite(xlsx_path=...)` — the original filename, best sheet, and column mapping are resolved automatically.\n"
+        "- When exporting results back to Excel, call `export_xlsx_suite(suite_id=..., job_id=...)` to generate a format-preserving `.xlsx` with LLM-as-a-Judge columns appended and share the returned markdown download link.\n"
+        "- For high-iteration probability/stability analysis (e.g. `runs=100`), use `run_eval_check(case_ids=..., runs=100, concurrency=50)` and inspect the returned `behavior_analysis_by_case` breakdown (exact status %, tool-call sequence %, retrieved source %, and behavioral clusters with sample answers/notes). To inspect full transcripts of specific sample runs, pass `run_indices='1,3,16'` to `get_eval_case_detail` instead of `include_full_iterations=True` or `run_command`.\n\n"
         "ARCHITECTURE & TOOL BOUNDARIES:\n"
         "- Built-in file tools (`view_file`, `search_directory`, `find_file`, `list_directory`, `edit_file`, `create_file`) "
         "and `run_command` are strictly scoped to the configured project workspace root(s).\n"
@@ -321,18 +466,128 @@ def build_host_tools(
         env: EnvName | None = None,
         suite_id: str | None = None,
         job_id: str | None = None,
+        run_indices: str = "",
+        include_full_iterations: bool = False,
     ) -> dict[str, Any]:
-        """Fetch full turn questions, expected answers/behaviors, actual answers, retrieved sources, judge reviews, and multi-run iterations for an eval case ID (e.g. 'Q4')."""
+        """Fetch turn questions, expected answers/behaviors, actual answers, retrieved sources, judge reviews, multi-run iterations, and exact behavior_analysis percentages for an eval case ID (e.g. 'Q4'). Pass comma-separated run_indices (e.g. '1,3,16,55') to inspect full transcripts of specific runs out of a large multi-run batch."""
 
         def _run() -> dict[str, Any]:
             proj = _current_project()
             target_env = env or proj.active_env
             try:
-                return eval_service.get_case_detail(
+                res = eval_service.get_case_detail(
                     proj, case_id, env=target_env, suite_id=suite_id, job_id=job_id
                 )
+                case_obj = res.get("case")
+                if isinstance(case_obj, dict):
+                    iters = list(case_obj.get("iterations") or [])
+                    if len(iters) >= 1:
+                        ba = _compute_behavior_analysis(iters)
+                        res["behavior_analysis"] = ba
+                        case_obj["behavior_analysis"] = ba
+                    wanted_runs: set[int] = set()
+                    if run_indices and run_indices.strip():
+                        for tok in run_indices.split(","):
+                            tok = tok.strip().lstrip("rR#")
+                            if tok.isdigit():
+                                wanted_runs.add(int(tok))
+                    if wanted_runs:
+                        case_obj = dict(case_obj)
+                        case_obj["iterations"] = [
+                            it for it in iters if int(it.get("run_index") or 0) in wanted_runs
+                        ]
+                        case_obj["filtered_run_indices"] = sorted(wanted_runs)
+                        res["case"] = case_obj
+                    elif len(iters) > 15 and not include_full_iterations:
+                        case_obj = dict(case_obj)
+                        case_obj["iterations"] = [
+                            {
+                                k: v
+                                for k, v in _extract_iteration_signals(it).items()
+                                if not k.startswith("_")
+                            }
+                            for it in iters
+                        ]
+                        case_obj["iterations_compacted"] = True
+                        res["case"] = case_obj
+                return res
             except (ValueError, FileNotFoundError, KeyError) as exc:
                 return {"error": str(exc), "env": target_env, "case_id": case_id}
+
+        return await asyncio.to_thread(_run)
+
+    async def inspect_xlsx_file(
+        xlsx_path: str,
+        sheet_name: str | None = None,
+        sample_rows: int = 6,
+    ) -> dict[str, Any]:
+        """Inspect sheets, sample rows, and auto-detected column mapping of an attached or local .xlsx workbook."""
+
+        def _run() -> dict[str, Any]:
+            p = Path(xlsx_path).expanduser()
+            if not p.is_file():
+                return {"error": f"Excel file not found: {p}"}
+            try:
+                orig_name = _resolve_xlsx_filename(p)
+                info = xlsx_codec.inspect_workbook(
+                    p, sheet_name=sheet_name, sample_rows=sample_rows, filename=orig_name
+                )
+                suggested = xlsx_codec.auto_detect_mapping(p, sheet_name=sheet_name)
+                return {**info, "suggested_mapping": suggested}
+            except Exception as exc:
+                return {"error": str(exc)}
+
+        return await asyncio.to_thread(_run)
+
+    async def export_xlsx_suite(
+        suite_id: str | None = None,
+        env: EnvName | None = None,
+        job_id: str | None = None,
+        run_index: int | None = None,
+    ) -> dict[str, Any]:
+        """Export an eval suite's results into a format-preserving copy of its original .xlsx workbook with LLM-as-a-Judge columns populated/appended, returning a download URL."""
+
+        def _run() -> dict[str, Any]:
+            proj = _current_project()
+            target_env = env or proj.active_env
+            try:
+                out_path = eval_service.export_xlsx(
+                    proj,
+                    env=target_env,
+                    suite_id=suite_id,
+                    job_id=job_id,
+                    run_index=run_index,
+                )
+                resolved_sid = suite_id
+                if not resolved_sid:
+                    ov = eval_service.get_overview(proj, env=target_env, limit=1)
+                    resolved_sid = (ov.get("active_suite") or {}).get("id") or ""
+                suite_meta = eval_service.db.get_suite(resolved_sid)
+                src_xlsx = str(suite_meta.get("source_xlsx_name") or "").strip()
+                base_stem = Path(src_xlsx).stem if src_xlsx else resolved_sid
+                dl_name = (
+                    f"{base_stem}_{job_id}_eval_updated.xlsx"
+                    if job_id
+                    else f"{base_stem}_eval_updated.xlsx"
+                )
+                q_params: dict[str, Any] = {"env": target_env}
+                if job_id and job_id.strip():
+                    q_params["job_id"] = job_id.strip()
+                if run_index is not None:
+                    q_params["run_index"] = int(run_index)
+                download_url = (
+                    f"/api/projects/{proj.id}/eval/suites/{resolved_sid}/export-xlsx?"
+                    + urlencode(q_params)
+                )
+                return {
+                    "ok": True,
+                    "suite_id": resolved_sid,
+                    "filename": dl_name,
+                    "download_url": download_url,
+                    "size_bytes": out_path.stat().st_size,
+                }
+            except Exception as exc:
+                return {"error": str(exc), "env": target_env}
 
         return await asyncio.to_thread(_run)
 
@@ -436,8 +691,9 @@ def build_host_tools(
         env: EnvName | None = None,
         suite_id: str | None = None,
         mapping: dict[str, Any] | None = None,
+        source_filename: str | None = None,
     ) -> dict[str, Any]:
-        """Import an Excel (.xlsx) test sheet from local disk directly into SQLite (and stores the template centrally outside target repos)."""
+        """Import an Excel (.xlsx) test sheet (including chat attachments at .data/attachments/<id>.bin) directly into SQLite and store its template centrally for format-preserving export."""
 
         def _run() -> dict[str, Any]:
             proj = _current_project()
@@ -445,11 +701,12 @@ def build_host_tools(
             if not p.is_file():
                 return {"error": f"Excel file not found: {p}"}
             try:
+                resolved_filename = _resolve_xlsx_filename(p, source_filename)
                 res = eval_service.import_xlsx_bytes(
                     proj,
                     env=env,
                     content=p.read_bytes(),
-                    filename=p.name,
+                    filename=resolved_filename,
                     suite_name=suite_name,
                     suite_id=suite_id,
                     mapping=mapping,
@@ -458,6 +715,8 @@ def build_host_tools(
                     "ok": True,
                     "suite_id": res["suite"]["id"],
                     "suite_name": res["suite"]["name"],
+                    "sheet": res["sheet"],
+                    "excel_mapping": res["excel_mapping"],
                     "imported_cases": res["imported_cases"],
                     "total_turns": res["total_turns"],
                     "skipped_empty_rows": res["skipped_empty_rows"],
@@ -471,27 +730,75 @@ def build_host_tools(
         case_ids: str = "",
         turn: int | None = None,
         runs: int = 1,
+        concurrency: int | None = None,
         limit: int | None = None,
         env: EnvName | None = None,
         suite_id: str | None = None,
     ) -> dict[str, Any]:
-        """Run Eval batch against the configured endpoint in SQLite for the active (or specified) environment. Pass comma-separated case_ids for targeted debugging or leave empty for full regression."""
+        """Run Eval batch against the configured endpoint in SQLite for the active (or specified) environment. Pass comma-separated case_ids for targeted debugging, runs=N (e.g. 100) for concurrent stability/behavior analysis, or leave case_ids empty for full suite regression."""
         proj = _current_project()
+        effective_concurrency = concurrency
+        if effective_concurrency is None and runs >= 25:
+            def _check_suite_conc() -> int | None:
+                try:
+                    target_env = env or proj.active_env
+                    s = (
+                        eval_service.db.get_suite(suite_id)
+                        if suite_id
+                        else eval_service.db.get_default_or_first_suite(proj.id, target_env)
+                    )
+                    cur_c = int(float((s or {}).get("config", {}).get("concurrency") or 10))
+                    return 25 if cur_c < 25 else None
+                except Exception:
+                    return 25
+
+            effective_concurrency = await asyncio.to_thread(_check_suite_conc)
+
         req = EvalRunRequest(
             suite_id=suite_id,
             case_ids=case_ids,
             turn=turn,
             runs=runs,
+            concurrency=effective_concurrency,
             limit=limit,
             env=env,
+            triggered_by="AI Assistant",
         )
-        return await eval_service.run_and_collect(proj, req)
+        res = await eval_service.run_and_collect(proj, req)
+        summary_obj = res.get("summary")
+        if isinstance(summary_obj, dict):
+            per_run = summary_obj.get("per_run")
+            if isinstance(per_run, list) and len(per_run) > 20:
+                summary_copy = dict(summary_obj)
+                summary_copy["per_run_total_count"] = len(per_run)
+                summary_copy["per_run"] = per_run[:10]
+                res["summary"] = summary_copy
+        if runs > 1 and isinstance(res.get("cases"), list) and 1 <= len(res["cases"]) <= 5:
+            def _attach_behaviors() -> dict[str, Any]:
+                by_case: dict[str, Any] = {}
+                for c in res["cases"]:
+                    cid = str(c.get("id") or "")
+                    if not cid:
+                        continue
+                    try:
+                        det = eval_service.db.get_case_detail(
+                            res["suite_id"], cid, job_id=res["job_id"]
+                        )
+                        by_case[cid] = _compute_behavior_analysis(list(det.get("iterations") or []))
+                    except Exception:
+                        pass
+                return by_case
+
+            res["behavior_analysis_by_case"] = await asyncio.to_thread(_attach_behaviors)
+        return res
 
     tools: list[Callable[..., Any]] = [
         list_eval_suites,
         get_eval_summary,
         query_eval_cases,
         get_eval_case_detail,
+        inspect_xlsx_file,
+        export_xlsx_suite,
         get_git_diff,
     ]
     if len(initial_proj.configured_envs) >= 2:

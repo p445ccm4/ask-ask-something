@@ -2635,6 +2635,9 @@ class AskWorkbenchDB:
                 "base_notes": b_agg["notes"] if b_agg else "",
                 "target_notes": t_agg["notes"] if t_agg else "",
             }
+            rank_map = {"PASS": 3, "PARTIAL": 2, "FAIL": 1, "PENDING": 0, "MISSING": -1}
+            b_rank = rank_map.get(b_st, 0)
+            t_rank = rank_map.get(t_st, 0)
             if b_st == "MISSING":
                 only_in_target.append(diff_item)
             elif t_st == "MISSING":
@@ -2643,9 +2646,9 @@ class AskWorkbenchDB:
                 regressions.append(diff_item)
             elif delta is not None and delta > 0.001:
                 improvements.append(diff_item)
-            elif b_st != t_st and b_st == "PASS" and t_st in ("PARTIAL", "FAIL"):
+            elif t_rank < b_rank:
                 regressions.append(diff_item)
-            elif b_st != t_st and b_st in ("PARTIAL", "FAIL") and t_st == "PASS":
+            elif t_rank > b_rank:
                 improvements.append(diff_item)
             else:
                 unchanged.append(diff_item)
@@ -2668,6 +2671,7 @@ class AskWorkbenchDB:
             "score_delta_pct": score_delta_pct,
             "regressions": regressions,
             "improvements": improvements,
+            "unchanged": unchanged,
             "only_in_base": only_in_base,
             "only_in_target": only_in_target,
             "common_cases_count": common_cases_count,

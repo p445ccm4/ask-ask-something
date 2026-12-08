@@ -549,6 +549,7 @@ export interface EvalRunCompareResult {
   score_delta_pct: number;
   regressions: EvalRunCompareCaseDiff[];
   improvements: EvalRunCompareCaseDiff[];
+  unchanged?: EvalRunCompareCaseDiff[];
   only_in_base?: EvalRunCompareCaseDiff[];
   only_in_target?: EvalRunCompareCaseDiff[];
   unchanged_count: number;
