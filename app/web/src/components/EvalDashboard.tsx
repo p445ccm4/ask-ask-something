@@ -496,6 +496,10 @@ export function EvalDashboard({
   const [selectedCaseId, setSelectedCaseId] = useState<string>("");
   const [caseDetail, setCaseDetail] = useState<EvalCaseDetail | null>(null);
   const [selectedIterRun, setSelectedIterRun] = useState<number | null>(null);
+  const [iterStatusFilter, setIterStatusFilter] = useState<
+    "ALL" | "PASS" | "PARTIAL" | "FAIL"
+  >("ALL");
+  const [showAllPerRun, setShowAllPerRun] = useState(false);
   const [detailLoading, setDetailLoading] = useState(false);
   const [detailError, setDetailError] = useState<string | null>(null);
   const pendingJumpCaseIdRef = useRef<string | null>(null);
@@ -794,6 +798,7 @@ export function EvalDashboard({
 
   // Fetch full case detail (skip for client-side unsaved drafts)
   useEffect(() => {
+    setIterStatusFilter("ALL");
     if (!projectId || !resolvedSuiteId || !selectedCaseId || isDraftSelected) {
       setCaseDetail(null);
       setSelectedIterRun(null);
@@ -4865,68 +4870,213 @@ export function EvalDashboard({
             const canToggleNotes = totalNotesLen > 160;
             return (
               <div className="mt-2 space-y-1.5 border-t border-bea-border/70 pt-2">
-                {activeIterations.length > 1 && (
-                  <div>
-                    <div
-                      role="tablist"
-                      aria-label="Case iterations"
-                      className="tabs-list gap-1"
-                    >
-                      {activeIterations.map((it) => {
-                        const itStatus = (
-                          it.eval_review?.status || "PENDING"
-                        ).toUpperCase();
-                        const isLiveIter = Boolean(it.live_stage) && itStatus === "PENDING";
-                        const isCurrent =
-                          (activeIteration?.run_index ?? 1) === it.run_index;
-                        const iterBadge = isLiveIter
-                          ? it.live_stage === "running_turn"
-                            ? it.total_turns
-                              ? `T${it.current_turn || 1}/${it.total_turns}`
-                              : `T${it.current_turn || 1}`
-                            : it.live_stage === "judging"
-                            ? "Judging"
-                            : "Live"
-                          : null;
-                        return (
-                          <button
-                            key={it.run_index}
-                            type="button"
-                            role="tab"
-                            aria-selected={isCurrent}
-                            onClick={() => setSelectedIterRun(it.run_index)}
-                            title={`Run #${it.run_index}: ${isLiveIter ? iterBadge : itStatus}${
-                              !isLiveIter && typeof it.eval_review?.score === "number"
-                                ? ` (${it.eval_review.score})`
-                                : ""
-                            }`}
-                            className="tab-item px-2.5 py-1 font-mono text-xs"
-                          >
-                            <span
-                              className={`size-1.5 shrink-0 rounded-full ${
-                                isLiveIter
-                                  ? "animate-pulse bg-solar-orange"
-                                  : getStatusDotClass(itStatus)
-                              }`}
-                            />
-                            <span>R{it.run_index}</span>
-                            {iterBadge ? (
-                              <span className="text-[10px] font-semibold text-solar-orange">
-                                {iterBadge}
-                              </span>
-                            ) : (
-                              typeof it.eval_review?.score === "number" && (
-                                <span className="text-[11px] opacity-75">
-                                  {it.eval_review.score}
-                                </span>
-                              )
-                            )}
-                          </button>
+                {activeIterations.length > 1 &&
+                  (() => {
+                    const totalIters = activeIterations.length;
+                    const passIters = activeIterations.filter(
+                      (it) =>
+                        (it.eval_review?.status || "").toUpperCase() === "PASS"
+                    );
+                    const partialIters = activeIterations.filter(
+                      (it) =>
+                        (it.eval_review?.status || "").toUpperCase() ===
+                        "PARTIAL"
+                    );
+                    const failIters = activeIterations.filter(
+                      (it) =>
+                        (it.eval_review?.status || "").toUpperCase() === "FAIL"
+                    );
+                    const filteredIterations =
+                      iterStatusFilter === "ALL"
+                        ? activeIterations
+                        : activeIterations.filter(
+                            (it) =>
+                              (it.eval_review?.status || "").toUpperCase() ===
+                              iterStatusFilter
+                          );
+                    const visibleIterations =
+                      filteredIterations.length > 0
+                        ? filteredIterations
+                        : activeIterations;
+                    const applyIterFilter = (
+                      nextFilter: "ALL" | "PASS" | "PARTIAL" | "FAIL"
+                    ) => {
+                      setIterStatusFilter(nextFilter);
+                      if (nextFilter !== "ALL") {
+                        const firstMatch = activeIterations.find(
+                          (it) =>
+                            (it.eval_review?.status || "").toUpperCase() ===
+                            nextFilter
                         );
-                      })}
-                    </div>
-                  </div>
-                )}
+                        if (firstMatch) {
+                          setSelectedIterRun(firstMatch.run_index);
+                        }
+                      }
+                    };
+                    return (
+                      <div className="space-y-1.5">
+                        {totalIters > 12 && (
+                          <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                            <div className="flex flex-wrap items-center gap-1">
+                              <button
+                                type="button"
+                                onClick={() => applyIterFilter("ALL")}
+                                className={`btn btn-sm h-6 min-h-0 px-2 font-mono text-[10px] ${
+                                  iterStatusFilter === "ALL"
+                                    ? "btn-primary"
+                                    : "btn-secondary"
+                                }`}
+                              >
+                                All ({totalIters})
+                              </button>
+                              {passIters.length > 0 && (
+                                <button
+                                  type="button"
+                                  onClick={() => applyIterFilter("PASS")}
+                                  className={`btn btn-sm h-6 min-h-0 px-2 font-mono text-[10px] ${
+                                    iterStatusFilter === "PASS"
+                                      ? "btn-primary"
+                                      : "btn-secondary"
+                                  }`}
+                                >
+                                  PASS ({passIters.length} ·{" "}
+                                  {Math.round(
+                                    (passIters.length / totalIters) * 100
+                                  )}
+                                  %)
+                                </button>
+                              )}
+                              {partialIters.length > 0 && (
+                                <button
+                                  type="button"
+                                  onClick={() => applyIterFilter("PARTIAL")}
+                                  className={`btn btn-sm h-6 min-h-0 px-2 font-mono text-[10px] ${
+                                    iterStatusFilter === "PARTIAL"
+                                      ? "btn-primary"
+                                      : "btn-secondary"
+                                  }`}
+                                >
+                                  PARTIAL ({partialIters.length} ·{" "}
+                                  {Math.round(
+                                    (partialIters.length / totalIters) * 100
+                                  )}
+                                  %)
+                                </button>
+                              )}
+                              {failIters.length > 0 && (
+                                <button
+                                  type="button"
+                                  onClick={() => applyIterFilter("FAIL")}
+                                  className={`btn btn-sm h-6 min-h-0 px-2 font-mono text-[10px] ${
+                                    iterStatusFilter === "FAIL"
+                                      ? "btn-primary"
+                                      : "btn-secondary"
+                                  }`}
+                                >
+                                  FAIL ({failIters.length} ·{" "}
+                                  {Math.round(
+                                    (failIters.length / totalIters) * 100
+                                  )}
+                                  %)
+                                </button>
+                              )}
+                            </div>
+                            <label className="inline-flex items-center gap-1.5 font-mono text-[10px] text-bea-text-secondary">
+                              <span>Jump:</span>
+                              <select
+                                aria-label="Jump to iteration"
+                                value={activeIteration?.run_index ?? 1}
+                                onChange={(e) =>
+                                  setSelectedIterRun(Number(e.target.value))
+                                }
+                                className="input input-sm h-6 min-h-0 w-auto py-0 pr-6 pl-2 font-mono text-[11px]"
+                              >
+                                {activeIterations.map((it) => {
+                                  const st = (
+                                    it.eval_review?.status || "PENDING"
+                                  ).toUpperCase();
+                                  return (
+                                    <option
+                                      key={it.run_index}
+                                      value={it.run_index}
+                                    >
+                                      R{it.run_index} · {st}
+                                      {typeof it.eval_review?.score === "number"
+                                        ? ` (${it.eval_review.score})`
+                                        : ""}
+                                    </option>
+                                  );
+                                })}
+                              </select>
+                            </label>
+                          </div>
+                        )}
+                        <div
+                          role="tablist"
+                          aria-label="Case iterations"
+                          className="tabs-list max-w-full flex-nowrap gap-1 overflow-x-auto pb-1"
+                        >
+                          {visibleIterations.map((it) => {
+                            const itStatus = (
+                              it.eval_review?.status || "PENDING"
+                            ).toUpperCase();
+                            const isLiveIter =
+                              Boolean(it.live_stage) && itStatus === "PENDING";
+                            const isCurrent =
+                              (activeIteration?.run_index ?? 1) ===
+                              it.run_index;
+                            const iterBadge = isLiveIter
+                              ? it.live_stage === "running_turn"
+                                ? it.total_turns
+                                  ? `T${it.current_turn || 1}/${it.total_turns}`
+                                  : `T${it.current_turn || 1}`
+                                : it.live_stage === "judging"
+                                ? "Judging"
+                                : "Live"
+                              : null;
+                            return (
+                              <button
+                                key={it.run_index}
+                                type="button"
+                                role="tab"
+                                aria-selected={isCurrent}
+                                onClick={() => setSelectedIterRun(it.run_index)}
+                                title={`Run #${it.run_index}: ${
+                                  isLiveIter ? iterBadge : itStatus
+                                }${
+                                  !isLiveIter &&
+                                  typeof it.eval_review?.score === "number"
+                                    ? ` (${it.eval_review.score})`
+                                    : ""
+                                }`}
+                                className="tab-item shrink-0 px-2.5 py-1 font-mono text-xs"
+                              >
+                                <span
+                                  className={`size-1.5 shrink-0 rounded-full ${
+                                    isLiveIter
+                                      ? "animate-pulse bg-solar-orange"
+                                      : getStatusDotClass(itStatus)
+                                  }`}
+                                />
+                                <span>R{it.run_index}</span>
+                                {iterBadge ? (
+                                  <span className="text-[10px] font-semibold text-solar-orange">
+                                    {iterBadge}
+                                  </span>
+                                ) : (
+                                  typeof it.eval_review?.score === "number" && (
+                                    <span className="text-[11px] opacity-75">
+                                      {it.eval_review.score}
+                                    </span>
+                                  )
+                                )}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    );
+                  })()}
 
                 {(activeNotes || overallNotes) && (
                   <div className="flex items-start justify-between gap-2 text-xs leading-snug text-bea-text-primary">
@@ -5984,7 +6134,10 @@ export function EvalDashboard({
                         <span className="text-[11px] font-semibold text-bea-text-secondary">
                           Per Run:
                         </span>
-                        {summary.per_run.map((r) => (
+                        {(showAllPerRun
+                          ? summary.per_run
+                          : summary.per_run.slice(0, 20)
+                        ).map((r) => (
                           <span
                             key={r.run_index}
                             title={`Run #${r.run_index}: ${r.pass_count} PASS, ${r.partial_count} PARTIAL, ${r.fail_count} FAIL (${r.evaluated_cases} evaluated)`}
@@ -6004,6 +6157,17 @@ export function EvalDashboard({
                             </span>
                           </span>
                         ))}
+                        {summary.per_run.length > 20 && (
+                          <button
+                            type="button"
+                            onClick={() => setShowAllPerRun((prev) => !prev)}
+                            className="btn btn-sm btn-secondary h-6 min-h-0 px-2 font-mono text-[10px]"
+                          >
+                            {showAllPerRun
+                              ? "Collapse"
+                              : `+${summary.per_run.length - 20} more runs`}
+                          </button>
+                        )}
                       </div>
                     )}
                   </div>

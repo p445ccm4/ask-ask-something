@@ -2229,104 +2229,41 @@ class EvalService:
         req: EvalRunRequest,
     ) -> dict[str, Any]:
         proj = _as_project(project_or_ws)
-        job_id = f"eval_{uuid4().hex[:10]}"
-        clean_triggered_by = req.triggered_by.strip()
-        clean_source_job_id = (
-            req.source_job_id.strip()
-            if req.source_job_id and req.source_job_id.strip()
-            else None
+        effective_req = (
+            req
+            if req.triggered_by.strip()
+            else req.model_copy(update={"triggered_by": "AI Assistant"})
         )
+        job = await self.start_run_job(proj, effective_req)
+        if job._task is not None:
+            await job._task
 
-        def _prepare_and_create() -> tuple[EnvName, dict[str, Any], dict[str, Any], str]:
-            target_env, suite, runner_cfg, domain_rubric, cmd, git_sha = self._prepare_run(
-                proj, req, job_id=job_id
-            )
-            endpoint = str(runner_cfg.get("endpoint") or "")
-            self._db.create_run(
-                job_id=job_id,
-                project_id=proj.id,
-                env=target_env,
-                suite_id=suite["id"],
-                endpoint=endpoint,
-                command=cmd,
-                runs_requested=req.runs,
-                case_ids_filter=req.case_ids,
-                git_sha=git_sha,
-                triggered_by=clean_triggered_by,
-                config_snapshot=runner_cfg,
-                rubric_snapshot_md=domain_rubric,
-            )
-            return target_env, suite, runner_cfg, domain_rubric
-
-        target_env, suite, runner_cfg, domain_rubric = await asyncio.to_thread(
-            _prepare_and_create
-        )
-
-        lines: list[str] = []
-
-        def _collect_log(raw_msg: str) -> None:
-            for ln in raw_msg.splitlines() or [""]:
-                lines.append(ln)
-
-        rc = 0
-        try:
-            await eval_runner.run_eval_batch(
-                config=runner_cfg,
-                filter_id=req.case_ids.strip() or None,
-                limit=req.limit,
-                evaluate=not req.no_eval,
-                domain_rubric=domain_rubric,
-                target_turn=req.turn,
-                runs=req.runs,
-                db=self._db,
-                suite_id=suite["id"],
-                job_id=job_id,
-                source_job_id=clean_source_job_id,
-                fixtures_dir=self._fixtures_dir,
-                artifacts_dir=self._artifacts_dir,
-                log_callback=_collect_log,
-            )
-            status = "completed"
-        except Exception as exc:
-            rc = -1
-            status = "failed"
-            _collect_log(f"ERROR: {exc}")
-
-        if lines:
-            await asyncio.to_thread(
-                self._db.append_run_logs_batch,
-                job_id,
-                list(enumerate(lines, 1)),
-            )
-
-        def _finalize_and_query() -> tuple[dict[str, Any], dict[str, Any]]:
-            summary = self._finalize_run_sync(
-                job_id,
-                suite["id"],
-                status=status,
-                exit_code=rc,
+        def _query_final() -> tuple[dict[str, Any], dict[str, Any]]:
+            summary = job.latest_summary or self._db.compute_run_summary(
+                job.job_id, suite_id=job.suite_id
             )
             cases_page = self._db.query_cases(
-                suite["id"],
+                job.suite_id,
                 limit=200,
                 offset=0,
                 include_details=False,
-                job_id=job_id,
+                job_id=job.job_id,
             )
             return summary, cases_page
 
-        summary, cases_page = await asyncio.to_thread(_finalize_and_query)
+        summary, cases_page = await asyncio.to_thread(_query_final)
+        rc = job.exit_code if job.exit_code is not None else (0 if job.status == "completed" else -1)
         return {
             "project_id": proj.id,
-            "env": target_env,
-            "repo": target_env,
-            "suite_id": suite["id"],
-            "job_id": job_id,
-            "runs_requested": req.runs,
+            "env": job.env,
+            "repo": job.env,
+            "suite_id": job.suite_id,
+            "job_id": job.job_id,
+            "runs_requested": effective_req.runs,
             "exit_code": rc,
             "summary": summary,
             "cases": cases_page["cases"],
-            "logs_tail": "\n".join(lines[-60:]),
+            "logs_tail": "\n".join(job.lines[-60:]),
         }
 
 

@@ -40,6 +40,10 @@ import {
   stripEvalContextBlock,
 } from "@/lib/evalMentions";
 import {
+  extractSuiteSyncFromToolEvent,
+  shouldPollLiveEvalJobOnEvent,
+} from "@/lib/evalToolSync";
+import {
   deleteProjectById,
   saveProjectAndSyncSuites,
 } from "@/lib/projectConfigClient";
@@ -119,7 +123,7 @@ const askToolSummarizer: ToolSummarizer = (name, args) => {
     const caseId = typeof args?.case_id === "string" ? args.case_id.trim() : "";
     return {
       summary: caseId ? `${prefix}Case ${caseId}` : `${prefix}Case detail`,
-      consumedKeys: ["case_id", "env", "suite_id", "job_id"],
+      consumedKeys: ["case_id", "env", "suite_id", "job_id", "run_indices"],
     };
   }
   if (name === "run_eval_check") {
@@ -129,7 +133,7 @@ const askToolSummarizer: ToolSummarizer = (name, args) => {
     const prefixed = envTag ? `${envTag}: ${base}` : base;
     return {
       summary: runs && runs > 1 ? `${prefixed} (${runs}x)` : prefixed,
-      consumedKeys: ["case_ids", "runs", "env", "suite_id"],
+      consumedKeys: ["case_ids", "runs", "concurrency", "env", "suite_id"],
     };
   }
   if (name === "create_or_update_eval_suite") {
@@ -149,11 +153,29 @@ const askToolSummarizer: ToolSummarizer = (name, args) => {
       consumedKeys: ["env", "suite_id"],
     };
   }
-  if (name === "import_xlsx_suite") {
+  if (name === "inspect_xlsx_file") {
     const fn = typeof args?.xlsx_path === "string" ? args.xlsx_path.split("/").pop() : "";
     return {
-      summary: fn ? `${prefix}Import ${fn}` : `${prefix}Import .xlsx suite`,
-      consumedKeys: ["env", "xlsx_path"],
+      summary: fn ? `Inspect ${fn}` : "Inspect .xlsx workbook",
+      consumedKeys: ["xlsx_path", "sheet_name"],
+    };
+  }
+  if (name === "import_xlsx_suite") {
+    const srcName =
+      typeof args?.source_filename === "string" && args.source_filename.trim()
+        ? args.source_filename.trim()
+        : typeof args?.xlsx_path === "string"
+        ? args.xlsx_path.split("/").pop() || ""
+        : "";
+    return {
+      summary: srcName ? `${prefix}Import ${srcName}` : `${prefix}Import .xlsx suite`,
+      consumedKeys: ["env", "xlsx_path", "source_filename", "suite_name", "sheet_name"],
+    };
+  }
+  if (name === "export_xlsx_suite") {
+    return {
+      summary: `${prefix}Export .xlsx results`,
+      consumedKeys: ["env", "suite_id", "job_id"],
     };
   }
   if (name === "get_git_diff") {
@@ -420,11 +442,57 @@ export function ProjectWorkbenchView({
     void loadAllGitDiffs(activeProject);
   }, [activeProject, loadAllGitDiffs]);
 
+  const pollForAiStartedJob = useCallback(() => {
+    const currProjId = activeProjectIdRef.current;
+    if (!currProjId) return;
+    const targetEnv = activeEnvRef.current;
+    const checkOnce = async () => {
+      try {
+        const params = new URLSearchParams({ env: targetEnv });
+        if (activeSuiteIdRef.current) {
+          params.set("suite_id", activeSuiteIdRef.current);
+        }
+        const res = await fetch(
+          apiUrl(
+            `/api/projects/${encodeURIComponent(
+              currProjId
+            )}/eval/overview?${params.toString()}`
+          )
+        );
+        if (!res.ok) return;
+        const data = (await res.json()) as EvalOverview;
+        const liveJob = (data.active_jobs || []).find(
+          (j) => j.status === "running"
+        );
+        if (liveJob && liveJob.job_id !== streamingJobIdRef.current) {
+          pendingNavJobIdRef.current = liveJob.job_id;
+          setOverview(data);
+          if (liveJob.suite_id) {
+            setOverviewSuiteId(liveJob.suite_id);
+          }
+          evalRunStore.seedFromMeta(liveJob);
+          router.replace(
+            getProjectHref(currProjId, {
+              env: targetEnv,
+              suiteId: liveJob.suite_id || activeSuiteIdRef.current || undefined,
+              jobId: liveJob.job_id,
+            }),
+            { scroll: false }
+          );
+        }
+      } catch {
+        // ignore transient polling errors
+      }
+    };
+    window.setTimeout(() => void checkOnce(), 450);
+    window.setTimeout(() => void checkOnce(), 1500);
+  }, [evalRunStore, router]);
+
   const wb = useAgentWorkbench({
     workspaceId: activeProjectId,
     workspaceName: activeProject?.name,
     apiBase: WORKBENCH_API_BASE,
-    initialMode: "read_only",
+    initialMode: "ask_before_fix",
     isChatVisible: widgetOpen,
     onEvent: (ev) => {
       if (ev.type === "git_diff_updated") {
@@ -444,6 +512,29 @@ export function ProjectWorkbenchView({
           }
         }
         if (currProjId || evProjId) void reloadProjects();
+      }
+
+      if (shouldPollLiveEvalJobOnEvent(ev)) {
+        pollForAiStartedJob();
+      }
+
+      const sync = extractSuiteSyncFromToolEvent(ev);
+      if (sync) {
+        const currProjId = activeProjectIdRef.current;
+        if (currProjId) {
+          const nextEnv = sync.env || activeEnvRef.current;
+          const nextSuiteId = sync.suiteId || activeSuiteIdRef.current;
+          const nextJobId = sync.jobId || "";
+          router.replace(
+            getProjectHref(currProjId, {
+              env: nextEnv,
+              suiteId: nextSuiteId || undefined,
+              jobId: nextJobId || undefined,
+            }),
+            { scroll: false }
+          );
+          void loadOverview(currProjId, nextEnv, nextSuiteId, nextJobId);
+        }
       }
     },
     onTurnDone: () => {

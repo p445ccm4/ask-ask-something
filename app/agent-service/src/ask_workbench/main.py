@@ -1189,7 +1189,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
-        dl_name = f"{suite_id}_{job_id}_eval_updated.xlsx" if job_id else f"{suite_id}_eval_updated.xlsx"
+        suite_meta = db.get_suite(suite_id)
+        src_xlsx = str(suite_meta.get("source_xlsx_name") or "").strip()
+        base_stem = Path(src_xlsx).stem if src_xlsx else suite_id
+        dl_name = f"{base_stem}_{job_id}_eval_updated.xlsx" if job_id else f"{base_stem}_eval_updated.xlsx"
         return FileResponse(
             path=xlsx_path,
             filename=dl_name,

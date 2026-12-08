@@ -34,11 +34,16 @@ const MarkdownContent = React.lazy(() =>
   }))
 );
 
-type DiffCategory = "regressions" | "improvements" | "subset";
+type DiffCategory = "regressions" | "improvements" | "unchanged" | "subset";
 
 interface CompareCaseEntry {
   diff: EvalRunCompareCaseDiff;
-  category: "regression" | "improvement" | "only_base" | "only_target";
+  category:
+    | "regression"
+    | "improvement"
+    | "unchanged"
+    | "only_base"
+    | "only_target";
 }
 
 export interface CompareRunsPanelProps {
@@ -98,17 +103,25 @@ function RunStabilityDots({
   label: string;
 }) {
   if (!statuses || statuses.length <= 1) return null;
+  const maxDots = 24;
+  const visible = statuses.slice(0, maxDots);
+  const overflow = statuses.length - visible.length;
   return (
     <span
-      title={`${label}: ${statuses.join(", ")}`}
-      className="inline-flex items-center gap-0.5"
+      title={`${label} (${statuses.length}x): ${statuses.join(", ")}`}
+      className="inline-flex flex-wrap items-center gap-0.5"
     >
-      {statuses.map((st, idx) => (
+      {visible.map((st, idx) => (
         <span
           key={idx}
           className={`size-1.5 shrink-0 rounded-full ${getStatusDotClass(st)}`}
         />
       ))}
+      {overflow > 0 && (
+        <span className="ml-0.5 rounded bg-bea-surface-subtle px-1 text-[9px] font-semibold text-bea-text-secondary">
+          +{overflow}
+        </span>
+      )}
     </span>
   );
 }
@@ -261,6 +274,7 @@ export function CompareRunsPanel({
     }
     const regs = compareResult.regressions || [];
     const imps = compareResult.improvements || [];
+    const unch = compareResult.unchanged || [];
     const subsetCount =
       (compareResult.only_in_base?.length || 0) +
       (compareResult.only_in_target?.length || 0);
@@ -272,6 +286,8 @@ export function CompareRunsPanel({
       nextCat = "improvements";
     } else if (subsetCount > 0) {
       nextCat = "subset";
+    } else if (unch.length > 0) {
+      nextCat = "unchanged";
     }
     setCategory(nextCat);
 
@@ -280,6 +296,8 @@ export function CompareRunsPanel({
         ? regs[0]?.case_id
         : nextCat === "improvements"
         ? imps[0]?.case_id
+        : nextCat === "unchanged"
+        ? unch[0]?.case_id
         : compareResult.only_in_target?.[0]?.case_id ||
           compareResult.only_in_base?.[0]?.case_id ||
           "";
@@ -299,6 +317,11 @@ export function CompareRunsPanel({
       raw = (compareResult.improvements || []).map((diff) => ({
         diff,
         category: "improvement",
+      }));
+    } else if (category === "unchanged") {
+      raw = (compareResult.unchanged || []).map((diff) => ({
+        diff,
+        category: "unchanged",
       }));
     } else {
       raw = [
@@ -665,7 +688,15 @@ export function CompareRunsPanel({
                       </div>
                     </div>
 
-                    <div className="rounded-lg border border-bea-border bg-bea-surface-subtle px-3 py-2">
+                    <button
+                      type="button"
+                      onClick={() => setCategory("regressions")}
+                      className={`cursor-pointer rounded-lg border px-3 py-2 text-left transition ${
+                        category === "regressions"
+                          ? "border-solar-red/60 bg-bea-card shadow-2xs"
+                          : "border-bea-border bg-bea-surface-subtle hover:border-bea-border-strong"
+                      }`}
+                    >
                       <div className="text-[10px] font-semibold text-bea-text-secondary uppercase">
                         Got Worse
                       </div>
@@ -675,9 +706,17 @@ export function CompareRunsPanel({
                       <div className="text-[10px] text-bea-text-secondary">
                         passed before, worse now
                       </div>
-                    </div>
+                    </button>
 
-                    <div className="rounded-lg border border-bea-border bg-bea-surface-subtle px-3 py-2">
+                    <button
+                      type="button"
+                      onClick={() => setCategory("improvements")}
+                      className={`cursor-pointer rounded-lg border px-3 py-2 text-left transition ${
+                        category === "improvements"
+                          ? "border-bea-teal/60 bg-bea-card shadow-2xs"
+                          : "border-bea-border bg-bea-surface-subtle hover:border-bea-border-strong"
+                      }`}
+                    >
                       <div className="text-[10px] font-semibold text-bea-text-secondary uppercase">
                         Got Better
                       </div>
@@ -687,9 +726,17 @@ export function CompareRunsPanel({
                       <div className="text-[10px] text-bea-text-secondary">
                         worse before, better now
                       </div>
-                    </div>
+                    </button>
 
-                    <div className="rounded-lg border border-bea-border bg-bea-surface-subtle px-3 py-2">
+                    <button
+                      type="button"
+                      onClick={() => setCategory("unchanged")}
+                      className={`cursor-pointer rounded-lg border px-3 py-2 text-left transition ${
+                        category === "unchanged"
+                          ? "border-bea-border-strong bg-bea-card shadow-2xs"
+                          : "border-bea-border bg-bea-surface-subtle hover:border-bea-border-strong"
+                      }`}
+                    >
                       <div className="text-[10px] font-semibold text-bea-text-secondary uppercase">
                         Same Result
                       </div>
@@ -701,7 +748,7 @@ export function CompareRunsPanel({
                           ? `of ${compareResult.common_cases_count} tested in both`
                           : "same as before"}
                       </div>
-                    </div>
+                    </button>
                   </div>
                 );
               })()}
@@ -735,6 +782,17 @@ export function CompareRunsPanel({
                       }`}
                     >
                       <span>Got Better ({compareResult.improvements.length})</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setCategory("unchanged")}
+                      className={`btn btn-sm h-7 min-h-0 px-2.5 text-[11px] ${
+                        category === "unchanged"
+                          ? "btn-primary"
+                          : "btn-secondary"
+                      }`}
+                    >
+                      <span>Same Result ({compareResult.unchanged_count})</span>
                     </button>
                     {subsetTotal > 0 && (
                       <button
@@ -813,6 +871,8 @@ export function CompareRunsPanel({
                         ? "No tests got worse between these two runs."
                         : category === "improvements"
                         ? "No tests got better between these two runs."
+                        : category === "unchanged"
+                        ? "No unchanged test cases match your filter."
                         : "No unshared test cases between these runs."}
                     </div>
                   ) : (
@@ -864,7 +924,9 @@ export function CompareRunsPanel({
                                     className={
                                       itemCat === "regression"
                                         ? "text-solar-red"
-                                        : "text-bea-teal"
+                                        : itemCat === "improvement"
+                                        ? "text-bea-teal"
+                                        : "text-bea-text-strong"
                                     }
                                   >
                                     {diff.target_status}
