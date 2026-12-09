@@ -135,6 +135,8 @@ def test_ask_dev_sh_launches_python_m_uvicorn_and_next_without_wrappers(tmp_path
         "--reload",
         "--reload-dir",
         "src",
+        "--reload-dir",
+        str(app / "vendor" / "antigravity-workbench" / "backend" / "src"),
     ]
     assert py_calls[0]["UV_PYTHON_INSTALL_DIR"] == ""
     assert str(app / "agent-service" / "src") in py_calls[0]["PYTHONPATH"]

@@ -167,7 +167,8 @@ echo "[AskAsk* Workbench] Starting FastAPI + Antigravity service on http://127.0
     --host 127.0.0.1 \
     --port "$AGENT_PORT" \
     --reload \
-    --reload-dir src
+    --reload-dir src \
+    --reload-dir "$APP_DIR/vendor/antigravity-workbench/backend/src"
 ) &
 AGENT_PID=$!
 
