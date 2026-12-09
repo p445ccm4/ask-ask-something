@@ -108,7 +108,7 @@ export function HeaderBar({
       {/* Left: Brand + Route-Specific Controls */}
       <div className="flex flex-wrap items-center gap-3">
         {/* Brand lockup (links to Home Project Picker) */}
-        <div className="flex items-center gap-2.5">
+        <div className="flex min-w-0 items-center gap-2.5">
           <Link
             href={getHomePickerHref()}
             target={currentRoute === "project" ? "_blank" : undefined}
@@ -120,7 +120,7 @@ export function HeaderBar({
                 ? "Browse all projects in a new tab"
                 : "Browse all projects"
             }
-            className="white-on-solar flex size-8 shrink-0 items-center justify-center rounded-lg text-xs font-extrabold tracking-tight shadow-xs transition hover:opacity-95"
+            className="white-on-solar flex size-9 shrink-0 items-center justify-center rounded-lg text-xs font-extrabold tracking-tight shadow-xs transition hover:opacity-95"
           >
             <span className="leading-none">A</span>
             <Sparkles
@@ -128,41 +128,36 @@ export function HeaderBar({
               aria-hidden="true"
             />
           </Link>
-          <div className="leading-tight">
-            <div className="flex flex-wrap items-center gap-2">
-              <Link
-                href={getHomePickerHref()}
-                target={currentRoute === "project" ? "_blank" : undefined}
-                rel={currentRoute === "project" ? "noopener noreferrer" : undefined}
-                title={
-                  currentRoute === "project"
-                    ? "Browse all projects in a new tab"
-                    : "Browse all projects"
-                }
-                className="solar-on-white block rounded-sm text-sm font-extrabold tracking-tight focus:outline-none focus-visible:ring-2 focus-visible:ring-solar-red"
+          <div className="flex min-w-0 flex-col items-start gap-0.5">
+            <Link
+              href={getHomePickerHref()}
+              target={currentRoute === "project" ? "_blank" : undefined}
+              rel={currentRoute === "project" ? "noopener noreferrer" : undefined}
+              title={
+                currentRoute === "project"
+                  ? "Browse all projects in a new tab"
+                  : "Browse all projects"
+              }
+              className="solar-on-white max-w-full truncate rounded-sm text-sm leading-tight font-extrabold tracking-tight focus:outline-none focus-visible:ring-2 focus-visible:ring-solar-red"
+            >
+              AskAsk* Workbench
+            </Link>
+            {versionBadge && (
+              <span
+                title={versionBadge.tooltip}
+                className={`tag py-0.5 font-mono text-[11px] leading-none tabular-nums select-none ${
+                  versionBadge.mismatch ? "tag-warning" : "tag-neutral"
+                }`}
               >
-                AskAsk* Workbench
-              </Link>
-              {versionBadge && (
-                <span
-                  title={versionBadge.tooltip}
-                  className={`ag-tag font-mono tabular-nums ${
-                    versionBadge.mismatch ? "ag-tag-warning" : "ag-tag-neutral"
-                  }`}
-                >
-                  {versionBadge.mismatch && (
-                    <AlertTriangle
-                      className="size-3.5 shrink-0"
-                      aria-hidden="true"
-                    />
-                  )}
-                  <span>{versionBadge.label}</span>
-                </span>
-              )}
-            </div>
-            <div className="text-[11px] font-medium text-bea-text-secondary">
-              Multi-Env Eval &amp; Maintainer
-            </div>
+                {versionBadge.mismatch && (
+                  <AlertTriangle
+                    className="size-3.5 shrink-0"
+                    aria-hidden="true"
+                  />
+                )}
+                <span>{versionBadge.label}</span>
+              </span>
+            )}
           </div>
         </div>
 
