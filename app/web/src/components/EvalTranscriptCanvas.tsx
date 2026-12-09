@@ -36,6 +36,8 @@ export interface EvalTranscriptCanvasProps {
   renderLeftMargin: (msg: ChatMessage, idx: number) => React.ReactNode;
   renderHeaderStart?: (msg: ChatMessage, idx: number) => React.ReactNode;
   renderHeaderActions?: (msg: ChatMessage, idx: number) => React.ReactNode;
+  renderUserBody?: (msg: ChatMessage, idx: number) => React.ReactNode | undefined;
+  renderAssistantEmpty?: (msg: ChatMessage, idx: number) => React.ReactNode;
   renderFooter?: (msg: ChatMessage, idx: number) => React.ReactNode;
   getAssistantBubbleClassName?: (msg: ChatMessage, idx: number) => string;
   renderEmptyState?: () => React.ReactNode;
@@ -88,6 +90,8 @@ const TranscriptTurnRow = React.memo(function TranscriptTurnRow({
   leftMarginNode,
   headerStartNode,
   headerActionsNode,
+  userBodyNode,
+  assistantEmptyNode,
   footerNode,
   assistantBubbleClassName,
 }: {
@@ -97,6 +101,8 @@ const TranscriptTurnRow = React.memo(function TranscriptTurnRow({
   leftMarginNode: React.ReactNode;
   headerStartNode: React.ReactNode;
   headerActionsNode: React.ReactNode;
+  userBodyNode?: React.ReactNode;
+  assistantEmptyNode?: React.ReactNode;
   footerNode: React.ReactNode;
   assistantBubbleClassName: string;
 }) {
@@ -117,7 +123,7 @@ const TranscriptTurnRow = React.memo(function TranscriptTurnRow({
         {/* Right Main Conversation Canvas */}
         <div className="min-w-0 bg-bea-card px-4 pt-3.5 pb-1.5 sm:px-5">
           <div className="flex justify-end">
-            <div className="group/user ag-white-on-solar w-full max-w-[min(86%,46rem)] rounded-2xl px-4 py-2.5 text-sm leading-relaxed shadow-xs">
+            <div className="group/msg ag-white-on-solar w-full max-w-[min(86%,46rem)] rounded-2xl px-4 py-2.5 text-sm leading-relaxed shadow-xs">
               {(headerStartNode || headerActionsNode) && (
                 <div className="mb-1 flex items-center justify-between gap-3 border-b border-white/20 pb-1 text-xs font-semibold text-white">
                   <div className="flex items-center gap-1.5">
@@ -129,13 +135,17 @@ const TranscriptTurnRow = React.memo(function TranscriptTurnRow({
                 </div>
               )}
 
-              {msg.content && (
-                <div className="whitespace-pre-wrap break-words">
-                  <LinkifiedText
-                    text={msg.content}
-                    linkClassName="underline decoration-white/80 underline-offset-2 hover:decoration-white break-all"
-                  />
-                </div>
+              {userBodyNode !== undefined ? (
+                userBodyNode
+              ) : (
+                msg.content && (
+                  <div className="whitespace-pre-wrap break-words">
+                    <LinkifiedText
+                      text={msg.content}
+                      linkClassName="underline decoration-white/80 underline-offset-2 hover:decoration-white break-all"
+                    />
+                  </div>
+                )
               )}
 
               {footerNode}
@@ -151,6 +161,9 @@ const TranscriptTurnRow = React.memo(function TranscriptTurnRow({
   const hasTextContent =
     renderBlocks.some((b) => b.type === "text" && b.text.length > 0) ||
     Boolean(msg.content);
+  const hasToolContent = renderBlocks.some(
+    (b) => b.type === "tools" && b.events.length > 0
+  );
 
   return (
     <div data-msg-idx={idx} className={rowGridClass}>
@@ -255,6 +268,8 @@ const TranscriptTurnRow = React.memo(function TranscriptTurnRow({
             </div>
           )}
 
+          {!hasTextContent && !hasToolContent && !msg.streaming && !msg.error && assistantEmptyNode}
+
           {footerNode}
         </div>
       </div>
@@ -271,6 +286,8 @@ export function EvalTranscriptCanvas({
   renderLeftMargin,
   renderHeaderStart,
   renderHeaderActions,
+  renderUserBody,
+  renderAssistantEmpty,
   renderFooter,
   getAssistantBubbleClassName,
   renderEmptyState,
@@ -351,6 +368,16 @@ export function EvalTranscriptCanvas({
               }
               headerActionsNode={
                 renderHeaderActions ? renderHeaderActions(msg, idx) : null
+              }
+              userBodyNode={
+                msg.role === "user" && renderUserBody
+                  ? renderUserBody(msg, idx)
+                  : undefined
+              }
+              assistantEmptyNode={
+                msg.role === "assistant" && renderAssistantEmpty
+                  ? renderAssistantEmpty(msg, idx)
+                  : undefined
               }
               footerNode={renderFooter ? renderFooter(msg, idx) : null}
               assistantBubbleClassName={

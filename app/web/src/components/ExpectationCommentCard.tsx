@@ -157,6 +157,16 @@ export const ExpectationCommentCard = React.memo(function ExpectationCommentCard
                   onChangeExpectation(originalExpectation);
                 }
                 setEditing(false);
+              } else if (
+                e.key === "Enter" &&
+                (e.metaKey || e.ctrlKey) &&
+                onSaveExpectation &&
+                !saving &&
+                !isMissing &&
+                isDirty
+              ) {
+                e.preventDefault();
+                void onSaveExpectation();
               }
             }}
             placeholder={placeholder}

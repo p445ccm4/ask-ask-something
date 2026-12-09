@@ -1318,6 +1318,29 @@ class AskWorkbenchDB:
                 first_q = turns[0]["question"] if turns else ""
                 tags = item.get("tags") if isinstance(item.get("tags"), list) else []
                 sort_order = int(item["sort_order"]) if isinstance(item.get("sort_order"), int) else (next_order + idx)
+
+                first_changed_turn: int | None = None
+                if not replace_all:
+                    prev_case_row = conn.execute(
+                        "SELECT turns_json FROM eval_cases WHERE suite_id = ? AND case_id = ?",
+                        (suite_id, cid),
+                    ).fetchone()
+                    if prev_case_row:
+                        old_turns = self._safe_json_list(prev_case_row["turns_json"])
+                        common = min(len(old_turns), len(turns))
+                        for t_idx in range(1, common + 1):
+                            ot = old_turns[t_idx - 1]
+                            nt = turns[t_idx - 1]
+                            old_q = str(ot.get("question") or "").strip() if isinstance(ot, dict) else ""
+                            new_q = str(nt.get("question") or "").strip()
+                            old_atts = (ot.get("attachments") or []) if isinstance(ot, dict) else []
+                            new_atts = nt.get("attachments") or []
+                            if old_q != new_q or old_atts != new_atts:
+                                first_changed_turn = t_idx
+                                break
+                        if first_changed_turn is None and len(turns) != len(old_turns):
+                            first_changed_turn = common + 1
+
                 conn.execute(
                     """
                     INSERT INTO eval_cases(
@@ -1342,6 +1365,59 @@ class AskWorkbenchDB:
                         now,
                     ),
                 )
+
+                if first_changed_turn is not None:
+                    if first_changed_turn <= 1:
+                        conn.execute(
+                            "DELETE FROM eval_latest_results WHERE suite_id = ? AND case_id = ?",
+                            (suite_id, cid),
+                        )
+                    else:
+                        latest_row = conn.execute(
+                            "SELECT result_json FROM eval_latest_results WHERE suite_id = ? AND case_id = ?",
+                            (suite_id, cid),
+                        ).fetchone()
+                        if latest_row:
+                            res_obj = self._safe_json_obj(latest_row["result_json"])
+                            kept_turns = [
+                                tr
+                                for tr in (res_obj.get("turns") or [])
+                                if isinstance(tr, dict)
+                                and isinstance(tr.get("turn"), int)
+                                and 1 <= int(tr["turn"]) < first_changed_turn
+                            ]
+                            if not kept_turns:
+                                conn.execute(
+                                    "DELETE FROM eval_latest_results WHERE suite_id = ? AND case_id = ?",
+                                    (suite_id, cid),
+                                )
+                            else:
+                                updated_res = dict(res_obj)
+                                updated_res["turns"] = kept_turns
+                                updated_res["eval_review"] = {
+                                    "status": "PENDING",
+                                    "score": 0.0,
+                                    "notes": "",
+                                }
+                                conn.execute(
+                                    """
+                                    UPDATE eval_latest_results
+                                    SET job_id = NULL,
+                                        status = 'PENDING',
+                                        score = 0.0,
+                                        notes = '',
+                                        result_json = ?,
+                                        updated_at = ?
+                                    WHERE suite_id = ? AND case_id = ?
+                                    """,
+                                    (
+                                        json.dumps(updated_res, ensure_ascii=False),
+                                        now,
+                                        suite_id,
+                                        cid,
+                                    ),
+                                )
+
                 count += 1
             conn.execute("UPDATE eval_suites SET updated_at = ? WHERE id = ?", (now, suite_id))
             return count
@@ -1650,7 +1726,7 @@ class AskWorkbenchDB:
                     "turn_count": int(row["turn_count"]),
                     "tags": self._safe_json_list(row["tags_json"]),
                     "status": st,
-                    "score": float(row["score"]) if row["score"] is not None else None,
+                    "score": float(row["score"]) if (row["score"] is not None and st in _EVALUATED_STATUSES) else None,
                     "notes": row["notes"] or "",
                     "updated_at": row["updated_at"],
                     "case_updated_at": row["case_updated_at"],

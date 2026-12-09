@@ -66,6 +66,7 @@ import { LiveRunBanner } from "@/components/LiveRunBanner";
 import { RunResultsDetail } from "@/components/RunResultsDetail";
 import { SuiteSwitcher } from "@/components/SuiteSwitcher";
 import { TargetAgentComposer } from "@/components/TargetAgentComposer";
+import { LinkifiedText } from "@ag-workbench/components/LinkifiedText";
 import { apiUrl } from "@/lib/basePath";
 import {
   buildCaseExportJson,
@@ -475,6 +476,12 @@ export function EvalDashboard({
   const [editingPromptText, setEditingPromptText] = useState("");
   const [savingPrompt, setSavingPrompt] = useState(false);
   const [promptError, setPromptError] = useState<string | null>(null);
+  const [pendingPromptConfirm, setPendingPromptConfirm] = useState<{
+    caseId: string;
+    turnNumber: number;
+    nextQuestion: string;
+    canReplayTurn: boolean;
+  } | null>(null);
 
   // Save/Promote modal for promoting an unsaved draft or saving a saved case variation to SQLite
   const [promoteModalOpen, setPromoteModalOpen] = useState(false);
@@ -682,6 +689,7 @@ export function EvalDashboard({
     setEditingDraftTags(false);
     setEditingPromptKey(null);
     setPromptError(null);
+    setPendingPromptConfirm(null);
   }, [projectId, activeEnv, resolvedSuiteId]);
 
   // Abort all in-flight draft & follow-up streams on unmount
@@ -708,6 +716,7 @@ export function EvalDashboard({
     setEditingPromptKey(null);
     setEditingPromptText("");
     setPromptError(null);
+    setPendingPromptConfirm(null);
     setSelectedIterRun(null);
   }, [selectedCaseId]);
 
@@ -1272,7 +1281,13 @@ export function EvalDashboard({
 
   const handleSaveCaseTurnExpectation = useCallback(
     async (turnNum: number) => {
-      if (!projectId || !resolvedSuiteId || !displayCaseDetail || selectedJobId) {
+      if (
+        !projectId ||
+        !resolvedSuiteId ||
+        !displayCaseDetail ||
+        selectedJobId ||
+        isViewingLiveRun
+      ) {
         return;
       }
       const baseTurns = displayCaseDetail.turns || [];
@@ -1329,13 +1344,20 @@ export function EvalDashboard({
       resolvedSuiteId,
       displayCaseDetail,
       selectedJobId,
+      isViewingLiveRun,
       caseDraftExpectations,
       patchActiveCase,
     ]
   );
 
   const handleSaveCaseTags = useCallback(async () => {
-    if (!projectId || !resolvedSuiteId || !displayCaseDetail || selectedJobId) {
+    if (
+      !projectId ||
+      !resolvedSuiteId ||
+      !displayCaseDetail ||
+      selectedJobId ||
+      isViewingLiveRun
+    ) {
       return;
     }
     const tags = caseTagsInput
@@ -1356,21 +1378,40 @@ export function EvalDashboard({
     resolvedSuiteId,
     displayCaseDetail,
     selectedJobId,
+    isViewingLiveRun,
     caseTagsInput,
     patchActiveCase,
   ]);
 
   const handleSaveCaseTurnPrompt = useCallback(
-    async (turnNum: number) => {
-      if (!projectId || !resolvedSuiteId || !displayCaseDetail || selectedJobId) {
+    async (
+      turnNum: number,
+      options?: { nextQuestion?: string; triggerRun?: boolean; canReplayTurn?: boolean }
+    ) => {
+      if (
+        !projectId ||
+        !resolvedSuiteId ||
+        !displayCaseDetail ||
+        selectedJobId ||
+        isViewingLiveRun
+      ) {
         return;
       }
-      const trimmed = editingPromptText.trim();
+      const trimmed = (options?.nextQuestion ?? editingPromptText).trim();
       if (!trimmed) {
         setPromptError("Prompt cannot be empty.");
         return;
       }
       const baseTurns = displayCaseDetail.turns || [];
+      const currentQuestion = (
+        baseTurns.find((t) => t.turn === turnNum)?.question || ""
+      ).trim();
+      if (trimmed === currentQuestion) {
+        setPendingPromptConfirm(null);
+        setEditingPromptKey(null);
+        setPromptError(null);
+        return;
+      }
       const updatedTurns = baseTurns.map((t) => ({
         turn: t.turn,
         question: t.turn === turnNum ? trimmed : t.question,
@@ -1382,10 +1423,23 @@ export function EvalDashboard({
       setSavingPrompt(true);
       setPromptError(null);
       try {
-        await patchActiveCase(displayCaseDetail.id, { turns: updatedTurns });
+        const targetCaseId = displayCaseDetail.id;
+        await patchActiveCase(targetCaseId, { turns: updatedTurns });
+        setCaseDraftExpectations({});
+        setSelectedIterRun(null);
         setEditingPromptKey(null);
+        setPendingPromptConfirm(null);
+        if (options?.triggerRun && overview?.has_config) {
+          onStartRun({
+            suite_id: resolvedSuiteId,
+            case_ids: targetCaseId,
+            ...(options.canReplayTurn ? { turn: turnNum } : {}),
+            triggered_by: actorName.trim() || undefined,
+          });
+        }
       } catch (err) {
         setPromptError(err instanceof Error ? err.message : String(err));
+        setPendingPromptConfirm(null);
       } finally {
         setSavingPrompt(false);
       }
@@ -1395,15 +1449,90 @@ export function EvalDashboard({
       resolvedSuiteId,
       displayCaseDetail,
       selectedJobId,
+      isViewingLiveRun,
       editingPromptText,
       caseDraftExpectations,
       patchActiveCase,
+      overview?.has_config,
+      onStartRun,
+      actorName,
+    ]
+  );
+
+  const handleRequestSaveCaseTurnPrompt = useCallback(
+    (turnNum: number) => {
+      if (
+        !projectId ||
+        !resolvedSuiteId ||
+        !displayCaseDetail ||
+        selectedJobId ||
+        isViewingLiveRun
+      ) {
+        return;
+      }
+      const trimmed = editingPromptText.trim();
+      if (!trimmed) {
+        setPromptError("Prompt cannot be empty.");
+        return;
+      }
+      const baseTurns = displayCaseDetail.turns || [];
+      const currentQuestion = (
+        baseTurns.find((t) => t.turn === turnNum)?.question || ""
+      ).trim();
+      if (trimmed === currentQuestion) {
+        setEditingPromptKey(null);
+        setPromptError(null);
+        return;
+      }
+      const hasAffectedResponses = baseTurns.some(
+        (t) =>
+          t.turn >= turnNum &&
+          Boolean(
+            t.raw_response?.text ||
+              t.raw_response?.error ||
+              (t.raw_response?.tool_events &&
+                t.raw_response.tool_events.length > 0) ||
+              (t.eval_review?.status &&
+                ["PASS", "PARTIAL", "FAIL"].includes(
+                  t.eval_review.status.toUpperCase()
+                ))
+          )
+      );
+      if (!hasAffectedResponses) {
+        void handleSaveCaseTurnPrompt(turnNum, { nextQuestion: trimmed });
+        return;
+      }
+      const canReplayTurn =
+        turnNum > 1 &&
+        turnNum === baseTurns.length &&
+        Boolean(baseTurns[turnNum - 2]?.raw_response);
+      setPendingPromptConfirm({
+        caseId: displayCaseDetail.id,
+        turnNumber: turnNum,
+        nextQuestion: trimmed,
+        canReplayTurn,
+      });
+    },
+    [
+      projectId,
+      resolvedSuiteId,
+      displayCaseDetail,
+      selectedJobId,
+      isViewingLiveRun,
+      editingPromptText,
+      handleSaveCaseTurnPrompt,
     ]
   );
 
   const handleDeleteCaseTurn = useCallback(
     async (turnNum: number) => {
-      if (!projectId || !resolvedSuiteId || !displayCaseDetail || selectedJobId) {
+      if (
+        !projectId ||
+        !resolvedSuiteId ||
+        !displayCaseDetail ||
+        selectedJobId ||
+        isViewingLiveRun
+      ) {
         return;
       }
       const baseTurns = displayCaseDetail.turns || [];
@@ -1423,6 +1552,7 @@ export function EvalDashboard({
       try {
         await patchActiveCase(displayCaseDetail.id, { turns: remainingTurns });
         setCaseDraftExpectations({});
+        setSelectedIterRun(null);
         setEditingPromptKey(null);
       } catch (err) {
         setPromptError(err instanceof Error ? err.message : String(err));
@@ -1435,6 +1565,7 @@ export function EvalDashboard({
       resolvedSuiteId,
       displayCaseDetail,
       selectedJobId,
+      isViewingLiveRun,
       caseDraftExpectations,
       patchActiveCase,
     ]
@@ -1931,71 +2062,124 @@ export function EvalDashboard({
   );
 
   const renderInlinePromptEditor = useCallback(
-    (onSave: () => void | Promise<void>) => (
-      <div
-        onClick={(e) => e.stopPropagation()}
-        className="mt-2.5 space-y-2 rounded-lg border border-white/30 bg-bea-card p-2.5 text-bea-text-strong shadow-xs"
-      >
-        <textarea
-          rows={3}
-          autoFocus
-          value={editingPromptText}
-          disabled={savingPrompt}
-          onChange={(e) => {
-            setEditingPromptText(e.target.value);
-            if (promptError) setPromptError(null);
-          }}
-          onKeyDown={(e) => {
-            if (e.key === "Escape") {
-              e.preventDefault();
-              setEditingPromptKey(null);
-              setPromptError(null);
-            } else if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
-              e.preventDefault();
-              void onSave();
-            }
-          }}
-          placeholder="Edit user prompt..."
-          className="textarea w-full px-2.5 py-1.5 text-xs leading-relaxed"
-        />
-        {promptError && (
-          <div className="text-[11px] font-medium text-solar-red">
-            {promptError}
-          </div>
-        )}
-        <div className="flex items-center justify-end gap-1.5">
-          <button
-            type="button"
+    (originalText: string, onSave: () => void | Promise<void>) => {
+      const trimmedDraft = editingPromptText.trim();
+      const isEmpty = trimmedDraft.length === 0;
+      const isDirty = trimmedDraft !== originalText.trim();
+      return (
+        <div
+          onClick={(e) => e.stopPropagation()}
+          className="mt-1 space-y-1.5 rounded-lg border border-white/35 bg-bea-card p-2 text-bea-text-strong shadow-xs"
+        >
+          <textarea
+            rows={3}
+            autoFocus
+            value={editingPromptText}
             disabled={savingPrompt}
-            onClick={() => {
-              setEditingPromptKey(null);
-              setPromptError(null);
+            onChange={(e) => {
+              setEditingPromptText(e.target.value);
+              if (promptError) setPromptError(null);
             }}
-            className="btn btn-sm btn-secondary"
-          >
-            <X className="size-3 shrink-0" aria-hidden="true" />
-            <span>Cancel</span>
-          </button>
-          <button
-            type="button"
-            disabled={savingPrompt || !editingPromptText.trim()}
-            onClick={() => void onSave()}
-            className="btn btn-sm btn-primary"
-          >
-            {savingPrompt ? (
-              <Loader2
-                className="size-3 shrink-0 animate-spin"
-                aria-hidden="true"
+            onKeyDown={(e) => {
+              if (e.key === "Escape" && !savingPrompt) {
+                e.preventDefault();
+                setEditingPromptKey(null);
+                setPromptError(null);
+              } else if (
+                e.key === "Enter" &&
+                (e.metaKey || e.ctrlKey) &&
+                !savingPrompt &&
+                !isEmpty &&
+                isDirty
+              ) {
+                e.preventDefault();
+                void onSave();
+              }
+            }}
+            placeholder="Edit user prompt..."
+            className={`textarea min-h-[4.25rem] bg-bea-card px-2 py-1.5 text-xs leading-relaxed ${
+              isEmpty ? "border-solar-orange/75 focus:border-solar-orange" : ""
+            }`}
+          />
+          {promptError && (
+            <div className="text-[11px] font-medium text-solar-red">
+              {promptError}
+            </div>
+          )}
+          <div className="flex items-center justify-end gap-1.5 pt-0.5">
+            <button
+              type="button"
+              disabled={savingPrompt}
+              onClick={() => {
+                setEditingPromptKey(null);
+                setPromptError(null);
+              }}
+              className="btn btn-sm btn-ghost h-6 min-h-0 px-2 text-[11px]"
+            >
+              <X className="size-3.5 shrink-0" aria-hidden="true" />
+              <span>Cancel</span>
+            </button>
+            <button
+              type="button"
+              disabled={savingPrompt || isEmpty || !isDirty}
+              onClick={() => void onSave()}
+              className="btn btn-sm btn-primary h-6 min-h-0 px-2 text-[11px]"
+            >
+              {savingPrompt ? (
+                <Loader2
+                  className="size-3.5 shrink-0 animate-spin"
+                  aria-hidden="true"
+                />
+              ) : (
+                <Check className="size-3.5 shrink-0" aria-hidden="true" />
+              )}
+              <span>{savingPrompt ? "Saving..." : "Save"}</span>
+            </button>
+          </div>
+        </div>
+      );
+    },
+    [editingPromptText, savingPrompt, promptError]
+  );
+
+  const renderClickablePromptBody = useCallback(
+    (text: string, onStartEdit: () => void) => (
+      <div
+        role="button"
+        tabIndex={0}
+        title="Click to edit prompt"
+        aria-label="Edit prompt"
+        onClick={(e) => {
+          if ((e.target as HTMLElement).closest("a")) return;
+          onStartEdit();
+        }}
+        onKeyDown={(e) => {
+          if (e.key === "Enter" || e.key === " ") {
+            e.preventDefault();
+            onStartEdit();
+          }
+        }}
+        className="group/prompt -mx-1.5 -my-1 cursor-pointer rounded-md border border-transparent px-1.5 py-1 text-left transition-colors hover:border-white/35 hover:bg-white/10 focus-visible:border-white/60 focus-visible:outline-none"
+      >
+        <div className="flex items-start justify-between gap-2">
+          <div className="min-w-0 flex-1 whitespace-pre-wrap break-words">
+            {text ? (
+              <LinkifiedText
+                text={text}
+                linkClassName="underline decoration-white/80 underline-offset-2 hover:decoration-white break-all"
               />
             ) : (
-              <Check className="size-3 shrink-0" aria-hidden="true" />
+              <span className="italic text-white/75">Empty prompt</span>
             )}
-            <span>{savingPrompt ? "Saving..." : "Save Prompt"}</span>
-          </button>
+          </div>
+          <Pencil
+            className="mt-0.5 size-3 shrink-0 text-white/85 opacity-0 transition-opacity group-hover/prompt:opacity-100 group-focus-visible/prompt:opacity-100"
+            aria-hidden="true"
+          />
         </div>
       </div>
     ),
-    [editingPromptText, savingPrompt, promptError]
+    []
   );
 
   const renderCaseLeftAside = useCallback(
@@ -2108,7 +2292,10 @@ export function EvalDashboard({
       }
       const trRev = turn.eval_review;
       const isTurnStreaming = "streaming" in turn && Boolean(turn.streaming);
-      const st = (trRev?.status || (isFollowUp ? "" : "PENDING")).toUpperCase();
+      const rawSt = (trRev?.status || (isFollowUp ? "" : "PENDING")).toUpperCase();
+      const st = rawSt === "PENDING_REVIEW" ? "PENDING" : rawSt;
+      const hasEvaluatedStatus =
+        st === "PASS" || st === "PARTIAL" || st === "FAIL";
       const hasStatusTag = Boolean(st) && !(isTurnStreaming && st === "PENDING");
       const tagClass =
         st === "PASS"
@@ -2146,7 +2333,9 @@ export function EvalDashboard({
           {hasStatusTag && (
             <span className={`tag py-0 text-[10px] ${tagClass}`}>
               {st}
-              {typeof trRev?.score === "number" ? ` · ${trRev.score}` : ""}
+              {hasEvaluatedStatus && typeof trRev?.score === "number"
+                ? ` · ${trRev.score}`
+                : ""}
             </span>
           )}
         </>
@@ -2160,68 +2349,48 @@ export function EvalDashboard({
       if (msg.role !== "user") return null;
       const meta = caseTranscript.metaByMsgIndex[idx];
       if (!meta || !displayCaseDetail) return null;
-      const { turn, turnNumber, turnIndex } = meta;
+      const { turnNumber, turnIndex } = meta;
       const isFollowUp = turnIndex >= visibleTurns.length;
       const caseId = displayCaseDetail.id;
       const promptKey = isFollowUp
         ? `followup:${caseId}:${turnNumber}`
         : `case:${caseId}:${turnNumber}`;
-      const canDeleteSavedTurn = visibleTurns.length > 1;
+      const canDeleteTurn = isFollowUp || visibleTurns.length > 1;
       const readOnlyCase = Boolean(selectedJobId || isViewingLiveRun);
+      const canReplayTurn =
+        !isFollowUp &&
+        Boolean(overview?.has_config) &&
+        !(isViewingLiveRun && liveSnapshot.status === "running");
 
-      if (readOnlyCase && !isFollowUp) return null;
+      if ((readOnlyCase || !canDeleteTurn) && !canReplayTurn) return null;
 
       return (
         <>
-          {!readOnlyCase && (
-            <>
-              <button
-                type="button"
-                disabled={savingPrompt || Boolean(activeFollowUp?.streaming)}
-                onClick={() => {
-                  setEditingPromptKey(promptKey);
-                  setEditingPromptText(turn.question || "");
-                  setPromptError(null);
-                }}
-                title={`Edit Turn ${turnNumber} prompt`}
-                aria-label={`Edit Turn ${turnNumber} prompt`}
-                className="inline-flex min-h-[26px] items-center gap-1 rounded-md border border-white/25 bg-white/10 px-1.5 text-[11px] font-semibold text-white opacity-0 transition group-hover/msg:opacity-100 group-focus-within/msg:opacity-100 hover:bg-white/20 disabled:opacity-40 [@media(hover:none)]:opacity-100"
-              >
-                <Pencil className="size-3 shrink-0" aria-hidden="true" />
-              </button>
-              <button
-                type="button"
-                disabled={
-                  savingPrompt ||
-                  Boolean(activeFollowUp?.streaming) ||
-                  (!isFollowUp && !canDeleteSavedTurn)
-                }
-                onClick={() => {
-                  if (isFollowUp) {
-                    const startTurn = visibleTurns.length + 1;
-                    updateFollowUpByCaseId(caseId, (d) =>
-                      removeTurnFromDraft(d, turnNumber, startTurn)
-                    );
-                    if (editingPromptKey === promptKey) {
-                      setEditingPromptKey(null);
-                    }
-                  } else {
-                    void handleDeleteCaseTurn(turnNumber);
+          {!readOnlyCase && canDeleteTurn && (
+            <button
+              type="button"
+              disabled={savingPrompt || Boolean(activeFollowUp?.streaming)}
+              onClick={() => {
+                if (isFollowUp) {
+                  const startTurn = visibleTurns.length + 1;
+                  updateFollowUpByCaseId(caseId, (d) =>
+                    removeTurnFromDraft(d, turnNumber, startTurn)
+                  );
+                  if (editingPromptKey === promptKey) {
+                    setEditingPromptKey(null);
                   }
-                }}
-                title={
-                  !isFollowUp && !canDeleteSavedTurn
-                    ? "Case must retain at least 1 turn"
-                    : `Delete Turn ${turnNumber}`
+                } else {
+                  void handleDeleteCaseTurn(turnNumber);
                 }
-                aria-label={`Delete Turn ${turnNumber}`}
-                className="inline-flex min-h-[26px] items-center gap-1 rounded-md border border-white/25 bg-white/10 px-1.5 text-[11px] font-semibold text-white opacity-0 transition group-hover/msg:opacity-100 group-focus-within/msg:opacity-100 hover:bg-white/20 disabled:opacity-40 [@media(hover:none)]:opacity-100"
-              >
-                <Trash2 className="size-3 shrink-0" aria-hidden="true" />
-              </button>
-            </>
+              }}
+              title={`Delete Turn ${turnNumber}`}
+              aria-label={`Delete Turn ${turnNumber}`}
+              className="inline-flex min-h-[26px] items-center gap-1 rounded-md border border-white/25 bg-white/10 px-1.5 text-[11px] font-semibold text-white opacity-0 transition group-hover/msg:opacity-100 group-focus-within/msg:opacity-100 hover:bg-white/20 group-hover/msg:disabled:opacity-40 group-focus-within/msg:disabled:opacity-40 [@media(hover:none)]:opacity-100"
+            >
+              <Trash2 className="size-3.5 shrink-0" aria-hidden="true" />
+            </button>
           )}
-          {!isFollowUp && overview?.has_config && (
+          {canReplayTurn && (
             <button
               type="button"
               disabled={Boolean(isStartingRun)}
@@ -2236,9 +2405,9 @@ export function EvalDashboard({
               }}
               title={`Replay from Turn ${turnNumber}`}
               aria-label={`Replay from Turn ${turnNumber}`}
-              className="inline-flex min-h-[26px] items-center gap-1 rounded-md border border-white/25 bg-white/10 px-2 text-[11px] font-semibold text-white opacity-0 transition group-hover/msg:opacity-100 group-focus-within/msg:opacity-100 hover:bg-white/20 disabled:opacity-40 [@media(hover:none)]:opacity-100"
+              className="inline-flex min-h-[26px] items-center gap-1 rounded-md border border-white/25 bg-white/10 px-2 text-[11px] font-semibold text-white opacity-0 transition group-hover/msg:opacity-100 group-focus-within/msg:opacity-100 hover:bg-white/20 group-hover/msg:disabled:opacity-40 group-focus-within/msg:disabled:opacity-40 [@media(hover:none)]:opacity-100"
             >
-              <RotateCcw className="size-3 shrink-0" aria-hidden="true" />
+              <RotateCcw className="size-3.5 shrink-0" aria-hidden="true" />
               <span>Replay</span>
             </button>
           )}
@@ -2251,6 +2420,7 @@ export function EvalDashboard({
       visibleTurns.length,
       selectedJobId,
       isViewingLiveRun,
+      liveSnapshot.status,
       savingPrompt,
       activeFollowUp?.streaming,
       editingPromptKey,
@@ -2265,59 +2435,138 @@ export function EvalDashboard({
     ]
   );
 
-  const renderCaseFooter = useCallback(
-    (msg: ChatMessage, idx: number) => {
+  const renderCaseUserBody = useCallback(
+    (_msg: ChatMessage, idx: number) => {
       const meta = caseTranscript.metaByMsgIndex[idx];
-      if (!meta || !displayCaseDetail) return null;
+      if (!meta || !displayCaseDetail) return undefined;
       const { turn, turnNumber, turnIndex } = meta;
-      if (msg.role === "user") {
-        const isFollowUp = turnIndex >= visibleTurns.length;
-        const caseId = displayCaseDetail.id;
-        const promptKey = isFollowUp
-          ? `followup:${caseId}:${turnNumber}`
-          : `case:${caseId}:${turnNumber}`;
-        const isEditing = editingPromptKey === promptKey;
-        const attsNode = renderUserAttachmentsFooter(turn.attachments);
-        if (!isEditing) return attsNode;
-        const editorNode = renderInlinePromptEditor(() => {
-          if (isFollowUp) {
-            const nextQ = editingPromptText.trim();
-            if (!nextQ) {
-              setPromptError("Prompt cannot be empty.");
-              return;
-            }
-            updateFollowUpByCaseId(caseId, (d) => ({
-              ...d,
-              review: null,
-              turns: d.turns.map((t) =>
-                t.turn === turnNumber ? { ...t, question: nextQ } : t
-              ),
-            }));
-            setEditingPromptKey(null);
-            setPromptError(null);
-          } else {
-            return handleSaveCaseTurnPrompt(turnNumber);
-          }
-        });
-        return (
-          <>
-            {editorNode}
-            {attsNode}
-          </>
-        );
+      const isFollowUp = turnIndex >= visibleTurns.length;
+      const readOnlyCase = Boolean(selectedJobId || isViewingLiveRun);
+      if (readOnlyCase || activeFollowUp?.streaming) {
+        return undefined;
       }
-      return renderAssistantSourcesAndArtifactsFooter(turn.raw_response);
+      const caseId = displayCaseDetail.id;
+      const promptKey = isFollowUp
+        ? `followup:${caseId}:${turnNumber}`
+        : `case:${caseId}:${turnNumber}`;
+      const isEditing = editingPromptKey === promptKey;
+      if (!isEditing) {
+        return renderClickablePromptBody(turn.question || "", () => {
+          setEditingPromptKey(promptKey);
+          setEditingPromptText(turn.question || "");
+          setPromptError(null);
+        });
+      }
+      return renderInlinePromptEditor(turn.question || "", () => {
+        if (isFollowUp) {
+          const nextQ = editingPromptText.trim();
+          if (!nextQ) {
+            setPromptError("Prompt cannot be empty.");
+            return;
+          }
+          updateFollowUpByCaseId(caseId, (d) => ({
+            ...d,
+            review: null,
+            turns: d.turns.map((t) =>
+              t.turn === turnNumber
+                ? { ...t, question: nextQ, eval_review: undefined }
+                : t
+            ),
+          }));
+          setEditingPromptKey(null);
+          setPromptError(null);
+        } else {
+          handleRequestSaveCaseTurnPrompt(turnNumber);
+        }
+      });
     },
     [
       caseTranscript,
       displayCaseDetail,
       visibleTurns.length,
+      selectedJobId,
+      isViewingLiveRun,
+      activeFollowUp?.streaming,
       editingPromptKey,
       editingPromptText,
+      renderClickablePromptBody,
       renderInlinePromptEditor,
       updateFollowUpByCaseId,
-      handleSaveCaseTurnPrompt,
+      handleRequestSaveCaseTurnPrompt,
     ]
+  );
+
+  const renderCaseAssistantEmpty = useCallback(
+    (_msg: ChatMessage, idx: number) => {
+      const meta = caseTranscript.metaByMsgIndex[idx];
+      if (!meta || !displayCaseDetail) return null;
+      const { turnNumber, turnIndex } = meta;
+      const isFollowUp = turnIndex >= visibleTurns.length;
+      if (isFollowUp) return null;
+      const canTriggerRun =
+        !selectedJobId && !isViewingLiveRun && Boolean(overview?.has_config);
+      if (!canTriggerRun) {
+        return <span className="text-muted text-xs">No response</span>;
+      }
+      const canReplayFromHere =
+        turnNumber > 1 &&
+        turnNumber === visibleTurns.length &&
+        Boolean(visibleTurns[turnIndex - 1]?.raw_response);
+      return (
+        <div>
+          <button
+            type="button"
+            disabled={Boolean(isStartingRun)}
+            onClick={() => {
+              onStartRun({
+                suite_id: resolvedSuiteId,
+                case_ids: displayCaseDetail.id,
+                ...(canReplayFromHere ? { turn: turnNumber } : {}),
+                triggered_by: actorName.trim() || undefined,
+              });
+            }}
+            className="btn btn-sm btn-primary"
+          >
+            {canReplayFromHere ? (
+              <>
+                <RotateCcw className="size-3.5 shrink-0" aria-hidden="true" />
+                <span>Replay from Turn {turnNumber}</span>
+              </>
+            ) : (
+              <>
+                <Play className="size-3.5 shrink-0" aria-hidden="true" />
+                <span>Run {displayCaseDetail.id}</span>
+              </>
+            )}
+          </button>
+        </div>
+      );
+    },
+    [
+      caseTranscript,
+      displayCaseDetail,
+      visibleTurns,
+      selectedJobId,
+      isViewingLiveRun,
+      overview?.has_config,
+      isStartingRun,
+      onStartRun,
+      resolvedSuiteId,
+      actorName,
+    ]
+  );
+
+  const renderCaseFooter = useCallback(
+    (msg: ChatMessage, idx: number) => {
+      const meta = caseTranscript.metaByMsgIndex[idx];
+      if (!meta || !displayCaseDetail) return null;
+      const { turn } = meta;
+      if (msg.role === "user") {
+        return renderUserAttachmentsFooter(turn.attachments);
+      }
+      return renderAssistantSourcesAndArtifactsFooter(turn.raw_response);
+    },
+    [caseTranscript, displayCaseDetail]
   );
 
   const getCaseBubbleClassName = useCallback(
@@ -3101,47 +3350,78 @@ export function EvalDashboard({
       if (msg.role !== "user" || !activeDraft) return null;
       const meta = activeDraftTranscript.metaByMsgIndex[idx];
       if (!meta) return null;
-      const { turn, turnNumber } = meta;
+      const { turnNumber } = meta;
       const draftId = activeDraft.draftId;
       const promptKey = `draft:${draftId}:${turnNumber}`;
       return (
-        <>
-          <button
-            type="button"
-            disabled={activeDraft.streaming || activeDraft.judging}
-            onClick={() => {
-              setEditingPromptKey(promptKey);
-              setEditingPromptText(turn.question || "");
+        <button
+          type="button"
+          disabled={activeDraft.streaming || activeDraft.judging}
+          onClick={() => {
+            updateDraftById(draftId, (d) =>
+              removeTurnFromDraft(d, turnNumber, 1)
+            );
+            if (editingPromptKey === promptKey) {
+              setEditingPromptKey(null);
               setPromptError(null);
-            }}
-            title={`Edit Turn ${turnNumber} prompt`}
-            aria-label={`Edit Turn ${turnNumber} prompt`}
-            className="inline-flex min-h-[26px] items-center gap-1 rounded-md border border-white/25 bg-white/10 px-1.5 text-[11px] font-semibold text-white opacity-0 transition group-hover/msg:opacity-100 group-focus-within/msg:opacity-100 hover:bg-white/20 disabled:opacity-40 [@media(hover:none)]:opacity-100"
-          >
-            <Pencil className="size-3 shrink-0" aria-hidden="true" />
-          </button>
-          <button
-            type="button"
-            disabled={activeDraft.streaming || activeDraft.judging}
-            onClick={() => {
-              updateDraftById(draftId, (d) =>
-                removeTurnFromDraft(d, turnNumber, 1)
-              );
-              if (editingPromptKey === promptKey) {
-                setEditingPromptKey(null);
-                setPromptError(null);
-              }
-            }}
-            title={`Delete Turn ${turnNumber}`}
-            aria-label={`Delete Turn ${turnNumber}`}
-            className="inline-flex min-h-[26px] items-center gap-1 rounded-md border border-white/25 bg-white/10 px-1.5 text-[11px] font-semibold text-white opacity-0 transition group-hover/msg:opacity-100 group-focus-within/msg:opacity-100 hover:bg-white/20 disabled:opacity-40 [@media(hover:none)]:opacity-100"
-          >
-            <Trash2 className="size-3 shrink-0" aria-hidden="true" />
-          </button>
-        </>
+            }
+          }}
+          title={`Delete Turn ${turnNumber}`}
+          aria-label={`Delete Turn ${turnNumber}`}
+          className="inline-flex min-h-[26px] items-center gap-1 rounded-md border border-white/25 bg-white/10 px-1.5 text-[11px] font-semibold text-white opacity-0 transition group-hover/msg:opacity-100 group-focus-within/msg:opacity-100 hover:bg-white/20 group-hover/msg:disabled:opacity-40 group-focus-within/msg:disabled:opacity-40 [@media(hover:none)]:opacity-100"
+        >
+          <Trash2 className="size-3.5 shrink-0" aria-hidden="true" />
+        </button>
       );
     },
     [activeDraft, activeDraftTranscript, editingPromptKey, updateDraftById]
+  );
+
+  const renderDraftUserBody = useCallback(
+    (_msg: ChatMessage, idx: number) => {
+      if (!activeDraft) return undefined;
+      const meta = activeDraftTranscript.metaByMsgIndex[idx];
+      if (!meta) return undefined;
+      if (activeDraft.streaming || activeDraft.judging) return undefined;
+      const { turn, turnNumber } = meta;
+      const draftId = activeDraft.draftId;
+      const promptKey = `draft:${draftId}:${turnNumber}`;
+      const isEditing = editingPromptKey === promptKey;
+      if (!isEditing) {
+        return renderClickablePromptBody(turn.question || "", () => {
+          setEditingPromptKey(promptKey);
+          setEditingPromptText(turn.question || "");
+          setPromptError(null);
+        });
+      }
+      return renderInlinePromptEditor(turn.question || "", () => {
+        const nextQ = editingPromptText.trim();
+        if (!nextQ) {
+          setPromptError("Prompt cannot be empty.");
+          return;
+        }
+        updateDraftById(draftId, (d) => ({
+          ...d,
+          review: null,
+          turns: d.turns.map((t) =>
+            t.turn === turnNumber
+              ? { ...t, question: nextQ, eval_review: undefined }
+              : t
+          ),
+        }));
+        setEditingPromptKey(null);
+        setPromptError(null);
+      });
+    },
+    [
+      activeDraft,
+      activeDraftTranscript,
+      editingPromptKey,
+      editingPromptText,
+      renderClickablePromptBody,
+      renderInlinePromptEditor,
+      updateDraftById,
+    ]
   );
 
   const renderDraftFooter = useCallback(
@@ -3149,46 +3429,13 @@ export function EvalDashboard({
       if (!activeDraft) return null;
       const meta = activeDraftTranscript.metaByMsgIndex[idx];
       if (!meta) return null;
-      const { turn, turnNumber } = meta;
+      const { turn } = meta;
       if (msg.role === "user") {
-        const draftId = activeDraft.draftId;
-        const promptKey = `draft:${draftId}:${turnNumber}`;
-        const isEditing = editingPromptKey === promptKey;
-        const attsNode = renderUserAttachmentsFooter(turn.attachments);
-        if (!isEditing) return attsNode;
-        const editorNode = renderInlinePromptEditor(() => {
-          const nextQ = editingPromptText.trim();
-          if (!nextQ) {
-            setPromptError("Prompt cannot be empty.");
-            return;
-          }
-          updateDraftById(draftId, (d) => ({
-            ...d,
-            review: null,
-            turns: d.turns.map((t) =>
-              t.turn === turnNumber ? { ...t, question: nextQ } : t
-            ),
-          }));
-          setEditingPromptKey(null);
-          setPromptError(null);
-        });
-        return (
-          <>
-            {editorNode}
-            {attsNode}
-          </>
-        );
+        return renderUserAttachmentsFooter(turn.attachments);
       }
       return renderAssistantSourcesAndArtifactsFooter(turn.raw_response);
     },
-    [
-      activeDraft,
-      activeDraftTranscript,
-      editingPromptKey,
-      editingPromptText,
-      renderInlinePromptEditor,
-      updateDraftById,
-    ]
+    [activeDraft, activeDraftTranscript]
   );
 
   const getDraftBubbleClassName = useCallback(
@@ -3230,17 +3477,22 @@ export function EvalDashboard({
     [activeDraft?.draftId, activeSuite?.name, activeEnv]
   );
 
-  const caseStatus = (
+  const rawCaseStatus = (
     displayCaseDetail?.eval_review?.status ||
     activeCaseSummary?.status ||
     "PENDING"
   ).toUpperCase();
-  const caseScoreRaw =
-    typeof displayCaseDetail?.eval_review?.score === "number"
-      ? displayCaseDetail.eval_review.score
-      : typeof activeCaseSummary?.score === "number"
-      ? activeCaseSummary.score
-      : undefined;
+  const caseStatus =
+    rawCaseStatus === "PENDING_REVIEW" ? "PENDING" : rawCaseStatus;
+  const isCaseEvaluated =
+    caseStatus === "PASS" || caseStatus === "PARTIAL" || caseStatus === "FAIL";
+  const caseScoreRaw = !isCaseEvaluated
+    ? undefined
+    : typeof displayCaseDetail?.eval_review?.score === "number"
+    ? displayCaseDetail.eval_review.score
+    : typeof activeCaseSummary?.score === "number"
+    ? activeCaseSummary.score
+    : undefined;
   const caseScorePct =
     typeof caseScoreRaw === "number" ? Math.round(caseScoreRaw * 100) : null;
   const caseTurnCount =
@@ -5726,6 +5978,7 @@ export function EvalDashboard({
                   renderLeftMargin={renderDraftLeftAside}
                   renderHeaderStart={renderDraftHeaderStart}
                   renderHeaderActions={renderDraftHeaderActions}
+                  renderUserBody={renderDraftUserBody}
                   renderFooter={renderDraftFooter}
                   getAssistantBubbleClassName={getDraftBubbleClassName}
                   renderEmptyState={renderDraftEmptyState}
@@ -6624,6 +6877,8 @@ export function EvalDashboard({
                   renderLeftMargin={renderCaseLeftAside}
                   renderHeaderStart={renderCaseHeaderStart}
                   renderHeaderActions={renderCaseHeaderActions}
+                  renderUserBody={renderCaseUserBody}
+                  renderAssistantEmpty={renderCaseAssistantEmpty}
                   renderFooter={renderCaseFooter}
                   getAssistantBubbleClassName={getCaseBubbleClassName}
                 />
@@ -7328,6 +7583,107 @@ export function EvalDashboard({
             </div>
           );
         })()}
+
+      {pendingPromptConfirm && (
+        <div
+          onClick={() => {
+            if (!savingPrompt) setPendingPromptConfirm(null);
+          }}
+          className="modal-backdrop"
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label={`Confirm edit to ${pendingPromptConfirm.caseId} Turn ${pendingPromptConfirm.turnNumber}`}
+            onClick={(e) => e.stopPropagation()}
+            className="modal-panel max-w-md space-y-4 p-5"
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                <AlertTriangle
+                  className="size-4 shrink-0 text-solar-orange"
+                  aria-hidden="true"
+                />
+                <h3 className="text-section-title">
+                  {overview?.has_config
+                    ? `Update Turn ${pendingPromptConfirm.turnNumber} & Re-run?`
+                    : `Update Turn ${pendingPromptConfirm.turnNumber}?`}
+                </h3>
+              </div>
+              <button
+                type="button"
+                disabled={savingPrompt}
+                onClick={() => setPendingPromptConfirm(null)}
+                aria-label="Close"
+                title="Close"
+                className="btn btn-sm btn-icon btn-ghost"
+              >
+                <X className="size-3.5 shrink-0" aria-hidden="true" />
+              </button>
+            </div>
+
+            <div className="alert alert-warning text-xs">
+              <AlertTriangle
+                className="mt-0.5 size-4 shrink-0 text-solar-orange"
+                aria-hidden="true"
+              />
+              <span>
+                {overview?.has_config
+                  ? `Saving resets Turn ${pendingPromptConfirm.turnNumber}+ responses and scores in Latest (past run snapshots stay preserved) and immediately triggers a new run.`
+                  : `Saving resets Turn ${pendingPromptConfirm.turnNumber}+ responses and scores in Latest (past run snapshots stay preserved).`}
+              </span>
+            </div>
+
+            <div className="flex items-center justify-end gap-2 border-t border-bea-border pt-3">
+              <button
+                type="button"
+                disabled={savingPrompt}
+                onClick={() => setPendingPromptConfirm(null)}
+                className="btn btn-sm btn-secondary"
+              >
+                <span>Cancel</span>
+              </button>
+              <button
+                type="button"
+                disabled={savingPrompt || Boolean(isStartingRun)}
+                onClick={() =>
+                  void handleSaveCaseTurnPrompt(
+                    pendingPromptConfirm.turnNumber,
+                    {
+                      nextQuestion: pendingPromptConfirm.nextQuestion,
+                      triggerRun: Boolean(overview?.has_config),
+                      canReplayTurn: pendingPromptConfirm.canReplayTurn,
+                    }
+                  )
+                }
+                className="btn btn-sm btn-primary"
+              >
+                {savingPrompt ? (
+                  <Loader2
+                    className="size-3.5 shrink-0 animate-spin"
+                    aria-hidden="true"
+                  />
+                ) : overview?.has_config ? (
+                  pendingPromptConfirm.canReplayTurn ? (
+                    <RotateCcw className="size-3.5 shrink-0" aria-hidden="true" />
+                  ) : (
+                    <Play className="size-3.5 shrink-0" aria-hidden="true" />
+                  )
+                ) : (
+                  <Check className="size-3.5 shrink-0" aria-hidden="true" />
+                )}
+                <span>
+                  {savingPrompt
+                    ? "Saving..."
+                    : overview?.has_config
+                      ? "Save & Run"
+                      : "Confirm Save"}
+                </span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </section>
   );
 }

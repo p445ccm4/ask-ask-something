@@ -238,3 +238,134 @@ def test_create_suite_inherits_env_defaults(tmp_path: Path) -> None:
     assert second["config"]["endpoint"] == "http://localhost:8000/chat"
     assert second["config"]["judge"]["model"] == "gemini-2.5-pro"
     assert second["rubric_md"] == "Always cite policy."
+
+
+def test_editing_turn_prompt_invalidates_latest_results_and_preserves_snapshots(
+    tmp_path: Path,
+) -> None:
+    db, svc, proj = _make_service(tmp_path)
+    suite = svc.create_or_update_suite(
+        proj,
+        "dev",
+        name="Prompt Invalidation Suite",
+        config={"endpoint": "http://localhost:8000/chat"},
+        is_default=True,
+    )
+    sid = suite["id"]
+
+    db.upsert_cases(
+        sid,
+        [
+            {
+                "id": "C_MULTI",
+                "tags": ["smoke"],
+                "turns": [
+                    {"question": "Turn 1 Q", "expected": "Exp 1"},
+                    {"question": "Turn 2 Q", "expected": "Exp 2"},
+                ],
+            }
+        ],
+    )
+
+    job1 = "job_multi_1"
+    db.create_run(
+        job_id=job1,
+        project_id=proj.id,
+        env="dev",
+        suite_id=sid,
+        endpoint="http://localhost:8000/chat",
+    )
+    db.record_case_result(
+        suite_id=sid,
+        case_id="C_MULTI",
+        job_id=job1,
+        run_index=1,
+        record={
+            "id": "C_MULTI",
+            "eval_review": {"status": "PASS", "score": 1.0, "notes": "Great"},
+            "turns": [
+                {
+                    "turn": 1,
+                    "question": "Turn 1 Q",
+                    "expected": "Exp 1",
+                    "raw_response": {"text": "Agent Answer 1"},
+                    "eval_review": {"status": "PASS", "score": 1.0, "notes": "T1 ok"},
+                },
+                {
+                    "turn": 2,
+                    "question": "Turn 2 Q",
+                    "expected": "Exp 2",
+                    "raw_response": {"text": "Agent Answer 2"},
+                    "eval_review": {"status": "PASS", "score": 1.0, "notes": "T2 ok"},
+                },
+            ],
+        },
+    )
+    db.finish_run(job1, status="completed", exit_code=0)
+
+    # 1) Editing only expectations/tags must keep latest agent responses and judge scores intact
+    svc.update_case_turns(
+        proj,
+        sid,
+        "C_MULTI",
+        turns=[
+            {"turn": 1, "question": "Turn 1 Q", "expected": "Exp 1"},
+            {"turn": 2, "question": "Turn 2 Q", "expected": "Exp 2 tweaked"},
+        ],
+    )
+    after_exp_only = db.get_case_detail(sid, "C_MULTI")
+    assert after_exp_only["eval_review"]["status"] == "PASS"
+    assert after_exp_only["turns"][1]["raw_response"]["text"] == "Agent Answer 2"
+
+    # 2) Editing Turn 2's prompt keeps Turn 1 (for Replay from Turn 2) and clears Turn 2+ + case score
+    svc.update_case_turns(
+        proj,
+        sid,
+        "C_MULTI",
+        turns=[
+            {"turn": 1, "question": "Turn 1 Q", "expected": "Exp 1"},
+            {"turn": 2, "question": "Turn 2 Q edited", "expected": "Exp 2 tweaked"},
+        ],
+    )
+    after_t2_edit = db.get_case_detail(sid, "C_MULTI")
+    assert after_t2_edit["eval_review"]["status"] == "PENDING"
+    assert after_t2_edit["job_id"] is None
+    assert after_t2_edit["iterations"] == []
+    assert after_t2_edit["turns"][0]["raw_response"]["text"] == "Agent Answer 1"
+    assert after_t2_edit["turns"][0]["eval_review"]["status"] == "PASS"
+    assert after_t2_edit["turns"][1]["question"] == "Turn 2 Q edited"
+    assert after_t2_edit["turns"][1]["raw_response"] is None
+    assert after_t2_edit["turns"][1]["eval_review"]["status"] == "PENDING"
+
+    cases_page = db.query_cases(sid)
+    assert cases_page["cases"][0]["status"] == "PENDING"
+    assert cases_page["cases"][0]["score"] is None
+
+    # Historical snapshot job1 stays 100% frozen
+    hist = db.get_case_detail(sid, "C_MULTI", job_id=job1)
+    assert hist["eval_review"]["status"] == "PASS"
+    assert hist["turns"][1]["question"] == "Turn 2 Q"
+    assert hist["turns"][1]["raw_response"]["text"] == "Agent Answer 2"
+
+    # 3) Editing Turn 1's prompt clears all latest responses for the case
+    svc.update_case_turns(
+        proj,
+        sid,
+        "C_MULTI",
+        turns=[
+            {"turn": 1, "question": "Turn 1 Q edited", "expected": "Exp 1"},
+            {"turn": 2, "question": "Turn 2 Q edited", "expected": "Exp 2 tweaked"},
+        ],
+    )
+    after_t1_edit = db.get_case_detail(sid, "C_MULTI")
+    assert after_t1_edit["eval_review"]["status"] == "PENDING"
+    assert after_t1_edit["turns"][0]["raw_response"] is None
+    assert after_t1_edit["turns"][0]["eval_review"]["status"] == "PENDING"
+    assert after_t1_edit["turns"][1]["raw_response"] is None
+
+    # Historical snapshot job1 is STILL frozen
+    hist_after = db.get_case_detail(sid, "C_MULTI", job_id=job1)
+    assert hist_after["eval_review"]["status"] == "PASS"
+    assert hist_after["turns"][0]["question"] == "Turn 1 Q"
+    assert hist_after["turns"][0]["raw_response"]["text"] == "Agent Answer 1"
+
