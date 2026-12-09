@@ -59,7 +59,10 @@ import {
   EvalArtifactPreview,
   resolveArtifactWebUrl,
 } from "@/components/EvalArtifactPreview";
-import { EvalTranscriptCanvas } from "@/components/EvalTranscriptCanvas";
+import {
+  EvalTranscriptCanvas,
+  TRANSCRIPT_FLOATING_ACTION_BTN_CLASS,
+} from "@/components/EvalTranscriptCanvas";
 import { ExpectationCommentCard } from "@/components/ExpectationCommentCard";
 import { LatestRunSummaryPane } from "@/components/LatestRunSummaryPane";
 import { LiveRunBanner } from "@/components/LiveRunBanner";
@@ -2344,7 +2347,7 @@ export function EvalDashboard({
     [caseTranscript, visibleTurns.length]
   );
 
-  const renderCaseHeaderActions = useCallback(
+  const renderCaseFloatingActions = useCallback(
     (msg: ChatMessage, idx: number) => {
       if (msg.role !== "user") return null;
       const meta = caseTranscript.metaByMsgIndex[idx];
@@ -2366,6 +2369,26 @@ export function EvalDashboard({
 
       return (
         <>
+          {canReplayTurn && (
+            <button
+              type="button"
+              disabled={Boolean(isStartingRun)}
+              onClick={() => {
+                onStartRun({
+                  suite_id: resolvedSuiteId,
+                  case_ids: displayCaseDetail.id,
+                  turn: turnNumber,
+                  source_job_id: effectiveJobId || undefined,
+                  triggered_by: actorName.trim() || undefined,
+                });
+              }}
+              title={`Replay from Turn ${turnNumber}`}
+              aria-label={`Replay from Turn ${turnNumber}`}
+              className={TRANSCRIPT_FLOATING_ACTION_BTN_CLASS}
+            >
+              <RotateCcw className="size-3.5 shrink-0" aria-hidden="true" />
+            </button>
+          )}
           {!readOnlyCase && canDeleteTurn && (
             <button
               type="button"
@@ -2385,30 +2408,9 @@ export function EvalDashboard({
               }}
               title={`Delete Turn ${turnNumber}`}
               aria-label={`Delete Turn ${turnNumber}`}
-              className="inline-flex min-h-[26px] items-center gap-1 rounded-md border border-white/25 bg-white/10 px-1.5 text-[11px] font-semibold text-white opacity-0 transition group-hover/msg:opacity-100 group-focus-within/msg:opacity-100 hover:bg-white/20 group-hover/msg:disabled:opacity-40 group-focus-within/msg:disabled:opacity-40 [@media(hover:none)]:opacity-100"
+              className={`${TRANSCRIPT_FLOATING_ACTION_BTN_CLASS} hover:text-solar-red`}
             >
               <Trash2 className="size-3.5 shrink-0" aria-hidden="true" />
-            </button>
-          )}
-          {canReplayTurn && (
-            <button
-              type="button"
-              disabled={Boolean(isStartingRun)}
-              onClick={() => {
-                onStartRun({
-                  suite_id: resolvedSuiteId,
-                  case_ids: displayCaseDetail.id,
-                  turn: turnNumber,
-                  source_job_id: effectiveJobId || undefined,
-                  triggered_by: actorName.trim() || undefined,
-                });
-              }}
-              title={`Replay from Turn ${turnNumber}`}
-              aria-label={`Replay from Turn ${turnNumber}`}
-              className="inline-flex min-h-[26px] items-center gap-1 rounded-md border border-white/25 bg-white/10 px-2 text-[11px] font-semibold text-white opacity-0 transition group-hover/msg:opacity-100 group-focus-within/msg:opacity-100 hover:bg-white/20 group-hover/msg:disabled:opacity-40 group-focus-within/msg:disabled:opacity-40 [@media(hover:none)]:opacity-100"
-            >
-              <RotateCcw className="size-3.5 shrink-0" aria-hidden="true" />
-              <span>Replay</span>
             </button>
           )}
         </>
@@ -3345,7 +3347,7 @@ export function EvalDashboard({
     [activeDraftTranscript]
   );
 
-  const renderDraftHeaderActions = useCallback(
+  const renderDraftFloatingActions = useCallback(
     (msg: ChatMessage, idx: number) => {
       if (msg.role !== "user" || !activeDraft) return null;
       const meta = activeDraftTranscript.metaByMsgIndex[idx];
@@ -3368,7 +3370,7 @@ export function EvalDashboard({
           }}
           title={`Delete Turn ${turnNumber}`}
           aria-label={`Delete Turn ${turnNumber}`}
-          className="inline-flex min-h-[26px] items-center gap-1 rounded-md border border-white/25 bg-white/10 px-1.5 text-[11px] font-semibold text-white opacity-0 transition group-hover/msg:opacity-100 group-focus-within/msg:opacity-100 hover:bg-white/20 group-hover/msg:disabled:opacity-40 group-focus-within/msg:disabled:opacity-40 [@media(hover:none)]:opacity-100"
+          className={`${TRANSCRIPT_FLOATING_ACTION_BTN_CLASS} hover:text-solar-red`}
         >
           <Trash2 className="size-3.5 shrink-0" aria-hidden="true" />
         </button>
@@ -5977,7 +5979,7 @@ export function EvalDashboard({
                   hideLeftMargin={!showCommentsColumn}
                   renderLeftMargin={renderDraftLeftAside}
                   renderHeaderStart={renderDraftHeaderStart}
-                  renderHeaderActions={renderDraftHeaderActions}
+                  renderFloatingActions={renderDraftFloatingActions}
                   renderUserBody={renderDraftUserBody}
                   renderFooter={renderDraftFooter}
                   getAssistantBubbleClassName={getDraftBubbleClassName}
@@ -6876,7 +6878,7 @@ export function EvalDashboard({
                   hideLeftMargin={!showCommentsColumn}
                   renderLeftMargin={renderCaseLeftAside}
                   renderHeaderStart={renderCaseHeaderStart}
-                  renderHeaderActions={renderCaseHeaderActions}
+                  renderFloatingActions={renderCaseFloatingActions}
                   renderUserBody={renderCaseUserBody}
                   renderAssistantEmpty={renderCaseAssistantEmpty}
                   renderFooter={renderCaseFooter}

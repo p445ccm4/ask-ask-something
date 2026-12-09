@@ -35,7 +35,7 @@ export interface EvalTranscriptCanvasProps {
   hideLeftMargin?: boolean;
   renderLeftMargin: (msg: ChatMessage, idx: number) => React.ReactNode;
   renderHeaderStart?: (msg: ChatMessage, idx: number) => React.ReactNode;
-  renderHeaderActions?: (msg: ChatMessage, idx: number) => React.ReactNode;
+  renderFloatingActions?: (msg: ChatMessage, idx: number) => React.ReactNode;
   renderUserBody?: (msg: ChatMessage, idx: number) => React.ReactNode | undefined;
   renderAssistantEmpty?: (msg: ChatMessage, idx: number) => React.ReactNode;
   renderFooter?: (msg: ChatMessage, idx: number) => React.ReactNode;
@@ -46,19 +46,32 @@ export interface EvalTranscriptCanvasProps {
 const GRID_COLS_CLASS =
   "grid grid-cols-1 md:grid-cols-[248px_minmax(0,1fr)] lg:grid-cols-[276px_minmax(0,1fr)]";
 
-const CopyResponseButton = React.memo(function CopyResponseButton({
+export const TRANSCRIPT_FLOATING_ACTION_BTN_CLASS =
+  "inline-flex size-7 shrink-0 items-center justify-center rounded-lg border border-bea-border bg-bea-card text-bea-text-secondary shadow-2xs transition opacity-0 enabled:cursor-pointer disabled:cursor-not-allowed hover:border-solar-red/40 hover:bg-bea-canvas hover:text-bea-text-strong group-hover/msg:opacity-100 group-focus-within/msg:opacity-100 focus-visible:opacity-100 group-hover/msg:disabled:opacity-40 group-focus-within/msg:disabled:opacity-40 [@media(hover:none)]:opacity-100";
+
+const CopyMessageButton = React.memo(function CopyMessageButton({
   text,
+  label,
 }: {
   text: string;
+  label: string;
 }) {
   const [copied, setCopied] = useState(false);
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (timerRef.current) clearTimeout(timerRef.current);
+    };
+  }, []);
 
   const handleCopy = useCallback(async () => {
     if (!text) return;
     try {
       await navigator.clipboard.writeText(text);
       setCopied(true);
-      setTimeout(() => setCopied(false), 1600);
+      if (timerRef.current) clearTimeout(timerRef.current);
+      timerRef.current = setTimeout(() => setCopied(false), 1600);
     } catch {
       // Ignore clipboard failures in restricted environments
     }
@@ -70,12 +83,16 @@ const CopyResponseButton = React.memo(function CopyResponseButton({
     <button
       type="button"
       onClick={() => void handleCopy()}
-      title={copied ? "Copied" : "Copy agent response"}
-      aria-label={copied ? "Copied" : "Copy agent response"}
-      className="btn btn-sm btn-icon btn-ghost size-6 min-h-0 text-bea-text-secondary"
+      title={copied ? "Copied!" : label}
+      aria-label={copied ? "Copied!" : label}
+      className={
+        copied
+          ? "inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-lg border border-bea-emerald/50 bg-bea-card text-bea-emerald opacity-100 shadow-2xs transition [@media(hover:none)]:opacity-100"
+          : TRANSCRIPT_FLOATING_ACTION_BTN_CLASS
+      }
     >
       {copied ? (
-        <Check className="size-3.5 shrink-0 text-bea-emerald" aria-hidden="true" />
+        <Check className="size-3.5 shrink-0" aria-hidden="true" />
       ) : (
         <Copy className="size-3.5 shrink-0" aria-hidden="true" />
       )}
@@ -89,7 +106,7 @@ const TranscriptTurnRow = React.memo(function TranscriptTurnRow({
   hideLeftMargin = false,
   leftMarginNode,
   headerStartNode,
-  headerActionsNode,
+  floatingActionsNode,
   userBodyNode,
   assistantEmptyNode,
   footerNode,
@@ -100,7 +117,7 @@ const TranscriptTurnRow = React.memo(function TranscriptTurnRow({
   hideLeftMargin?: boolean;
   leftMarginNode: React.ReactNode;
   headerStartNode: React.ReactNode;
-  headerActionsNode: React.ReactNode;
+  floatingActionsNode: React.ReactNode;
   userBodyNode?: React.ReactNode;
   assistantEmptyNode?: React.ReactNode;
   footerNode: React.ReactNode;
@@ -108,8 +125,21 @@ const TranscriptTurnRow = React.memo(function TranscriptTurnRow({
 }) {
   const isUser = msg.role === "user";
   const rowGridClass = hideLeftMargin ? "grid grid-cols-1" : GRID_COLS_CLASS;
+  const hasCopy = Boolean(msg.content);
 
   if (isUser) {
+    const hasUserGutter = hasCopy || Boolean(floatingActionsNode);
+    const userGutter = hasUserGutter ? (
+      <div className="flex shrink-0 flex-col justify-start pt-0.5">
+        <div className="sticky top-2 flex flex-col items-center gap-1.5 md:top-9">
+          {hasCopy && (
+            <CopyMessageButton text={msg.content || ""} label="Copy prompt" />
+          )}
+          {floatingActionsNode}
+        </div>
+      </div>
+    ) : null;
+
     return (
       <div data-msg-idx={idx} data-turn-msg-idx={idx} className={rowGridClass}>
         {/* Continuous Left Margin Gutter (empty spacer for user rows on desktop) */}
@@ -123,32 +153,38 @@ const TranscriptTurnRow = React.memo(function TranscriptTurnRow({
         {/* Right Main Conversation Canvas */}
         <div className="min-w-0 bg-bea-card px-4 pt-3.5 pb-1.5 sm:px-5">
           <div className="flex justify-end">
-            <div className="group/msg ag-white-on-solar w-full max-w-[min(86%,46rem)] rounded-2xl px-4 py-2.5 text-sm leading-relaxed shadow-xs">
-              {(headerStartNode || headerActionsNode) && (
-                <div className="mb-1 flex items-center justify-between gap-3 border-b border-white/20 pb-1 text-xs font-semibold text-white">
-                  <div className="flex items-center gap-1.5">
-                    {headerStartNode}
+            <div
+              className={`group/msg flex w-full min-w-0 items-stretch justify-end gap-1.5 ${
+                hasUserGutter
+                  ? "max-w-[min(calc(86%+2.125rem),calc(46rem+2.125rem),100%)]"
+                  : "max-w-[min(86%,46rem)]"
+              }`}
+            >
+              {userGutter}
+              <div className="ag-white-on-solar min-w-0 flex-1 rounded-2xl px-4 py-2.5 text-sm leading-relaxed shadow-xs">
+                {headerStartNode && (
+                  <div className="mb-1 flex items-center justify-between gap-3 border-b border-white/20 pb-1 text-xs font-semibold text-white">
+                    <div className="flex items-center gap-1.5">
+                      {headerStartNode}
+                    </div>
                   </div>
-                  <div className="flex items-center gap-1">
-                    {headerActionsNode}
-                  </div>
-                </div>
-              )}
+                )}
 
-              {userBodyNode !== undefined ? (
-                userBodyNode
-              ) : (
-                msg.content && (
-                  <div className="whitespace-pre-wrap break-words">
-                    <LinkifiedText
-                      text={msg.content}
-                      linkClassName="underline decoration-white/80 underline-offset-2 hover:decoration-white break-all"
-                    />
-                  </div>
-                )
-              )}
+                {userBodyNode !== undefined ? (
+                  userBodyNode
+                ) : (
+                  msg.content && (
+                    <div className="whitespace-pre-wrap break-words">
+                      <LinkifiedText
+                        text={msg.content}
+                        linkClassName="underline decoration-white/80 underline-offset-2 hover:decoration-white break-all"
+                      />
+                    </div>
+                  )
+                )}
 
-              {footerNode}
+                {footerNode}
+              </div>
             </div>
           </div>
         </div>
@@ -164,6 +200,20 @@ const TranscriptTurnRow = React.memo(function TranscriptTurnRow({
   const hasToolContent = renderBlocks.some(
     (b) => b.type === "tools" && b.events.length > 0
   );
+  const hasAssistantGutter = hasCopy || Boolean(floatingActionsNode);
+  const assistantGutter = hasAssistantGutter ? (
+    <div className="flex shrink-0 flex-col justify-start pt-0.5">
+      <div className="sticky top-2 flex flex-col items-center gap-1.5 md:top-9">
+        {hasCopy && (
+          <CopyMessageButton
+            text={msg.content || ""}
+            label="Copy agent response"
+          />
+        )}
+        {floatingActionsNode}
+      </div>
+    </div>
+  ) : null;
 
   return (
     <div data-msg-idx={idx} className={rowGridClass}>
@@ -188,21 +238,20 @@ const TranscriptTurnRow = React.memo(function TranscriptTurnRow({
           hideLeftMargin ? "" : "order-1 md:order-2"
         }`}
       >
-        <div
-          className={`rounded-2xl border px-4 py-3 text-sm leading-relaxed text-bea-text-strong shadow-2xs ${
-            assistantBubbleClassName || "border-bea-border bg-bea-card"
-          }`}
-        >
-          {/* Header */}
-          <div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-xs text-bea-text-secondary">
-            <div className="flex flex-wrap items-center gap-2">
-              {headerStartNode}
-            </div>
-            <div className="flex items-center gap-1.5">
-              {headerActionsNode}
-              <CopyResponseButton text={msg.content || ""} />
-            </div>
-          </div>
+        <div className="group/msg flex min-w-0 items-stretch gap-1.5">
+          <div
+            className={`min-w-0 flex-1 rounded-2xl border px-4 py-3 text-sm leading-relaxed text-bea-text-strong shadow-2xs ${
+              assistantBubbleClassName || "border-bea-border bg-bea-card"
+            }`}
+          >
+            {/* Header */}
+            {headerStartNode && (
+              <div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-xs text-bea-text-secondary">
+                <div className="flex flex-wrap items-center gap-2">
+                  {headerStartNode}
+                </div>
+              </div>
+            )}
 
           {/* Tool calls + Markdown body */}
           {renderBlocks.map((block, bIdx) => {
@@ -271,6 +320,8 @@ const TranscriptTurnRow = React.memo(function TranscriptTurnRow({
           {!hasTextContent && !hasToolContent && !msg.streaming && !msg.error && assistantEmptyNode}
 
           {footerNode}
+          </div>
+          {assistantGutter}
         </div>
       </div>
     </div>
@@ -285,7 +336,7 @@ export function EvalTranscriptCanvas({
   hideLeftMargin = false,
   renderLeftMargin,
   renderHeaderStart,
-  renderHeaderActions,
+  renderFloatingActions,
   renderUserBody,
   renderAssistantEmpty,
   renderFooter,
@@ -366,8 +417,8 @@ export function EvalTranscriptCanvas({
               headerStartNode={
                 renderHeaderStart ? renderHeaderStart(msg, idx) : null
               }
-              headerActionsNode={
-                renderHeaderActions ? renderHeaderActions(msg, idx) : null
+              floatingActionsNode={
+                renderFloatingActions ? renderFloatingActions(msg, idx) : null
               }
               userBodyNode={
                 msg.role === "user" && renderUserBody
