@@ -9,6 +9,7 @@ import React, {
   useSyncExternalStore,
 } from "react";
 import {
+  AlertCircle,
   AlertTriangle,
   ArrowLeft,
   Bot,
@@ -18,6 +19,7 @@ import {
   ChevronRight,
   ChevronsLeftRight,
   ChevronsRightLeft,
+  Clock,
   Database,
   Download,
   FileCode2,
@@ -51,6 +53,7 @@ import {
   Trash2,
   User,
   X,
+  XCircle,
 } from "lucide-react";
 import { ActiveJobsPopover } from "@/components/ActiveJobsPopover";
 import { CaseEvalHistoryModal } from "@/components/CaseEvalHistoryModal";
@@ -77,6 +80,10 @@ import {
   sanitizeFilenamePart,
   triggerTextFileDownload,
 } from "@/lib/caseExport";
+import {
+  formatCaseTotalScoreLabel,
+  formatScoreUnit,
+} from "@/lib/caseScoreDisplay";
 import {
   countDraftMissingExpectations,
   createDraftCase,
@@ -215,6 +222,48 @@ function getBubbleToneClass(status?: string): string {
     return "border-solar-red/45 border-l-4 border-l-solar-red bg-solar-red/[0.04]";
   }
   return "border-bea-border bg-bea-card";
+}
+
+function renderStatusSemanticIcon(status?: string, sizeClass = "size-3.5") {
+  const s = (status || "PENDING").toUpperCase();
+  if (s === "PASS") {
+    return (
+      <CheckCircle2
+        className={`${sizeClass} shrink-0 text-bea-emerald`}
+        aria-hidden="true"
+      />
+    );
+  }
+  if (s === "PARTIAL") {
+    return (
+      <AlertCircle
+        className={`${sizeClass} shrink-0 text-solar-orange`}
+        aria-hidden="true"
+      />
+    );
+  }
+  if (s === "FAIL") {
+    return (
+      <XCircle
+        className={`${sizeClass} shrink-0 text-solar-red`}
+        aria-hidden="true"
+      />
+    );
+  }
+  return (
+    <Clock
+      className={`${sizeClass} shrink-0 text-bea-text-secondary`}
+      aria-hidden="true"
+    />
+  );
+}
+
+function getStatusScoreTextClass(status?: string): string {
+  const s = (status || "PENDING").toUpperCase();
+  if (s === "PASS") return "text-bea-teal";
+  if (s === "PARTIAL") return "text-solar-orange";
+  if (s === "FAIL") return "text-solar-red";
+  return "text-bea-text-secondary";
 }
 
 function isImageEvalAttachment(att: EvalAttachment): boolean {
@@ -2278,13 +2327,13 @@ export function EvalDashboard({
     (msg: ChatMessage, idx: number) => {
       const meta = caseTranscript.metaByMsgIndex[idx];
       if (!meta) return null;
-      const { turn, turnNumber, turnIndex } = meta;
+      const { turn, turnIndex } = meta;
       const isFollowUp = turnIndex >= visibleTurns.length;
       if (msg.role === "user") {
         return (
           <>
             <User className="size-3.5 shrink-0" aria-hidden="true" />
-            <span>User · Turn {turnNumber}</span>
+            <span>User</span>
             {isFollowUp && (
               <span className="rounded bg-white/20 px-1.5 py-0 text-[10px] font-semibold">
                 Follow-up
@@ -2297,54 +2346,76 @@ export function EvalDashboard({
       const isTurnStreaming = "streaming" in turn && Boolean(turn.streaming);
       const rawSt = (trRev?.status || (isFollowUp ? "" : "PENDING")).toUpperCase();
       const st = rawSt === "PENDING_REVIEW" ? "PENDING" : rawSt;
-      const hasEvaluatedStatus =
-        st === "PASS" || st === "PARTIAL" || st === "FAIL";
-      const hasStatusTag = Boolean(st) && !(isTurnStreaming && st === "PENDING");
-      const tagClass =
-        st === "PASS"
-          ? "tag-success"
+      const botToneClass = isTurnStreaming
+        ? "animate-pulse text-solar-orange"
+        : !showCommentsColumn
+        ? st === "PASS"
+          ? "text-bea-emerald"
           : st === "PARTIAL"
-          ? "tag-warning"
+          ? "text-solar-orange"
           : st === "FAIL"
-          ? "tag-danger"
-          : "tag-neutral";
+          ? "text-solar-red"
+          : "text-bea-text-secondary"
+        : "text-bea-text-secondary";
       return (
         <>
           <Bot
-            className={`size-3.5 shrink-0 ${
-              isTurnStreaming
-                ? "animate-pulse text-solar-orange"
-                : st === "PASS"
-                ? "text-bea-emerald"
-                : st === "PARTIAL"
-                ? "text-solar-orange"
-                : st === "FAIL"
-                ? "text-solar-red"
-                : "text-bea-text-secondary"
-            }`}
+            className={`size-3.5 shrink-0 ${botToneClass}`}
             aria-hidden="true"
           />
-          <span className="font-semibold text-bea-text-strong">
-            Assistant · Turn {turnNumber}
-          </span>
+          <span className="font-semibold text-bea-text-strong">Assistant</span>
           {isTurnStreaming && (
-            <span className="tag tag-warning py-0 text-[10px]">
+            <span className="inline-flex items-center gap-1 text-[11px] font-medium text-solar-orange">
               <span className="size-1.5 animate-pulse rounded-full bg-solar-orange" />
               <span>Streaming</span>
-            </span>
-          )}
-          {hasStatusTag && (
-            <span className={`tag py-0 text-[10px] ${tagClass}`}>
-              {st}
-              {hasEvaluatedStatus && typeof trRev?.score === "number"
-                ? ` · ${trRev.score}`
-                : ""}
             </span>
           )}
         </>
       );
     },
-    [caseTranscript, visibleTurns.length]
+    [caseTranscript, visibleTurns.length, showCommentsColumn]
+  );
+
+  const renderCaseHeaderEnd = useCallback(
+    (msg: ChatMessage, idx: number) => {
+      const meta = caseTranscript.metaByMsgIndex[idx];
+      if (!meta) return null;
+      const { turn, turnNumber, turnIndex } = meta;
+      if (msg.role === "user") {
+        return (
+          <span className="font-mono text-[11px] font-medium text-white/85 tabular-nums">
+            Turn {turnNumber}
+          </span>
+        );
+      }
+      if (showCommentsColumn) return null;
+      const isFollowUp = turnIndex >= visibleTurns.length;
+      const isTurnStreaming = "streaming" in turn && Boolean(turn.streaming);
+      const trRev = turn.eval_review;
+      const rawSt = (trRev?.status || (isFollowUp ? "" : "PENDING")).toUpperCase();
+      const st = rawSt === "PENDING_REVIEW" ? "PENDING" : rawSt;
+      if (!st || (isTurnStreaming && st === "PENDING")) return null;
+      const hasEvaluatedStatus =
+        st === "PASS" || st === "PARTIAL" || st === "FAIL";
+      const formattedScore =
+        hasEvaluatedStatus && typeof trRev?.score === "number"
+          ? formatScoreUnit(trRev.score)
+          : "";
+      const label = formattedScore || (st === "PENDING" ? "Pending" : st);
+      return (
+        <span
+          title={`${st}${formattedScore ? ` · ${formattedScore}` : ""}`}
+          aria-label={`${st}${formattedScore ? ` score ${formattedScore}` : ""}`}
+          className={`inline-flex items-center gap-1 text-xs font-bold leading-none tabular-nums ${getStatusScoreTextClass(
+            st
+          )}`}
+        >
+          {renderStatusSemanticIcon(st, "size-3.5")}
+          <span>{label}</span>
+        </span>
+      );
+    },
+    [caseTranscript, visibleTurns.length, showCommentsColumn]
   );
 
   const renderCaseFloatingActions = useCallback(
@@ -2573,7 +2644,7 @@ export function EvalDashboard({
 
   const getCaseBubbleClassName = useCallback(
     (msg: ChatMessage, idx: number) => {
-      if (msg.role !== "assistant") return "";
+      if (msg.role !== "assistant" || showCommentsColumn) return "";
       const meta = caseTranscript.metaByMsgIndex[idx];
       if (!meta) return "";
       const trRev = meta.turn.eval_review;
@@ -2585,22 +2656,8 @@ export function EvalDashboard({
         ? getBubbleToneClass("PENDING")
         : "";
     },
-    [caseTranscript, visibleTurns.length]
+    [caseTranscript, visibleTurns.length, showCommentsColumn]
   );
-
-  const activeEndpointLabel = useMemo(() => {
-    const ep = activeSuite?.endpoint || "";
-    if (!ep) return "";
-    const epInfo = detectEndpointTarget(ep);
-    const suiteCfg = (overview?.config || {}) as Record<string, unknown>;
-    const epDisplayName = String(suiteCfg.display_name || "").trim();
-    return epDisplayName
-      ? `${epInfo.label} · ${epDisplayName}`
-      : epInfo.targetKind === "vertex_agent_engine" ||
-          epInfo.targetKind === "gemini_enterprise"
-        ? epInfo.label
-        : ep;
-  }, [activeSuite?.endpoint, overview?.config]);
 
   const filteredDraftCases = useMemo(
     () => filterDraftCases(draftCases, debouncedSearch),
@@ -3301,50 +3358,73 @@ export function EvalDashboard({
     (msg: ChatMessage, idx: number) => {
       const meta = activeDraftTranscript.metaByMsgIndex[idx];
       if (!meta) return null;
-      const { turn, turnNumber } = meta;
+      const { turn } = meta;
       if (msg.role === "user") {
         return (
           <>
             <User className="size-3.5 shrink-0" aria-hidden="true" />
-            <span>User · Turn {turnNumber}</span>
+            <span>User</span>
           </>
         );
       }
       const trRev = turn.eval_review;
       const st = (trRev?.status || "").toUpperCase();
-      const hasEvalStatus =
-        st === "PASS" || st === "PARTIAL" || st === "FAIL";
-      const tagClass =
-        st === "PASS"
-          ? "tag-success"
+      const botToneClass = !showCommentsColumn
+        ? st === "PASS"
+          ? "text-bea-emerald"
           : st === "PARTIAL"
-          ? "tag-warning"
-          : "tag-danger";
+          ? "text-solar-orange"
+          : st === "FAIL"
+          ? "text-solar-red"
+          : "text-bea-text-secondary"
+        : "text-bea-text-secondary";
       return (
         <>
           <Bot
-            className={`size-3.5 shrink-0 ${
-              st === "PASS"
-                ? "text-bea-emerald"
-                : st === "PARTIAL"
-                ? "text-solar-orange"
-                : "text-solar-red"
-            }`}
+            className={`size-3.5 shrink-0 ${botToneClass}`}
             aria-hidden="true"
           />
-          <span className="font-semibold text-bea-text-strong">
-            Assistant · Turn {turnNumber}
-          </span>
-          {hasEvalStatus && (
-            <span className={`tag py-0 text-[10px] ${tagClass}`}>
-              {st}
-              {typeof trRev?.score === "number" ? ` · ${trRev.score}` : ""}
-            </span>
-          )}
+          <span className="font-semibold text-bea-text-strong">Assistant</span>
         </>
       );
     },
-    [activeDraftTranscript]
+    [activeDraftTranscript, showCommentsColumn]
+  );
+
+  const renderDraftHeaderEnd = useCallback(
+    (msg: ChatMessage, idx: number) => {
+      const meta = activeDraftTranscript.metaByMsgIndex[idx];
+      if (!meta) return null;
+      const { turn, turnNumber } = meta;
+      if (msg.role === "user") {
+        return (
+          <span className="font-mono text-[11px] font-medium text-white/85 tabular-nums">
+            Turn {turnNumber}
+          </span>
+        );
+      }
+      if (showCommentsColumn) return null;
+      const trRev = turn.eval_review;
+      const st = (trRev?.status || "").toUpperCase();
+      const hasEvalStatus =
+        st === "PASS" || st === "PARTIAL" || st === "FAIL";
+      if (!hasEvalStatus) return null;
+      const formattedScore =
+        typeof trRev?.score === "number" ? formatScoreUnit(trRev.score) : "";
+      return (
+        <span
+          title={`${st}${formattedScore ? ` · ${formattedScore}` : ""}`}
+          aria-label={`${st}${formattedScore ? ` score ${formattedScore}` : ""}`}
+          className={`inline-flex items-center gap-1 text-xs font-bold leading-none tabular-nums ${getStatusScoreTextClass(
+            st
+          )}`}
+        >
+          {renderStatusSemanticIcon(st, "size-3.5")}
+          <span>{formattedScore || st}</span>
+        </span>
+      );
+    },
+    [activeDraftTranscript, showCommentsColumn]
   );
 
   const renderDraftFloatingActions = useCallback(
@@ -3442,7 +3522,7 @@ export function EvalDashboard({
 
   const getDraftBubbleClassName = useCallback(
     (msg: ChatMessage, idx: number) => {
-      if (msg.role !== "assistant") return "";
+      if (msg.role !== "assistant" || showCommentsColumn) return "";
       const meta = activeDraftTranscript.metaByMsgIndex[idx];
       if (!meta) return "";
       const st = (meta.turn.eval_review?.status || "").toUpperCase();
@@ -3451,7 +3531,7 @@ export function EvalDashboard({
       }
       return "";
     },
-    [activeDraftTranscript]
+    [activeDraftTranscript, showCommentsColumn]
   );
 
   const renderDraftEmptyState = useCallback(
@@ -3469,7 +3549,7 @@ export function EvalDashboard({
             <span className="font-semibold text-bea-text-strong">
               {activeSuite?.name || "this Test Set"}
             </span>{" "}
-            ({activeEnv.toUpperCase()}). Write each turn&apos;s Expected Answer
+            ({activeEnv.toUpperCase()}). Write each turn&apos;s Expected answer
             in the left margin card, check with AI Judge, and click Save in the
             header to add it to Test Cases.
           </p>
@@ -3507,6 +3587,26 @@ export function EvalDashboard({
     displayCaseDetail?.run_pass_count ?? activeCaseSummary?.run_pass_count ?? 0;
   const caseIsFlaky =
     displayCaseDetail?.is_flaky ?? activeCaseSummary?.is_flaky ?? false;
+  const caseTotalScoreLabel = useMemo(
+    () =>
+      formatCaseTotalScoreLabel({
+        normalizedScore: caseScoreRaw,
+        turnCount: caseTurnCount,
+        turnScores: visibleTurns.map((t) => t.eval_review?.score),
+        isMultiRunMean: caseRunsCount > 1,
+      }),
+    [caseScoreRaw, caseTurnCount, visibleTurns, caseRunsCount]
+  );
+  const draftTotalScoreLabel = useMemo(
+    () =>
+      formatCaseTotalScoreLabel({
+        normalizedScore: activeDraft?.review?.score,
+        turnCount: activeDraft?.turns.length ?? 0,
+        turnScores: activeDraft?.turns.map((t) => t.eval_review?.score),
+        isMultiRunMean: false,
+      }),
+    [activeDraft]
+  );
 
   const triggerExportDownload = (type: "csv" | "xlsx") => {
     if (!projectId || !resolvedSuiteId) return;
@@ -3715,20 +3815,14 @@ export function EvalDashboard({
                 {/* Draft Score Hero */}
                 <div className="shrink-0">
                   <div className="flex items-center gap-1.5 text-[10px] font-semibold tracking-wide text-bea-text-secondary uppercase">
-                    <span
-                      title={
-                        activeDraft.streaming
-                          ? "Streaming response"
-                          : activeDraft.review?.status || "Unsaved draft"
-                      }
-                      className={`size-1.5 shrink-0 rounded-full ${
-                        activeDraft.streaming
-                          ? "animate-pulse bg-solar-red"
-                          : activeDraft.review?.status
-                          ? getStatusDotClass(activeDraft.review.status)
-                          : "bg-solar-orange"
-                      }`}
-                    />
+                    {activeDraft.streaming ? (
+                      <Loader2
+                        className="size-3 shrink-0 animate-spin text-solar-red"
+                        aria-hidden="true"
+                      />
+                    ) : (
+                      renderStatusSemanticIcon(activeDraft.review?.status, "size-3")
+                    )}
                     <span>Draft Score</span>
                   </div>
                   <div className="mt-0.5 flex items-baseline gap-1.5">
@@ -3742,9 +3836,9 @@ export function EvalDashboard({
                         ? `${Math.round(activeDraft.review.score * 100)}%`
                         : "—"}
                     </span>
-                    {typeof activeDraft.review?.score === "number" && (
+                    {draftTotalScoreLabel && (
                       <span className="font-mono text-xs font-medium text-bea-text-secondary tabular-nums">
-                        ({activeDraft.review.score}/1.0)
+                        ({draftTotalScoreLabel})
                       </span>
                     )}
                   </div>
@@ -3855,9 +3949,9 @@ export function EvalDashboard({
                           }}
                           title="Edit draft tags"
                           aria-label="Edit draft tags"
-                          className="inline-flex h-5 cursor-pointer items-center gap-1 rounded border border-dashed border-bea-border px-1.5 text-[10px] font-medium text-bea-text-secondary transition hover:border-solar-red/40 hover:text-bea-text-strong"
+                          className="btn btn-sm btn-ghost h-6 min-h-0 px-1.5 text-[11px] font-medium text-bea-text-secondary"
                         >
-                          <Tag className="size-2.5 shrink-0" aria-hidden="true" />
+                          <Tag className="size-3 shrink-0" aria-hidden="true" />
                           <span>
                             {activeDraft.tags.length > 0
                               ? "Edit tags"
@@ -4477,11 +4571,7 @@ export function EvalDashboard({
                 {/* Case Score Hero */}
                 <div className="shrink-0">
                   <div className="flex items-center gap-1.5 text-[10px] font-semibold tracking-wide text-bea-text-secondary uppercase">
-                    <span
-                      className={`size-1.5 shrink-0 rounded-full ${getStatusDotClass(
-                        caseStatus
-                      )}`}
-                    />
+                    {renderStatusSemanticIcon(caseStatus, "size-3")}
                     <span>
                       {caseRunsCount > 1
                         ? `Case Mean (${caseRunsCount}x)`
@@ -4497,9 +4587,9 @@ export function EvalDashboard({
                     >
                       {caseScorePct !== null ? `${caseScorePct}%` : "—"}
                     </span>
-                    {typeof caseScoreRaw === "number" && (
+                    {caseTotalScoreLabel && (
                       <span className="font-mono text-xs font-medium text-bea-text-secondary tabular-nums">
-                        ({caseScoreRaw}/1.0)
+                        ({caseTotalScoreLabel})
                       </span>
                     )}
                   </div>
@@ -4525,24 +4615,11 @@ export function EvalDashboard({
 
                 <div className="hidden h-8 w-px shrink-0 bg-bea-border sm:block" />
 
-                {/* Case ID, Status, Inline Tags, Multi-run Info & Test Set/Env Metadata */}
+                {/* Case ID, Inline Tags, Multi-run Info & Test Set/Env Metadata */}
                 <div className="min-w-0 flex-1 space-y-0.5">
                   <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
                     <span className="font-mono text-sm font-bold text-bea-text-strong">
                       {selectedCaseId}
-                    </span>
-                    <span
-                      className={`tag py-0 text-[10px] ${
-                        caseStatus === "PASS"
-                          ? "tag-success"
-                          : caseStatus === "PARTIAL"
-                          ? "tag-warning"
-                          : caseStatus === "FAIL"
-                          ? "tag-danger"
-                          : "tag-neutral"
-                      }`}
-                    >
-                      {caseStatus}
                     </span>
                     {caseRunsCount > 1 && (
                       <span className="font-mono text-[11px] font-semibold text-bea-text-secondary tabular-nums">
@@ -4659,10 +4736,10 @@ export function EvalDashboard({
                             }}
                             title="Edit case tags"
                             aria-label="Edit case tags"
-                            className="inline-flex h-5 cursor-pointer items-center gap-1 rounded border border-dashed border-bea-border px-1.5 text-[10px] font-medium text-bea-text-secondary transition hover:border-solar-red/40 hover:text-bea-text-strong"
+                            className="btn btn-sm btn-ghost h-6 min-h-0 px-1.5 text-[11px] font-medium text-bea-text-secondary"
                           >
                             <Tag
-                              className="size-2.5 shrink-0"
+                              className="size-3 shrink-0"
                               aria-hidden="true"
                             />
                             <span>
@@ -5084,24 +5161,18 @@ export function EvalDashboard({
                 )}
 
               {activeDraft.review && (
-                <div className="flex flex-wrap items-center gap-2 text-xs leading-snug text-bea-text-primary">
-                  <span
-                    className={`tag py-0 text-[10px] ${
-                      activeDraft.review.status === "PASS"
-                        ? "tag-success"
-                        : activeDraft.review.status === "PARTIAL"
-                        ? "tag-warning"
-                        : "tag-danger"
-                    }`}
-                  >
-                    {activeDraft.review.status || "PENDING"}
+                <div className="flex flex-wrap items-center gap-1.5 text-xs leading-snug text-bea-text-primary">
+                  {renderStatusSemanticIcon(activeDraft.review.status, "size-3.5")}
+                  <span className="font-semibold text-bea-text-strong">
+                    AI Review{activeDraft.review.notes ? ":" : ""}
                   </span>
-                  {activeDraft.review.notes && (
+                  {activeDraft.review.notes ? (
                     <span className="min-w-0 text-bea-text-primary">
-                      <span className="font-semibold text-bea-text-strong">
-                        AI Review:{" "}
-                      </span>
                       {activeDraft.review.notes}
+                    </span>
+                  ) : (
+                    <span className="font-medium text-bea-text-secondary">
+                      {activeDraft.review.status || "PENDING"}
                     </span>
                   )}
                 </div>
@@ -5979,6 +6050,7 @@ export function EvalDashboard({
                   hideLeftMargin={!showCommentsColumn}
                   renderLeftMargin={renderDraftLeftAside}
                   renderHeaderStart={renderDraftHeaderStart}
+                  renderHeaderEnd={renderDraftHeaderEnd}
                   renderFloatingActions={renderDraftFloatingActions}
                   renderUserBody={renderDraftUserBody}
                   renderFooter={renderDraftFooter}
@@ -5993,9 +6065,6 @@ export function EvalDashboard({
                 suiteId={resolvedSuiteId}
                 streaming={activeDraft.streaming}
                 hasEndpoint={Boolean(overview?.has_config)}
-                endpointLabel={activeEndpointLabel}
-                activeEnvLabel={activeEnv.toUpperCase()}
-                suiteName={activeSuite?.name}
                 turnsCount={activeDraft.turns.length}
                 disabled={!resolvedSuiteId}
                 attachments={activeDraft.pendingAttachments}
@@ -6878,6 +6947,7 @@ export function EvalDashboard({
                   hideLeftMargin={!showCommentsColumn}
                   renderLeftMargin={renderCaseLeftAside}
                   renderHeaderStart={renderCaseHeaderStart}
+                  renderHeaderEnd={renderCaseHeaderEnd}
                   renderFloatingActions={renderCaseFloatingActions}
                   renderUserBody={renderCaseUserBody}
                   renderAssistantEmpty={renderCaseAssistantEmpty}
@@ -6891,9 +6961,6 @@ export function EvalDashboard({
                 suiteId={resolvedSuiteId}
                 streaming={Boolean(activeFollowUp?.streaming)}
                 hasEndpoint={Boolean(overview?.has_config)}
-                endpointLabel={activeEndpointLabel}
-                activeEnvLabel={activeEnv.toUpperCase()}
-                suiteName={activeSuite?.name}
                 turnsCount={activeFollowUp?.turns.length ?? 0}
                 disabled={
                   !resolvedSuiteId || Boolean(selectedJobId) || isViewingLiveRun
@@ -6903,7 +6970,7 @@ export function EvalDashboard({
                     ? "Return to Latest run snapshot to send live follow-up turns..."
                     : isViewingLiveRun
                       ? "Wait for live eval run to finish (or view prior latest) to send follow-up turns..."
-                      : "Send a follow-up turn or variation, drop/paste files, or @ for fixtures / gs:// URIs..."
+                      : "Follow-up turn or variation, drop/paste files, or @ for fixtures... (Enter to send)"
                 }
                 attachments={activeFollowUp?.pendingAttachments || []}
                 onAttachmentsChange={(nextAtts) => {
@@ -6928,9 +6995,6 @@ export function EvalDashboard({
                   )
                 }
                 onStop={() => handleStopFollowUpStream(displayCaseDetail.id)}
-                onResetSession={() =>
-                  handleResetFollowUpSession(displayCaseDetail.id)
-                }
               />
             </>
           )}

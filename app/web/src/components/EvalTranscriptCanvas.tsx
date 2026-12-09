@@ -35,6 +35,7 @@ export interface EvalTranscriptCanvasProps {
   hideLeftMargin?: boolean;
   renderLeftMargin: (msg: ChatMessage, idx: number) => React.ReactNode;
   renderHeaderStart?: (msg: ChatMessage, idx: number) => React.ReactNode;
+  renderHeaderEnd?: (msg: ChatMessage, idx: number) => React.ReactNode;
   renderFloatingActions?: (msg: ChatMessage, idx: number) => React.ReactNode;
   renderUserBody?: (msg: ChatMessage, idx: number) => React.ReactNode | undefined;
   renderAssistantEmpty?: (msg: ChatMessage, idx: number) => React.ReactNode;
@@ -106,6 +107,7 @@ const TranscriptTurnRow = React.memo(function TranscriptTurnRow({
   hideLeftMargin = false,
   leftMarginNode,
   headerStartNode,
+  headerEndNode,
   floatingActionsNode,
   userBodyNode,
   assistantEmptyNode,
@@ -117,6 +119,7 @@ const TranscriptTurnRow = React.memo(function TranscriptTurnRow({
   hideLeftMargin?: boolean;
   leftMarginNode: React.ReactNode;
   headerStartNode: React.ReactNode;
+  headerEndNode: React.ReactNode;
   floatingActionsNode: React.ReactNode;
   userBodyNode?: React.ReactNode;
   assistantEmptyNode?: React.ReactNode;
@@ -161,12 +164,17 @@ const TranscriptTurnRow = React.memo(function TranscriptTurnRow({
               }`}
             >
               {userGutter}
-              <div className="ag-white-on-solar min-w-0 flex-1 rounded-2xl px-4 py-2.5 text-sm leading-relaxed shadow-xs">
-                {headerStartNode && (
-                  <div className="mb-1 flex items-center justify-between gap-3 border-b border-white/20 pb-1 text-xs font-semibold text-white">
-                    <div className="flex items-center gap-1.5">
+              <div className="ag-white-on-solar min-w-0 flex-1 rounded-xl px-4 py-2.5 text-sm leading-relaxed shadow-xs">
+                {(headerStartNode || headerEndNode) && (
+                  <div className="mb-1.5 flex items-center justify-between gap-3 border-b border-white/20 pb-1.5 text-xs font-semibold text-white">
+                    <div className="flex min-w-0 items-center gap-1.5">
                       {headerStartNode}
                     </div>
+                    {headerEndNode && (
+                      <div className="flex shrink-0 items-center gap-1.5">
+                        {headerEndNode}
+                      </div>
+                    )}
                   </div>
                 )}
 
@@ -224,7 +232,7 @@ const TranscriptTurnRow = React.memo(function TranscriptTurnRow({
             <>
               <span
                 aria-hidden="true"
-                className="pointer-events-none absolute top-6 right-0 hidden w-3 border-t border-dotted border-bea-border-strong md:block"
+                className="pointer-events-none absolute top-8 right-0 hidden w-3 border-t border-dotted border-bea-border-strong md:block"
               />
               {leftMarginNode}
             </>
@@ -240,16 +248,21 @@ const TranscriptTurnRow = React.memo(function TranscriptTurnRow({
       >
         <div className="group/msg flex min-w-0 items-stretch gap-1.5">
           <div
-            className={`min-w-0 flex-1 rounded-2xl border px-4 py-3 text-sm leading-relaxed text-bea-text-strong shadow-2xs ${
+            className={`min-w-0 flex-1 rounded-xl border px-4 py-3 text-sm leading-relaxed text-bea-text-strong shadow-2xs ${
               assistantBubbleClassName || "border-bea-border bg-bea-card"
             }`}
           >
             {/* Header */}
-            {headerStartNode && (
-              <div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-xs text-bea-text-secondary">
-                <div className="flex flex-wrap items-center gap-2">
+            {(headerStartNode || headerEndNode) && (
+              <div className="mb-2 flex min-h-[20px] flex-wrap items-center justify-between gap-2 text-xs text-bea-text-secondary">
+                <div className="flex min-w-0 flex-wrap items-center gap-1.5">
                   {headerStartNode}
                 </div>
+                {headerEndNode && (
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    {headerEndNode}
+                  </div>
+                )}
               </div>
             )}
 
@@ -336,6 +349,7 @@ export function EvalTranscriptCanvas({
   hideLeftMargin = false,
   renderLeftMargin,
   renderHeaderStart,
+  renderHeaderEnd,
   renderFloatingActions,
   renderUserBody,
   renderAssistantEmpty,
@@ -393,7 +407,7 @@ export function EvalTranscriptCanvas({
         >
           {!hideLeftMargin && (
             <div className="bg-bea-canvas/95 px-3 py-1.5 text-[10px] font-bold tracking-wide text-bea-text-secondary uppercase backdrop-blur-xs md:border-r md:border-dotted md:border-bea-border-strong">
-              Expected Answer &amp; AI Review
+              Expected &amp; AI Review
             </div>
           )}
           <div className="bg-bea-card/95 px-5 py-1.5 text-[10px] font-bold tracking-wide text-bea-text-secondary uppercase backdrop-blur-xs">
@@ -416,6 +430,9 @@ export function EvalTranscriptCanvas({
               }
               headerStartNode={
                 renderHeaderStart ? renderHeaderStart(msg, idx) : null
+              }
+              headerEndNode={
+                renderHeaderEnd ? renderHeaderEnd(msg, idx) : null
               }
               floatingActionsNode={
                 renderFloatingActions ? renderFloatingActions(msg, idx) : null

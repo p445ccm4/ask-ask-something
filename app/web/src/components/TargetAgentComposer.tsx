@@ -39,9 +39,6 @@ export interface TargetAgentComposerProps {
   suiteId?: string;
   streaming: boolean;
   hasEndpoint: boolean;
-  endpointLabel?: string;
-  activeEnvLabel: string;
-  suiteName?: string;
   turnsCount: number;
   disabled?: boolean;
   placeholder?: string;
@@ -49,7 +46,7 @@ export interface TargetAgentComposerProps {
   onAttachmentsChange?: (attachments: EvalAttachment[]) => void;
   onSend: (question: string, attachments?: EvalAttachment[]) => void;
   onStop: () => void;
-  onResetSession: () => void;
+  onResetSession?: () => void;
 }
 
 interface PendingUploadEntry {
@@ -107,9 +104,6 @@ export function TargetAgentComposer({
   suiteId,
   streaming,
   hasEndpoint,
-  endpointLabel,
-  activeEnvLabel,
-  suiteName,
   turnsCount,
   disabled = false,
   placeholder,
@@ -219,7 +213,7 @@ export function TargetAgentComposer({
     const el = textareaRef.current;
     if (!el) return;
     el.style.height = "auto";
-    el.style.height = `${Math.min(160, Math.max(40, el.scrollHeight))}px`;
+    el.style.height = `${Math.min(160, Math.max(32, el.scrollHeight))}px`;
   }, [input]);
 
   const clearAllUploadEntries = useCallback(() => {
@@ -639,7 +633,7 @@ export function TargetAgentComposer({
     uploadingCount === 0;
 
   return (
-    <div className="border-t border-bea-border bg-bea-card px-5 py-3">
+    <div className="border-t border-bea-border bg-bea-card py-2.5 pr-11 pl-5">
       <div className="mx-auto max-w-5xl space-y-2">
         {!hasEndpoint && (
           <div className="alert alert-warning py-2 text-xs">
@@ -673,7 +667,7 @@ export function TargetAgentComposer({
           onDragOver={handleDragOver}
           onDragLeave={handleDragLeave}
           onDrop={handleDrop}
-          className={`relative flex flex-col gap-2 rounded-xl border p-2.5 transition focus-within:border-solar-red focus-within:ring-2 focus-within:ring-solar-red/15 ${
+          className={`relative flex flex-col gap-2 rounded-xl border p-2 transition focus-within:border-solar-red focus-within:ring-2 focus-within:ring-solar-red/15 ${
             isDraggingFiles
               ? "border-dashed border-solar-red bg-solar-red/5 ring-2 ring-solar-red/20"
               : "border-bea-border bg-bea-surface-subtle"
@@ -857,84 +851,63 @@ export function TargetAgentComposer({
             </div>
           )}
 
-          <textarea
-            ref={textareaRef}
-            rows={1}
-            value={input}
-            disabled={disabled || !hasEndpoint}
-            onChange={(e) => {
-              const nextVal = e.target.value;
-              const nextPos = e.target.selectionStart ?? nextVal.length;
-              setInput(nextVal);
-              setCursorPos(nextPos);
-              setDismissedMentionStart(null);
-              if (historyIndex !== -1) setHistoryIndex(-1);
-            }}
-            onClick={(e) => {
-              setCursorPos(e.currentTarget.selectionStart ?? input.length);
-            }}
-            onKeyUp={(e) => {
-              if (
-                e.key !== "ArrowUp" &&
-                e.key !== "ArrowDown" &&
-                e.key !== "Enter" &&
-                e.key !== "Escape" &&
-                e.key !== "Tab"
-              ) {
+          <div className="flex items-end gap-2">
+            <textarea
+              ref={textareaRef}
+              rows={1}
+              value={input}
+              disabled={disabled || !hasEndpoint}
+              onChange={(e) => {
+                const nextVal = e.target.value;
+                const nextPos = e.target.selectionStart ?? nextVal.length;
+                setInput(nextVal);
+                setCursorPos(nextPos);
+                setDismissedMentionStart(null);
+                if (historyIndex !== -1) setHistoryIndex(-1);
+              }}
+              onClick={(e) => {
                 setCursorPos(e.currentTarget.selectionStart ?? input.length);
+              }}
+              onKeyUp={(e) => {
+                if (
+                  e.key !== "ArrowUp" &&
+                  e.key !== "ArrowDown" &&
+                  e.key !== "Enter" &&
+                  e.key !== "Escape" &&
+                  e.key !== "Tab"
+                ) {
+                  setCursorPos(e.currentTarget.selectionStart ?? input.length);
+                }
+              }}
+              onKeyDown={handleKeyDown}
+              onPaste={handlePaste}
+              placeholder={
+                placeholder ||
+                (!hasEndpoint
+                  ? "Configure suite endpoint to chat with target agent..."
+                  : streaming
+                  ? "Target agent is responding..."
+                  : "Ask target agent, drop/paste files, or @ for fixtures... (Enter to send)")
               }
-            }}
-            onKeyDown={handleKeyDown}
-            onPaste={handlePaste}
-            placeholder={
-              placeholder ||
-              (!hasEndpoint
-                ? "Configure suite endpoint to chat with target agent..."
-                : streaming
-                ? "Target agent is responding... (you can annotate earlier turns on the left)"
-                : "Ask the target agent, drop/paste files, or type @ for fixtures / gs:// URIs... (Enter to send)")
-            }
-            aria-label="Prompt for target agent"
-            className="w-full resize-none border-0 bg-transparent px-1.5 py-1 text-sm leading-relaxed text-bea-text-strong placeholder:text-bea-text-secondary focus:outline-none disabled:cursor-not-allowed disabled:opacity-60"
-          />
-
-          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-bea-border/60 pt-2">
-            <div className="flex min-w-0 items-center gap-2 text-[11px] text-bea-text-secondary">
-              <span className="tag tag-neutral py-0 font-mono text-[10px]">
-                {activeEnvLabel}
-              </span>
-              {suiteName && (
-                <span className="truncate font-medium text-bea-text-strong">
-                  {suiteName}
-                </span>
-              )}
-              {endpointLabel && (
-                <span
-                  title={endpointLabel}
-                  className="hidden truncate font-mono sm:inline"
-                >
-                  · {endpointLabel}
-                </span>
-              )}
-              {uploadingCount > 0 ? (
-                <span className="inline-flex items-center gap-1 text-solar-red">
-                  <Loader2
-                    className="size-3 shrink-0 animate-spin"
-                    aria-hidden="true"
-                  />
-                  <span>Uploading...</span>
-                </span>
-              ) : (
-                projectId && (
-                  <span className="hidden text-[10px] text-bea-text-secondary md:inline">
-                    · Drop/paste files · @ fixtures / gs://
-                  </span>
-                )
-              )}
-            </div>
+              aria-label="Prompt for target agent"
+              className="min-w-0 flex-1 resize-none border-0 bg-transparent px-1.5 py-1.5 text-sm leading-5 text-bea-text-strong placeholder:text-bea-text-secondary focus:outline-none disabled:cursor-not-allowed disabled:opacity-60"
+            />
 
             <div className="flex shrink-0 items-center gap-1.5">
-              {turnsCount > 0 && (
+              {uploadingCount > 0 && (
+                <span
+                  title="Uploading attachments..."
+                  className="inline-flex shrink-0 items-center gap-1 text-[11px] font-medium text-solar-red"
+                >
+                  <Loader2
+                    className="size-3.5 shrink-0 animate-spin"
+                    aria-hidden="true"
+                  />
+                  <span className="hidden sm:inline">Uploading</span>
+                </span>
+              )}
+
+              {onResetSession && turnsCount > 0 && (
                 <button
                   type="button"
                   disabled={streaming || disabled}
@@ -944,11 +917,11 @@ export function TargetAgentComposer({
                     setUploadError(null);
                     onResetSession();
                   }}
-                  title="Clear current live session turns and reset agent session"
-                  className="btn btn-sm btn-ghost text-bea-text-secondary"
+                  title="Clear turns and reset agent session"
+                  aria-label="Reset session"
+                  className="btn btn-sm btn-icon btn-ghost text-bea-text-secondary hover:text-solar-red"
                 >
                   <RotateCcw className="size-3.5 shrink-0" aria-hidden="true" />
-                  <span>Reset Session</span>
                 </button>
               )}
 
@@ -956,7 +929,7 @@ export function TargetAgentComposer({
                 <button
                   type="button"
                   onClick={onStop}
-                  className="btn btn-sm btn-danger"
+                  className="btn btn-sm btn-danger shrink-0"
                 >
                   <Square className="size-3.5 shrink-0" aria-hidden="true" />
                   <span>Stop</span>
@@ -966,7 +939,7 @@ export function TargetAgentComposer({
                   type="button"
                   disabled={!canSend}
                   onClick={submitPrompt}
-                  className="btn btn-sm btn-primary"
+                  className="btn btn-sm btn-primary shrink-0"
                 >
                   <Send className="size-3.5 shrink-0" aria-hidden="true" />
                   <span>Send</span>
