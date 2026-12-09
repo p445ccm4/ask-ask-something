@@ -1,3 +1,3 @@
 """AskAsk* Workbench backend package."""
 
-__version__ = "1.15.5"
+__version__ = "1.16.0"
