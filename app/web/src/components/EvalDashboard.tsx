@@ -17,8 +17,6 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronRight,
-  ChevronsLeftRight,
-  ChevronsRightLeft,
   Clock,
   Database,
   Download,
@@ -32,9 +30,9 @@ import {
   History,
   Info,
   Layers,
+  ListChecks,
   Loader2,
   PanelLeftClose,
-  PanelLeftOpen,
   Paperclip,
   Pencil,
   Pin,
@@ -3694,44 +3692,6 @@ export function EvalDashboard({
     );
   };
 
-  const renderCommentsColumnToggle = () => (
-    <button
-      type="button"
-      onClick={() => {
-        closeAllMenus();
-        toggleCommentsColumn();
-      }}
-      title={
-        showCommentsColumn
-          ? "Hide expectations & comments column"
-          : "Show expectations & comments column"
-      }
-      aria-label={
-        showCommentsColumn
-          ? "Hide expectations and comments column"
-          : "Show expectations and comments column"
-      }
-      aria-pressed={!showCommentsColumn}
-      className={`btn btn-sm btn-icon ${
-        showCommentsColumn
-          ? "btn-secondary"
-          : "btn-secondary border-bea-blue/50 bg-bea-blue/10"
-      }`}
-    >
-      {showCommentsColumn ? (
-        <ChevronsRightLeft
-          className="size-3.5 shrink-0 text-bea-text-secondary"
-          aria-hidden="true"
-        />
-      ) : (
-        <ChevronsLeftRight
-          className="size-3.5 shrink-0 text-bea-blue"
-          aria-hidden="true"
-        />
-      )}
-    </button>
-  );
-
   return (
     <section className="flex min-h-0 flex-1 flex-col overflow-hidden">
       {/* LIVE EVAL RUN BANNER */}
@@ -3982,9 +3942,8 @@ export function EvalDashboard({
                 </div>
               </div>
 
-              {/* Morphed Draft Hero Right: Comments Config + Judge [⚖] + Save + Discard */}
+              {/* Morphed Draft Hero Right: Judge [⚖] + Save + Discard */}
               <div className="flex shrink-0 flex-wrap items-center gap-1.5 lg:flex-nowrap">
-                {renderCommentsColumnToggle()}
                 <button
                   type="button"
                   disabled={!canJudgeActiveDraft}
@@ -4839,9 +4798,6 @@ export function EvalDashboard({
                   />
                 </button>
 
-                {/* Expectations & Comments Visibility Dropdown */}
-                {renderCommentsColumnToggle()}
-
                 {/* Case Export Dropdown (icon-only + chevron) */}
                 <div className="relative" ref={detailExportMenuRef}>
                   <button
@@ -5466,19 +5422,39 @@ export function EvalDashboard({
       </div>
 
       {/* MAIN BODY: Unified Sidebar (Unsaved Drafts + Saved Cases) & Test Set Overview / Live Draft / Case Detail Pane */}
-      <div className="flex min-h-0 flex-1 overflow-hidden">
+      <div className="relative flex min-h-0 flex-1 overflow-hidden">
+        {sidebarCollapsed && (
+          <div className="pointer-events-none absolute top-3 left-0 z-30">
+            <button
+              type="button"
+              onClick={() => setSidebarCollapsed(false)}
+              title="Show Test Cases sidebar"
+              aria-label="Show Test Cases sidebar"
+              className="widget-shadow pointer-events-auto flex cursor-pointer flex-col items-center gap-2 rounded-r-xl rounded-l-none border border-l-0 border-[var(--bea-border-strong)] bg-bea-card py-3 pr-2 pl-2 text-xs font-bold text-bea-text-strong transition-[padding,border-color,background-color] hover:border-solar-red hover:bg-bea-surface-subtle hover:pr-2.5"
+            >
+              <ListChecks
+                className="size-3.5 shrink-0 text-solar-red"
+                aria-hidden="true"
+              />
+              <span className="block max-h-44 overflow-hidden leading-snug whitespace-nowrap text-ellipsis [writing-mode:vertical-rl]">
+                Test Cases
+              </span>
+            </button>
+          </div>
+        )}
+
         {/* Left Collapsible Sidebar */}
         <aside
-          className={`flex shrink-0 flex-col border-r border-bea-border bg-bea-surface-subtle transition-all duration-200 ${
-            sidebarCollapsed ? "w-12" : "w-[330px]"
+          inert={sidebarCollapsed}
+          aria-hidden={sidebarCollapsed || undefined}
+          className={`flex shrink-0 flex-col overflow-hidden bg-bea-surface-subtle transition-[width,opacity,border-color] duration-200 ease-out motion-reduce:transition-none ${
+            sidebarCollapsed
+              ? "pointer-events-none w-0 border-r-0 opacity-0"
+              : "w-[330px] border-r border-bea-border opacity-100"
           }`}
         >
-          <div
-            className={`flex items-center border-b border-bea-border px-3 py-2.5 ${
-              sidebarCollapsed ? "justify-center px-1" : "justify-between"
-            }`}
-          >
-            {!sidebarCollapsed && (
+          <div className="flex min-h-0 w-[330px] flex-1 flex-col">
+            <div className="flex items-center justify-between border-b border-bea-border px-3 py-2.5">
               <div className="flex items-center gap-2">
                 <span className="text-xs font-bold text-bea-text-strong">
                   Test Cases
@@ -5487,51 +5463,33 @@ export function EvalDashboard({
                   ({casesTotal + draftCases.length})
                 </span>
               </div>
-            )}
-            <div className="flex items-center gap-1">
-              {!sidebarCollapsed && resolvedSuiteId && (
+              <div className="flex items-center gap-1">
+                {resolvedSuiteId && (
+                  <button
+                    type="button"
+                    onClick={handleCreateDraftCase}
+                    title="New Test Case Draft (chat live with target agent)"
+                    aria-label="Add Test Case"
+                    className="btn btn-sm btn-icon btn-secondary"
+                  >
+                    <Plus
+                      className="size-3.5 shrink-0 text-solar-red"
+                      aria-hidden="true"
+                    />
+                  </button>
+                )}
                 <button
                   type="button"
-                  onClick={handleCreateDraftCase}
-                  title="New Test Case Draft (chat live with target agent)"
-                  aria-label="Add Test Case"
-                  className="btn btn-sm btn-icon btn-secondary"
+                  onClick={() => setSidebarCollapsed(true)}
+                  title="Collapse Test Cases sidebar"
+                  aria-label="Collapse Test Cases sidebar"
+                  className="btn btn-sm btn-icon btn-ghost"
                 >
-                  <Plus className="size-3.5 shrink-0 text-solar-red" aria-hidden="true" />
+                  <PanelLeftClose className="size-4 shrink-0" aria-hidden="true" />
                 </button>
-              )}
-              <button
-                type="button"
-                onClick={() => setSidebarCollapsed((v) => !v)}
-                title={sidebarCollapsed ? "Expand cases sidebar" : "Collapse sidebar"}
-                aria-label={sidebarCollapsed ? "Expand cases sidebar" : "Collapse sidebar"}
-                className="btn btn-sm btn-icon btn-ghost"
-              >
-                {sidebarCollapsed ? (
-                  <PanelLeftOpen className="size-4 shrink-0" />
-                ) : (
-                  <PanelLeftClose className="size-4 shrink-0" />
-                )}
-              </button>
+              </div>
             </div>
-          </div>
 
-          {sidebarCollapsed ? (
-            <div className="flex flex-col items-center gap-2 py-4">
-              <span
-                title={`Overall score: ${evaluatedCases > 0 ? `${scorePct}%` : "N/A"}`}
-                className={`font-mono text-xs font-extrabold tabular-nums ${getScoreToneClass(
-                  scorePct,
-                  evaluatedCases
-                )}`}
-              >
-                {evaluatedCases > 0 ? `${Math.round(scorePct)}%` : "—"}
-              </span>
-              <span className="font-mono text-[11px] text-bea-text-secondary tabular-nums">
-                {totalCases + draftCases.length}
-              </span>
-            </div>
-          ) : (
             <div className="flex min-h-0 flex-1 flex-col">
               {/* Sidebar Search + Single Icon Filter Button */}
               <div className="flex items-center gap-2 border-b border-bea-border p-3">
@@ -5965,7 +5923,7 @@ export function EvalDashboard({
                 )}
               </div>
             </div>
-          )}
+          </div>
         </aside>
 
         {/* Right Case Detail / Live Draft Pane */}
@@ -5975,7 +5933,11 @@ export function EvalDashboard({
             !overview?.has_questions &&
             !casesLoading &&
             casesTotal === 0) ? (
-            <div className="flex-1 overflow-y-auto p-5">
+            <div
+              className={`flex-1 overflow-y-auto p-5 transition-[padding] duration-200 ease-out motion-reduce:transition-none ${
+                sidebarCollapsed ? "pl-12" : ""
+              }`}
+            >
               <div className="card mx-auto mt-10 max-w-xl space-y-4 border-dashed p-8 text-center">
                 <div className="text-section-title">
                   {resolvedSuiteId
@@ -6048,6 +6010,8 @@ export function EvalDashboard({
                   streaming={activeDraft.streaming}
                   initialScrollPosition="bottom"
                   hideLeftMargin={!showCommentsColumn}
+                  onToggleLeftMargin={toggleCommentsColumn}
+                  hasOuterLeftTab={sidebarCollapsed}
                   renderLeftMargin={renderDraftLeftAside}
                   renderHeaderStart={renderDraftHeaderStart}
                   renderHeaderEnd={renderDraftHeaderEnd}
@@ -6086,7 +6050,11 @@ export function EvalDashboard({
               />
             </>
           ) : !selectedCaseId ? (
-            <div className="flex-1 overflow-y-auto p-6 pb-16">
+            <div
+              className={`flex-1 overflow-y-auto p-6 pb-16 transition-[padding] duration-200 ease-out motion-reduce:transition-none ${
+                sidebarCollapsed ? "pl-12" : ""
+              }`}
+            >
               <div className="mx-auto max-w-4xl space-y-5">
                 {/* Triage Header & Quick Actions */}
                 <div className="flex flex-wrap items-start justify-between gap-4">
@@ -6708,14 +6676,22 @@ export function EvalDashboard({
               </div>
             </div>
           ) : detailError ? (
-            <div className="flex-1 overflow-y-auto p-5">
+            <div
+              className={`flex-1 overflow-y-auto p-5 transition-[padding] duration-200 ease-out motion-reduce:transition-none ${
+                sidebarCollapsed ? "pl-12" : ""
+              }`}
+            >
               <div className="alert alert-danger mx-auto max-w-2xl text-xs">
                 <AlertTriangle className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
                 <span>{detailError}</span>
               </div>
             </div>
           ) : !displayCaseDetail ? (
-            <div className="flex-1 overflow-y-auto p-5">
+            <div
+              className={`flex-1 overflow-y-auto p-5 transition-[padding] duration-200 ease-out motion-reduce:transition-none ${
+                sidebarCollapsed ? "pl-12" : ""
+              }`}
+            >
               <div className="py-16 text-center text-xs text-bea-text-secondary">
                 Unable to load case detail for {selectedCaseId}.
               </div>
@@ -6727,7 +6703,11 @@ export function EvalDashboard({
                 (activeFollowUp &&
                   activeFollowUp.turns.length > 0 &&
                   !selectedJobId)) && (
-                <div className="shrink-0 space-y-1.5 border-b border-bea-border bg-bea-card px-5 py-2">
+                <div
+                  className={`shrink-0 space-y-1.5 border-b border-bea-border bg-bea-card px-5 py-2 transition-[padding] duration-200 ease-out motion-reduce:transition-none ${
+                    sidebarCollapsed ? "pl-11" : ""
+                  }`}
+                >
                   {promptError && !editingPromptKey && (
                     <div className="alert alert-danger items-center justify-between gap-2 py-1.5 text-xs">
                       <div className="flex items-start gap-2">
@@ -6945,6 +6925,8 @@ export function EvalDashboard({
                   )}
                   initialScrollPosition="top"
                   hideLeftMargin={!showCommentsColumn}
+                  onToggleLeftMargin={toggleCommentsColumn}
+                  hasOuterLeftTab={sidebarCollapsed}
                   renderLeftMargin={renderCaseLeftAside}
                   renderHeaderStart={renderCaseHeaderStart}
                   renderHeaderEnd={renderCaseHeaderEnd}

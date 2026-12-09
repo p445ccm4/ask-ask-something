@@ -8,7 +8,14 @@ import React, {
   useRef,
   useState,
 } from "react";
-import { AlertCircle, Check, Copy, Loader2 } from "lucide-react";
+import {
+  AlertCircle,
+  Check,
+  Copy,
+  Loader2,
+  PanelLeftClose,
+  Target,
+} from "lucide-react";
 import { LinkifiedText } from "@ag-workbench/components/LinkifiedText";
 import { ToolTimeline } from "@ag-workbench/components/ToolTimeline";
 import {
@@ -33,6 +40,8 @@ export interface EvalTranscriptCanvasProps {
   streaming?: boolean;
   initialScrollPosition?: "top" | "bottom";
   hideLeftMargin?: boolean;
+  onToggleLeftMargin?: () => void;
+  hasOuterLeftTab?: boolean;
   renderLeftMargin: (msg: ChatMessage, idx: number) => React.ReactNode;
   renderHeaderStart?: (msg: ChatMessage, idx: number) => React.ReactNode;
   renderHeaderEnd?: (msg: ChatMessage, idx: number) => React.ReactNode;
@@ -44,8 +53,19 @@ export interface EvalTranscriptCanvasProps {
   renderEmptyState?: () => React.ReactNode;
 }
 
-const GRID_COLS_CLASS =
-  "grid grid-cols-1 md:grid-cols-[248px_minmax(0,1fr)] lg:grid-cols-[276px_minmax(0,1fr)]";
+function getTranscriptGridClass(
+  hideLeftMargin: boolean,
+  hasOuterLeftTab: boolean,
+  hiddenOnMobile = false
+): string {
+  const display = hiddenOnMobile ? "hidden md:grid" : "grid grid-cols-1";
+  const cols = hideLeftMargin
+    ? "md:grid-cols-[0px_minmax(0,1fr)] lg:grid-cols-[0px_minmax(0,1fr)]"
+    : hasOuterLeftTab
+    ? "md:grid-cols-[276px_minmax(0,1fr)] lg:grid-cols-[304px_minmax(0,1fr)]"
+    : "md:grid-cols-[248px_minmax(0,1fr)] lg:grid-cols-[276px_minmax(0,1fr)]";
+  return `${display} transition-[grid-template-columns] duration-200 ease-out motion-reduce:transition-none ${cols}`;
+}
 
 export const TRANSCRIPT_FLOATING_ACTION_BTN_CLASS =
   "inline-flex size-7 shrink-0 items-center justify-center rounded-lg border border-bea-border bg-bea-card text-bea-text-secondary shadow-2xs transition opacity-0 enabled:cursor-pointer disabled:cursor-not-allowed hover:border-solar-red/40 hover:bg-bea-canvas hover:text-bea-text-strong group-hover/msg:opacity-100 group-focus-within/msg:opacity-100 focus-visible:opacity-100 group-hover/msg:disabled:opacity-40 group-focus-within/msg:disabled:opacity-40 [@media(hover:none)]:opacity-100";
@@ -105,6 +125,7 @@ const TranscriptTurnRow = React.memo(function TranscriptTurnRow({
   msg,
   idx,
   hideLeftMargin = false,
+  hasOuterLeftTab = false,
   leftMarginNode,
   headerStartNode,
   headerEndNode,
@@ -117,6 +138,7 @@ const TranscriptTurnRow = React.memo(function TranscriptTurnRow({
   msg: ChatMessage;
   idx: number;
   hideLeftMargin?: boolean;
+  hasOuterLeftTab?: boolean;
   leftMarginNode: React.ReactNode;
   headerStartNode: React.ReactNode;
   headerEndNode: React.ReactNode;
@@ -127,7 +149,7 @@ const TranscriptTurnRow = React.memo(function TranscriptTurnRow({
   assistantBubbleClassName: string;
 }) {
   const isUser = msg.role === "user";
-  const rowGridClass = hideLeftMargin ? "grid grid-cols-1" : GRID_COLS_CLASS;
+  const rowGridClass = getTranscriptGridClass(hideLeftMargin, hasOuterLeftTab);
   const hasCopy = Boolean(msg.content);
 
   if (isUser) {
@@ -146,15 +168,21 @@ const TranscriptTurnRow = React.memo(function TranscriptTurnRow({
     return (
       <div data-msg-idx={idx} data-turn-msg-idx={idx} className={rowGridClass}>
         {/* Continuous Left Margin Gutter (empty spacer for user rows on desktop) */}
-        {!hideLeftMargin && (
-          <div
-            aria-hidden="true"
-            className="hidden bg-bea-canvas/85 md:block md:border-r md:border-dotted md:border-bea-border-strong"
-          />
-        )}
+        <div
+          aria-hidden="true"
+          className={`hidden overflow-hidden bg-bea-canvas/85 transition-opacity duration-200 ease-out motion-reduce:transition-none md:block ${
+            hideLeftMargin
+              ? "pointer-events-none border-r-0 opacity-0"
+              : "opacity-100 md:border-r md:border-dotted md:border-bea-border-strong"
+          }`}
+        />
 
         {/* Right Main Conversation Canvas */}
-        <div className="min-w-0 bg-bea-card px-4 pt-3.5 pb-1.5 sm:px-5">
+        <div
+          className={`min-w-0 bg-bea-card pt-3.5 pb-1.5 transition-[padding] duration-200 ease-out motion-reduce:transition-none ${
+            hideLeftMargin ? "pr-4 pl-11 sm:pr-5 sm:pl-11" : "px-4 sm:px-5"
+          }`}
+        >
           <div className="flex justify-end">
             <div
               className={`group/msg flex w-full min-w-0 items-stretch justify-end gap-1.5 ${
@@ -226,24 +254,32 @@ const TranscriptTurnRow = React.memo(function TranscriptTurnRow({
   return (
     <div data-msg-idx={idx} className={rowGridClass}>
       {/* Left Margin Comment Gutter */}
-      {!hideLeftMargin && (
-        <div className="relative order-2 bg-bea-canvas/85 px-3 pt-1 pb-3 md:order-1 md:border-r md:border-dotted md:border-bea-border-strong md:py-2.5">
-          {leftMarginNode && (
-            <>
-              <span
-                aria-hidden="true"
-                className="pointer-events-none absolute top-8 right-0 hidden w-3 border-t border-dotted border-bea-border-strong md:block"
-              />
-              {leftMarginNode}
-            </>
-          )}
-        </div>
-      )}
+      <div
+        inert={hideLeftMargin}
+        aria-hidden={hideLeftMargin || undefined}
+        className={`relative order-2 min-w-0 overflow-hidden bg-bea-canvas/85 transition-[opacity,padding,border-color] duration-200 ease-out motion-reduce:transition-none md:order-1 ${
+          hideLeftMargin
+            ? "pointer-events-none max-h-0 border-r-0 p-0 opacity-0 md:max-h-none md:py-2.5"
+            : `px-3 pt-1 pb-3 opacity-100 md:border-r md:border-dotted md:border-bea-border-strong md:py-2.5 ${
+                hasOuterLeftTab ? "md:pr-3 md:pl-10" : ""
+              }`
+        }`}
+      >
+        {leftMarginNode && (
+          <div className="relative md:w-[223px] lg:w-[251px]">
+            <span
+              aria-hidden="true"
+              className="pointer-events-none absolute top-[22px] -right-3 hidden w-3 border-t border-dotted border-bea-border-strong md:block"
+            />
+            {leftMarginNode}
+          </div>
+        )}
+      </div>
 
       {/* Right Main Agent Response Canvas (intentionally no hover visual effects) */}
       <div
-        className={`min-w-0 bg-bea-card px-4 pt-1.5 pb-3.5 sm:px-5 md:py-2.5 ${
-          hideLeftMargin ? "" : "order-1 md:order-2"
+        className={`order-1 min-w-0 bg-bea-card pt-1.5 pb-3.5 transition-[padding] duration-200 ease-out motion-reduce:transition-none md:order-2 md:py-2.5 ${
+          hideLeftMargin ? "pr-4 pl-11 sm:pr-5 sm:pl-11" : "px-4 sm:px-5"
         }`}
       >
         <div className="group/msg flex min-w-0 items-stretch gap-1.5">
@@ -347,6 +383,8 @@ export function EvalTranscriptCanvas({
   streaming = false,
   initialScrollPosition = "top",
   hideLeftMargin = false,
+  onToggleLeftMargin,
+  hasOuterLeftTab = false,
   renderLeftMargin,
   renderHeaderStart,
   renderHeaderEnd,
@@ -383,92 +421,152 @@ export function EvalTranscriptCanvas({
     }
   }, [conversationKey, messages.length, streaming, initialScrollPosition]);
 
+  const collapsedExpectedTab =
+    hideLeftMargin && onToggleLeftMargin ? (
+      <div
+        className={`pointer-events-none absolute left-0 z-20 transition-[top] duration-200 ease-out motion-reduce:transition-none ${
+          hasOuterLeftTab ? "top-36" : "top-10"
+        }`}
+      >
+        <button
+          type="button"
+          onClick={onToggleLeftMargin}
+          title="Show Expected & AI Review column"
+          aria-label="Show Expected & AI Review column"
+          className="widget-shadow pointer-events-auto flex cursor-pointer flex-col items-center gap-2 rounded-r-xl rounded-l-none border border-l-0 border-[var(--bea-border-strong)] bg-bea-card py-3 pr-2 pl-2 text-xs font-bold text-bea-text-strong transition-[padding,border-color,background-color] hover:border-solar-red hover:bg-bea-surface-subtle hover:pr-2.5"
+        >
+          <Target className="size-3.5 shrink-0 text-solar-red" aria-hidden="true" />
+          <span className="block max-h-44 overflow-hidden leading-snug whitespace-nowrap text-ellipsis [writing-mode:vertical-rl]">
+            Expected
+          </span>
+        </button>
+      </div>
+    ) : null;
+
   if (messages.length === 0 && renderEmptyState) {
     return (
-      <div ref={scrollRef} className="min-h-0 flex-1 overflow-y-auto">
-        {renderEmptyState()}
+      <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden bg-bea-card">
+        {collapsedExpectedTab}
+        <div ref={scrollRef} className="min-h-0 flex-1 overflow-y-auto">
+          {renderEmptyState()}
+        </div>
       </div>
     );
   }
 
   return (
-    <div
-      ref={scrollRef}
-      className="min-h-0 flex-1 overflow-y-auto bg-bea-card"
-    >
-      <div className="flex min-h-full flex-col">
-        {/* Continuous Column Header Strip */}
-        <div
-          className={`sticky top-0 z-10 hidden border-b border-dotted border-bea-border-strong/80 ${
-            hideLeftMargin
-              ? "md:grid md:grid-cols-1"
-              : "md:grid md:grid-cols-[248px_minmax(0,1fr)] lg:grid-cols-[276px_minmax(0,1fr)]"
-          }`}
-        >
-          {!hideLeftMargin && (
-            <div className="bg-bea-canvas/95 px-3 py-1.5 text-[10px] font-bold tracking-wide text-bea-text-secondary uppercase backdrop-blur-xs md:border-r md:border-dotted md:border-bea-border-strong">
-              Expected &amp; AI Review
-            </div>
-          )}
-          <div className="bg-bea-card/95 px-5 py-1.5 text-[10px] font-bold tracking-wide text-bea-text-secondary uppercase backdrop-blur-xs">
-            Conversation &amp; Agent Output
-          </div>
-        </div>
-
-        {/* Turn Rows */}
-        <div className="flex flex-1 flex-col">
-          {messages.map((msg, idx) => (
-            <TranscriptTurnRow
-              key={`${conversationKey}:${idx}:${msg.role}`}
-              msg={msg}
-              idx={idx}
-              hideLeftMargin={hideLeftMargin}
-              leftMarginNode={
-                !hideLeftMargin && msg.role === "assistant"
-                  ? renderLeftMargin(msg, idx)
-                  : null
-              }
-              headerStartNode={
-                renderHeaderStart ? renderHeaderStart(msg, idx) : null
-              }
-              headerEndNode={
-                renderHeaderEnd ? renderHeaderEnd(msg, idx) : null
-              }
-              floatingActionsNode={
-                renderFloatingActions ? renderFloatingActions(msg, idx) : null
-              }
-              userBodyNode={
-                msg.role === "user" && renderUserBody
-                  ? renderUserBody(msg, idx)
-                  : undefined
-              }
-              assistantEmptyNode={
-                msg.role === "assistant" && renderAssistantEmpty
-                  ? renderAssistantEmpty(msg, idx)
-                  : undefined
-              }
-              footerNode={renderFooter ? renderFooter(msg, idx) : null}
-              assistantBubbleClassName={
-                msg.role === "assistant" && getAssistantBubbleClassName
-                  ? getAssistantBubbleClassName(msg, idx)
-                  : ""
-              }
-            />
-          ))}
-
-          {/* Fill remaining vertical height so the dotted vertical gutter extends to bottom */}
+    <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden bg-bea-card">
+      {collapsedExpectedTab}
+      <div
+        ref={scrollRef}
+        className="min-h-0 flex-1 overflow-y-auto bg-bea-card"
+      >
+        <div className="flex min-h-full flex-col">
+          {/* Continuous Column Header Strip */}
           <div
-            className={`${
-              hideLeftMargin ? "grid grid-cols-1" : GRID_COLS_CLASS
-            } flex-1`}
+            className={`sticky top-0 z-10 border-b border-dotted border-bea-border-strong/80 ${getTranscriptGridClass(
+              hideLeftMargin,
+              hasOuterLeftTab,
+              true
+            )}`}
           >
-            {!hideLeftMargin && (
+            <div
+              inert={hideLeftMargin}
+              aria-hidden={hideLeftMargin || undefined}
+              className={`flex min-w-0 items-center overflow-hidden bg-bea-canvas/95 py-1.5 backdrop-blur-xs transition-[opacity,padding,border-color] duration-200 ease-out motion-reduce:transition-none ${
+                hideLeftMargin
+                  ? "pointer-events-none border-r-0 px-0 opacity-0"
+                  : `opacity-100 md:border-r md:border-dotted md:border-bea-border-strong ${
+                      hasOuterLeftTab ? "pr-3 pl-10" : "px-3"
+                    }`
+              }`}
+            >
+              <div className="flex min-w-0 items-center justify-between gap-2 md:w-[223px] lg:w-[251px]">
+                <span className="truncate text-[10px] font-bold tracking-wide text-bea-text-secondary uppercase">
+                  Expected &amp; AI Review
+                </span>
+                {onToggleLeftMargin && (
+                  <button
+                    type="button"
+                    onClick={onToggleLeftMargin}
+                    title="Collapse Expected & AI Review column"
+                    aria-label="Collapse Expected & AI Review column"
+                    className="inline-flex size-5 shrink-0 cursor-pointer items-center justify-center rounded text-bea-text-secondary transition hover:bg-bea-surface-subtle hover:text-bea-text-strong"
+                  >
+                    <PanelLeftClose
+                      className="size-3.5 shrink-0"
+                      aria-hidden="true"
+                    />
+                  </button>
+                )}
+              </div>
+            </div>
+            <div
+              className={`flex items-center bg-bea-card/95 py-1.5 text-[10px] font-bold tracking-wide text-bea-text-secondary uppercase backdrop-blur-xs transition-[padding] duration-200 ease-out motion-reduce:transition-none ${
+                hideLeftMargin ? "pr-5 pl-11" : "px-5"
+              }`}
+            >
+              Conversation &amp; Agent Output
+            </div>
+          </div>
+
+          {/* Turn Rows */}
+          <div className="flex flex-1 flex-col">
+            {messages.map((msg, idx) => (
+              <TranscriptTurnRow
+                key={`${conversationKey}:${idx}:${msg.role}`}
+                msg={msg}
+                idx={idx}
+                hideLeftMargin={hideLeftMargin}
+                hasOuterLeftTab={hasOuterLeftTab}
+                leftMarginNode={
+                  msg.role === "assistant" ? renderLeftMargin(msg, idx) : null
+                }
+                headerStartNode={
+                  renderHeaderStart ? renderHeaderStart(msg, idx) : null
+                }
+                headerEndNode={
+                  renderHeaderEnd ? renderHeaderEnd(msg, idx) : null
+                }
+                floatingActionsNode={
+                  renderFloatingActions ? renderFloatingActions(msg, idx) : null
+                }
+                userBodyNode={
+                  msg.role === "user" && renderUserBody
+                    ? renderUserBody(msg, idx)
+                    : undefined
+                }
+                assistantEmptyNode={
+                  msg.role === "assistant" && renderAssistantEmpty
+                    ? renderAssistantEmpty(msg, idx)
+                    : undefined
+                }
+                footerNode={renderFooter ? renderFooter(msg, idx) : null}
+                assistantBubbleClassName={
+                  msg.role === "assistant" && getAssistantBubbleClassName
+                    ? getAssistantBubbleClassName(msg, idx)
+                    : ""
+                }
+              />
+            ))}
+
+            {/* Fill remaining vertical height so the dotted vertical gutter extends to bottom */}
+            <div
+              className={`${getTranscriptGridClass(
+                hideLeftMargin,
+                hasOuterLeftTab
+              )} flex-1`}
+            >
               <div
                 aria-hidden="true"
-                className="hidden bg-bea-canvas/85 md:block md:border-r md:border-dotted md:border-bea-border-strong"
+                className={`hidden overflow-hidden bg-bea-canvas/85 transition-opacity duration-200 ease-out motion-reduce:transition-none md:block ${
+                  hideLeftMargin
+                    ? "pointer-events-none border-r-0 opacity-0"
+                    : "opacity-100 md:border-r md:border-dotted md:border-bea-border-strong"
+                }`}
               />
-            )}
-            <div className="bg-bea-card" />
+              <div className="bg-bea-card" />
+            </div>
           </div>
         </div>
       </div>
