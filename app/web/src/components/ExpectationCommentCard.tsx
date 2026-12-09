@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
   Check,
@@ -8,6 +8,7 @@ import {
   Pencil,
   X,
 } from "lucide-react";
+import { resolveExpectationEditTransition } from "@/lib/expectationEditState";
 import type { EvalReview } from "@/lib/types";
 
 export interface ExpectationCommentCardProps {
@@ -54,18 +55,31 @@ export const ExpectationCommentCard = React.memo(function ExpectationCommentCard
   placeholder = "Describe what a good answer should include...",
 }: ExpectationCommentCardProps) {
   const [editing, setEditing] = useState(false);
+  const saveInFlightRef = useRef(false);
 
   const trimmed = expectation.trim();
   const isMissing = trimmed.length === 0;
   const isDirty =
     originalExpectation !== undefined && expectation !== originalExpectation;
+  const hasSaveHandler = Boolean(onSaveExpectation);
+  const hasSaveError = Boolean(saveError);
 
-  // Exit inline edit mode automatically once a save completes cleanly
+  // Exit inline edit mode automatically once an in-flight save completes cleanly
   useEffect(() => {
-    if (!saving && !isDirty && !saveError && editing && onSaveExpectation) {
-      setEditing(false);
+    const next = resolveExpectationEditTransition({
+      editing,
+      saveInFlight: saveInFlightRef.current,
+      editable,
+      hasSaveHandler,
+      saving,
+      isDirty,
+      hasSaveError,
+    });
+    saveInFlightRef.current = next.saveInFlight;
+    if (next.editing !== editing) {
+      setEditing(next.editing);
     }
-  }, [saving, isDirty, saveError, editing, onSaveExpectation]);
+  }, [editing, editable, hasSaveHandler, saving, isDirty, hasSaveError]);
 
   const statusUpper = (review?.status || "PENDING").toUpperCase();
   const hasEvaluatedStatus =
