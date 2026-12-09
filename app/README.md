@@ -209,3 +209,8 @@ cd app/agent-service && UV_PYTHON_INSTALL_DIR=/tmp/uv-python uv run pytest -v
 # Next.js lint & production build
 cd app/web && npm run lint && npm run build
 ```
+
+## Production Blue-Green CI/CD
+
+For hosting `ask-ask-something` on a dedicated Google Cloud Workbench instance with zero-downtime updates via `gcs://` (`prod` branch), `systemd-socket-proxyd`, and shared `ASK_WORKBENCH_DATA_DIR`, see [`docs/production-cicd.md`](../docs/production-cicd.md).
+
