@@ -204,7 +204,7 @@ export function ProjectWorkbenchView({
 }: ProjectWorkbenchViewProps) {
   const router = useRouter();
   const searchParams = useSearchParams();
-  const { projects, projectsLoading, reloadProjects } = useProjects();
+  const { projects, projectsLoading, hostVersion, reloadProjects } = useProjects();
 
   const normalizedRouteId = routeProjectId.trim();
   const activeProjectId = useMemo(
@@ -987,6 +987,7 @@ export function ProjectWorkbenchView({
         projects={projects}
         activeProjectId={activeProjectId}
         activeEnv={activeEnv}
+        hostVersion={wb.health?.host_version ?? hostVersion}
         onSelectProject={handleSelectProject}
         onSelectEnv={handleSelectEnv}
         onOpenConfig={() => setConfigModalOpen(true)}

@@ -105,9 +105,14 @@ def test_fastapi_endpoints_projects_eval_xlsx_and_workbench(tmp_path: Path) -> N
     app = create_app(settings)
     client = TestClient(app)
 
+    from ask_workbench import __version__ as ask_version
+
     h = client.get("/health")
     assert h.status_code == 200
     assert h.json()["status"] == "ok"
+    assert h.json()["host_version"]["name"] == "AskAsk* Workbench"
+    assert h.json()["host_version"]["version"] == ask_version
+    assert h.json()["host_version"]["commit"]
     assert len(h.json()["available_models"]) >= 3
     assert h.json()["web_search"]["available"] is True
 

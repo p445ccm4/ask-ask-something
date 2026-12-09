@@ -6,6 +6,7 @@ export type {
   ConversationRecord,
   ConversationSummary,
   ExecutionMode,
+  HostAppVersionInfo,
   ModelOption,
   PendingApprovalItem,
   SandboxStatus,
@@ -14,6 +15,7 @@ export type {
   ToolEvent,
   WorkbenchHealthStatus as HealthStatus,
   WorkbenchNotificationControl,
+  WorkbenchVersionInfo,
   WorkspaceFileItem,
 } from "@ag-workbench/types";
 export type { BrowserIconStatus } from "@ag-workbench/utils/browserStatusIcon";

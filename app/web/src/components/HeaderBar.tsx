@@ -3,6 +3,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import {
+  AlertTriangle,
   ArrowLeft,
   Check,
   ChevronDown,
@@ -14,6 +15,11 @@ import {
   Settings2,
   Sparkles,
 } from "lucide-react";
+import { useOptionalProjects } from "@/components/ProjectsProvider";
+import {
+  APP_UI_VERSION,
+  resolveAskHeaderVersionBadge,
+} from "@/lib/appVersion";
 import {
   getHomePickerHref,
   getNewProjectHref,
@@ -23,6 +29,7 @@ import {
   ENV_LABELS,
   ENV_ORDER,
   type EnvName,
+  type HostAppVersionInfo,
   type ProjectSummary,
 } from "@/lib/types";
 
@@ -31,6 +38,7 @@ interface HeaderBarProps {
   projects: ProjectSummary[];
   activeProjectId?: string;
   activeEnv?: EnvName;
+  hostVersion?: HostAppVersionInfo | null;
   onSelectProject?: (projectId: string) => void;
   onSelectEnv?: (env: EnvName) => void;
   onOpenConfig?: () => void;
@@ -48,6 +56,7 @@ export function HeaderBar({
   projects,
   activeProjectId = "",
   activeEnv = "dev",
+  hostVersion,
   onSelectProject,
   onSelectEnv,
   onOpenConfig,
@@ -55,6 +64,13 @@ export function HeaderBar({
 }: HeaderBarProps) {
   const [switcherOpen, setSwitcherOpen] = useState(false);
   const switcherRef = useRef<HTMLDivElement | null>(null);
+  const projectsCtx = useOptionalProjects();
+  const resolvedHostVersion =
+    hostVersion !== undefined ? hostVersion : projectsCtx?.hostVersion ?? null;
+  const versionBadge = resolveAskHeaderVersionBadge(
+    APP_UI_VERSION,
+    resolvedHostVersion
+  );
 
   useEffect(() => {
     if (!switcherOpen) return;
@@ -113,19 +129,37 @@ export function HeaderBar({
             />
           </Link>
           <div className="leading-tight">
-            <Link
-              href={getHomePickerHref()}
-              target={currentRoute === "project" ? "_blank" : undefined}
-              rel={currentRoute === "project" ? "noopener noreferrer" : undefined}
-              title={
-                currentRoute === "project"
-                  ? "Browse all projects in a new tab"
-                  : "Browse all projects"
-              }
-              className="solar-on-white block rounded-sm text-sm font-extrabold tracking-tight focus:outline-none focus-visible:ring-2 focus-visible:ring-solar-red"
-            >
-              AskAsk* Workbench
-            </Link>
+            <div className="flex flex-wrap items-center gap-2">
+              <Link
+                href={getHomePickerHref()}
+                target={currentRoute === "project" ? "_blank" : undefined}
+                rel={currentRoute === "project" ? "noopener noreferrer" : undefined}
+                title={
+                  currentRoute === "project"
+                    ? "Browse all projects in a new tab"
+                    : "Browse all projects"
+                }
+                className="solar-on-white block rounded-sm text-sm font-extrabold tracking-tight focus:outline-none focus-visible:ring-2 focus-visible:ring-solar-red"
+              >
+                AskAsk* Workbench
+              </Link>
+              {versionBadge && (
+                <span
+                  title={versionBadge.tooltip}
+                  className={`ag-tag font-mono tabular-nums ${
+                    versionBadge.mismatch ? "ag-tag-warning" : "ag-tag-neutral"
+                  }`}
+                >
+                  {versionBadge.mismatch && (
+                    <AlertTriangle
+                      className="size-3.5 shrink-0"
+                      aria-hidden="true"
+                    />
+                  )}
+                  <span>{versionBadge.label}</span>
+                </span>
+              )}
+            </div>
             <div className="text-[11px] font-medium text-bea-text-secondary">
               Multi-Env Eval &amp; Maintainer
             </div>

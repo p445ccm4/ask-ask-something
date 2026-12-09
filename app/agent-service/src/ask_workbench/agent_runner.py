@@ -24,9 +24,11 @@ from ag_workbench.runner import (
     is_destructive_command,
 )
 
-from . import xlsx_codec
+from ag_workbench.version import resolve_workbench_version
+
+from . import __version__, xlsx_codec
 from .ask_workbench_db import VALID_ENVS, EnvName
-from .config import SKILLS_ROOT
+from .config import REPO_ROOT, SKILLS_ROOT
 from .deploy_service import compare_envs as _compare_envs
 from .eval_service import EvalRunRequest, EvalService
 from .workspaces import (
@@ -903,6 +905,8 @@ def build_workbench_hooks(
 
         return await asyncio.to_thread(_collect_git)
 
+    host_info = resolve_workbench_version(repo_root=REPO_ROOT)
+
     return WorkbenchHooks(
         resolve_workspace=_resolve_ws,
         build_system_instructions=_build_sys_instructions,
@@ -913,4 +917,7 @@ def build_workbench_hooks(
         resolve_skills_paths=_resolve_skills,
         destructive_reason=_ASK_DESTRUCTIVE_REASON,
         on_turn_mutated=_on_mutated,
+        host_name="AskAsk* Workbench",
+        host_version=__version__,
+        host_commit=host_info.commit,
     )
