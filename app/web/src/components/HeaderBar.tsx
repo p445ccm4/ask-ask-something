@@ -120,7 +120,7 @@ export function HeaderBar({
                 ? "Browse all projects in a new tab"
                 : "Browse all projects"
             }
-            className="white-on-solar flex size-9 shrink-0 items-center justify-center rounded-lg text-xs font-extrabold tracking-tight shadow-xs transition hover:opacity-95"
+            className="white-on-solar flex size-8 shrink-0 items-center justify-center rounded-lg text-xs font-extrabold tracking-tight shadow-xs transition hover:opacity-95"
           >
             <span className="leading-none">A</span>
             <Sparkles
@@ -145,8 +145,10 @@ export function HeaderBar({
             {versionBadge && (
               <span
                 title={versionBadge.tooltip}
-                className={`tag py-0.5 font-mono text-[11px] leading-none tabular-nums select-none ${
-                  versionBadge.mismatch ? "tag-warning" : "tag-neutral"
+                className={`inline-flex items-center justify-center gap-1.5 font-mono text-[11px] font-medium leading-none tabular-nums ${
+                  versionBadge.mismatch
+                    ? "text-[#9A4D00] dark:text-amber-400"
+                    : "text-bea-text-secondary"
                 }`}
               >
                 {versionBadge.mismatch && (
