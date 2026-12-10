@@ -18,6 +18,7 @@ import {
   ChevronDown,
   ChevronRight,
   Clock,
+  Copy,
   Database,
   Download,
   FileCode2,
@@ -220,6 +221,39 @@ function getBubbleToneClass(status?: string): string {
     return "border-solar-red/45 border-l-4 border-l-solar-red bg-solar-red/[0.04]";
   }
   return "border-bea-border bg-bea-card";
+}
+
+function getSidebarCardToneClass(
+  status: string | undefined,
+  isSelected: boolean,
+  isLive = false,
+  isDraft = false
+): string {
+  const s = (status || "PENDING").toUpperCase();
+  const borderKind = isDraft ? "border-dashed" : "";
+  if (isLive) {
+    return isSelected
+      ? `border-solar-orange ${borderKind} border-l-4 bg-bea-card shadow-xs ring-1 ring-solar-orange/20`
+      : `border-solar-orange/60 ${borderKind} bg-bea-card hover:border-solar-orange`;
+  }
+  if (s === "PASS") {
+    return isSelected
+      ? `border-bea-emerald ${borderKind} border-l-4 bg-bea-card shadow-xs ring-1 ring-bea-emerald/20`
+      : `border-bea-emerald/45 ${borderKind} bg-bea-card hover:border-bea-emerald/80`;
+  }
+  if (s === "PARTIAL") {
+    return isSelected
+      ? `border-solar-orange ${borderKind} border-l-4 bg-bea-card shadow-xs ring-1 ring-solar-orange/20`
+      : `border-solar-orange/50 ${borderKind} bg-bea-card hover:border-solar-orange`;
+  }
+  if (s === "FAIL") {
+    return isSelected
+      ? `border-solar-red ${borderKind} border-l-4 bg-bea-card shadow-xs ring-1 ring-solar-red/20`
+      : `border-solar-red/45 ${borderKind} bg-bea-card hover:border-solar-red/80`;
+  }
+  return isSelected
+    ? `border-bea-border-strong ${borderKind} border-l-4 bg-bea-card shadow-xs ring-1 ring-bea-border-strong/25`
+    : `border-bea-border ${borderKind} bg-bea-card hover:border-bea-border-strong`;
 }
 
 function renderStatusSemanticIcon(status?: string, sizeClass = "size-3.5") {
@@ -487,13 +521,25 @@ export function EvalDashboard({
   // AI review expansion state in Cases view
   const [judgeSummaryExpanded, setJudgeSummaryExpanded] = useState(false);
 
-  // Inline Tags editing (for active draft in Playground mode)
+  // Inline Tags editing (Playground draft & Latest Result case)
   const [editingDraftTags, setEditingDraftTags] = useState(false);
   const [draftTagsInput, setDraftTagsInput] = useState("");
+  const [editingCaseTags, setEditingCaseTags] = useState(false);
+  const [caseTagsInput, setCaseTagsInput] = useState("");
+  const [savingCaseTags, setSavingCaseTags] = useState(false);
 
-  // Inline user prompt editing (Playground mode)
+  // In-place Expected Answer edits on Latest Result cases
+  const [caseDraftExpectations, setCaseDraftExpectations] = useState<
+    Record<number, string>
+  >({});
+  const [caseSaveState, setCaseSaveState] = useState<
+    Record<number, { saving: boolean; error: string | null }>
+  >({});
+
+  // Inline user prompt editing (Playground mode & Latest Result in-place edit)
   const [editingPromptKey, setEditingPromptKey] = useState<string | null>(null);
   const [editingPromptText, setEditingPromptText] = useState("");
+  const [savingPrompt, setSavingPrompt] = useState(false);
   const [promptError, setPromptError] = useState<string | null>(null);
 
   // Save/Promote modal for promoting an unsaved Playground draft to SQLite
@@ -718,16 +764,19 @@ export function EvalDashboard({
     };
   }, []);
 
-  // Reset inline edit state when selected case changes
+  // Reset inline edit state when selected case, job snapshot, or suite changes
   useEffect(() => {
     setJudgeSummaryExpanded(false);
     setEditingDraftTags(false);
+    setEditingCaseTags(false);
+    setCaseDraftExpectations({});
+    setCaseSaveState({});
     setEditingPromptKey(null);
     setEditingPromptText("");
     setPromptError(null);
     setDraftActionMenuOpen(false);
     setSelectedIterRun(null);
-  }, [selectedCaseId]);
+  }, [selectedCaseId, selectedJobId, resolvedSuiteId]);
 
   // Debounce case search
   useEffect(() => {
@@ -1258,7 +1307,13 @@ export function EvalDashboard({
     setSidebarCollapsed(false);
   }, [closeAllMenus, displayCaseDetail, visibleTurns, cases]);
 
-  // Case Detail MessageList adapter (frozen read-only in Latest & Legacy Result modes)
+  // In-place editing is enabled on Latest Result (non-live, non-snapshot);
+  // Legacy Run Snapshots stay strictly read-only.
+  const canEditCaseInPlace = Boolean(
+    displayCaseDetail && !selectedJobId && !isViewingLiveRun
+  );
+
+  // Case Detail MessageList adapter
   const caseTranscript = useMemo(
     () => turnsToChatMessages<EvalTurnResult>(visibleTurns),
     [visibleTurns]
@@ -1266,8 +1321,272 @@ export function EvalDashboard({
 
   const isDraftBusy = Boolean(activeDraft?.streaming || activeDraft?.judging);
 
+  const patchActiveCase = useCallback(
+    async (
+      caseId: string,
+      payload: { tags?: string[]; turns?: Array<Record<string, unknown>> }
+    ) => {
+      if (!projectId || !resolvedSuiteId) return null;
+      const res = await fetch(
+        apiUrl(
+          `/api/projects/${encodeURIComponent(
+            projectId
+          )}/eval/suites/${encodeURIComponent(
+            resolvedSuiteId
+          )}/cases/${encodeURIComponent(caseId)}`
+        ),
+        {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        }
+      );
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.detail || "Failed to update eval case");
+      }
+      if (data.case) {
+        setCaseDetail(data.case as EvalCaseDetail);
+      }
+      onRefresh();
+      return data.case as EvalCaseDetail;
+    },
+    [projectId, resolvedSuiteId, onRefresh]
+  );
+
+  const handleSaveCaseTurnExpectation = useCallback(
+    async (turnNum: number) => {
+      if (
+        !projectId ||
+        !resolvedSuiteId ||
+        !displayCaseDetail ||
+        selectedJobId ||
+        isViewingLiveRun
+      ) {
+        return;
+      }
+      const baseTurns = displayCaseDetail.turns || [];
+      if (!baseTurns.some((t) => t.turn === turnNum)) return;
+
+      const updatedTurns = baseTurns.map((t) => ({
+        turn: t.turn,
+        question: t.question,
+        expected: (
+          caseDraftExpectations[t.turn] ?? getTurnExpectation(t)
+        ).trim(),
+        ...(t.attachments && t.attachments.length > 0
+          ? { attachments: t.attachments }
+          : {}),
+      }));
+
+      setCaseSaveState((prev) => ({
+        ...prev,
+        [turnNum]: { saving: true, error: null },
+      }));
+
+      try {
+        await patchActiveCase(displayCaseDetail.id, { turns: updatedTurns });
+        setCaseDraftExpectations({});
+        setCaseSaveState((prev) => ({
+          ...prev,
+          [turnNum]: { saving: false, error: null },
+        }));
+      } catch (err) {
+        setCaseSaveState((prev) => ({
+          ...prev,
+          [turnNum]: {
+            saving: false,
+            error: err instanceof Error ? err.message : String(err),
+          },
+        }));
+      }
+    },
+    [
+      projectId,
+      resolvedSuiteId,
+      displayCaseDetail,
+      selectedJobId,
+      isViewingLiveRun,
+      caseDraftExpectations,
+      patchActiveCase,
+    ]
+  );
+
+  const handleSaveCaseTagsList = useCallback(
+    async (nextTags: string[]) => {
+      if (
+        !projectId ||
+        !resolvedSuiteId ||
+        !displayCaseDetail ||
+        selectedJobId ||
+        isViewingLiveRun
+      ) {
+        return;
+      }
+      setSavingCaseTags(true);
+      try {
+        await patchActiveCase(displayCaseDetail.id, { tags: nextTags });
+        setEditingCaseTags(false);
+      } catch (err) {
+        setPromptError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setSavingCaseTags(false);
+      }
+    },
+    [
+      projectId,
+      resolvedSuiteId,
+      displayCaseDetail,
+      selectedJobId,
+      isViewingLiveRun,
+      patchActiveCase,
+    ]
+  );
+
+  const handleSaveCaseTurnPromptInPlace = useCallback(
+    async (turnNum: number) => {
+      if (
+        !projectId ||
+        !resolvedSuiteId ||
+        !displayCaseDetail ||
+        selectedJobId ||
+        isViewingLiveRun
+      ) {
+        return;
+      }
+      const trimmed = editingPromptText.trim();
+      if (!trimmed) {
+        setPromptError("Prompt cannot be empty.");
+        return;
+      }
+      const baseTurns = displayCaseDetail.turns || [];
+      const currentQuestion = (
+        baseTurns.find((t) => t.turn === turnNum)?.question || ""
+      ).trim();
+      if (trimmed === currentQuestion) {
+        setEditingPromptKey(null);
+        setPromptError(null);
+        return;
+      }
+      const updatedTurns = baseTurns.map((t) => ({
+        turn: t.turn,
+        question: t.turn === turnNum ? trimmed : t.question,
+        expected: (
+          caseDraftExpectations[t.turn] ?? getTurnExpectation(t)
+        ).trim(),
+        ...(t.attachments && t.attachments.length > 0
+          ? { attachments: t.attachments }
+          : {}),
+      }));
+      const canReplayTurn =
+        turnNum > 1 &&
+        turnNum === baseTurns.length &&
+        Boolean(baseTurns[turnNum - 2]?.raw_response);
+      setSavingPrompt(true);
+      setPromptError(null);
+      try {
+        const targetCaseId = displayCaseDetail.id;
+        await patchActiveCase(targetCaseId, { turns: updatedTurns });
+        setCaseDraftExpectations({});
+        setSelectedIterRun(null);
+        setEditingPromptKey(null);
+        if (overview?.has_config) {
+          onStartRun({
+            suite_id: resolvedSuiteId,
+            case_ids: targetCaseId,
+            ...(canReplayTurn ? { turn: turnNum } : {}),
+            triggered_by: actorName.trim() || undefined,
+          });
+        }
+      } catch (err) {
+        setPromptError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setSavingPrompt(false);
+      }
+    },
+    [
+      projectId,
+      resolvedSuiteId,
+      displayCaseDetail,
+      selectedJobId,
+      isViewingLiveRun,
+      editingPromptText,
+      caseDraftExpectations,
+      patchActiveCase,
+      overview?.has_config,
+      onStartRun,
+      actorName,
+    ]
+  );
+
+  const handleDeleteCaseTurnInPlace = useCallback(
+    async (turnNum: number) => {
+      if (
+        !projectId ||
+        !resolvedSuiteId ||
+        !displayCaseDetail ||
+        selectedJobId ||
+        isViewingLiveRun
+      ) {
+        return;
+      }
+      const baseTurns = displayCaseDetail.turns || [];
+      if (baseTurns.length <= 1) return;
+      const remainingTurns = baseTurns
+        .filter((t) => t.turn !== turnNum)
+        .map((t) => ({
+          turn: t.turn,
+          question: t.question,
+          expected: (
+            caseDraftExpectations[t.turn] ?? getTurnExpectation(t)
+          ).trim(),
+          ...(t.attachments && t.attachments.length > 0
+            ? { attachments: t.attachments }
+            : {}),
+        }));
+      setSavingPrompt(true);
+      setPromptError(null);
+      try {
+        const targetCaseId = displayCaseDetail.id;
+        await patchActiveCase(targetCaseId, { turns: remainingTurns });
+        setCaseDraftExpectations({});
+        setSelectedIterRun(null);
+        setEditingPromptKey(null);
+        if (overview?.has_config) {
+          onStartRun({
+            suite_id: resolvedSuiteId,
+            case_ids: targetCaseId,
+            triggered_by: actorName.trim() || undefined,
+          });
+        }
+      } catch (err) {
+        setPromptError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setSavingPrompt(false);
+      }
+    },
+    [
+      projectId,
+      resolvedSuiteId,
+      displayCaseDetail,
+      selectedJobId,
+      isViewingLiveRun,
+      caseDraftExpectations,
+      patchActiveCase,
+      overview?.has_config,
+      onStartRun,
+      actorName,
+    ]
+  );
+
   const renderInlinePromptEditor = useCallback(
-    (originalText: string, onSave: () => void | Promise<void>) => {
+    (
+      originalText: string,
+      onSave: () => void | Promise<void>,
+      options?: { saveLabel?: string; busy?: boolean }
+    ) => {
+      const busy = options?.busy ?? isDraftBusy;
+      const saveLabel = options?.saveLabel ?? "Save & Replay";
       const trimmedDraft = editingPromptText.trim();
       const isEmpty = trimmedDraft.length === 0;
       const isDirty = trimmedDraft !== originalText.trim();
@@ -1280,20 +1599,20 @@ export function EvalDashboard({
             rows={3}
             autoFocus
             value={editingPromptText}
-            disabled={isDraftBusy}
+            disabled={busy}
             onChange={(e) => {
               setEditingPromptText(e.target.value);
               if (promptError) setPromptError(null);
             }}
             onKeyDown={(e) => {
-              if (e.key === "Escape" && !isDraftBusy) {
+              if (e.key === "Escape" && !busy) {
                 e.preventDefault();
                 setEditingPromptKey(null);
                 setPromptError(null);
               } else if (
                 e.key === "Enter" &&
                 (e.metaKey || e.ctrlKey) &&
-                !isDraftBusy &&
+                !busy &&
                 !isEmpty &&
                 isDirty
               ) {
@@ -1314,7 +1633,7 @@ export function EvalDashboard({
           <div className="flex items-center justify-end gap-1.5 pt-0.5">
             <button
               type="button"
-              disabled={isDraftBusy}
+              disabled={busy}
               onClick={() => {
                 setEditingPromptKey(null);
                 setPromptError(null);
@@ -1326,12 +1645,19 @@ export function EvalDashboard({
             </button>
             <button
               type="button"
-              disabled={isDraftBusy || isEmpty || !isDirty}
+              disabled={busy || isEmpty || !isDirty}
               onClick={() => void onSave()}
               className="btn btn-sm btn-primary h-6 min-h-0 px-2 text-[11px]"
             >
-              <Check className="size-3.5 shrink-0" aria-hidden="true" />
-              <span>Save & Replay</span>
+              {busy ? (
+                <Loader2
+                  className="size-3.5 shrink-0 animate-spin"
+                  aria-hidden="true"
+                />
+              ) : (
+                <Check className="size-3.5 shrink-0" aria-hidden="true" />
+              )}
+              <span>{busy ? "Saving..." : saveLabel}</span>
             </button>
           </div>
         </div>
@@ -1385,17 +1711,97 @@ export function EvalDashboard({
       const meta = caseTranscript.metaByMsgIndex[idx];
       if (!meta || !displayCaseDetail) return null;
       const { turn, turnNumber } = meta;
-      const baseExpected = getTurnExpectation(turn);
+      const baseTurn =
+        (displayCaseDetail.turns || []).find((t) => t.turn === turnNumber) ||
+        turn;
+      const baseExpected = getTurnExpectation(baseTurn);
+      const saveInfo = caseSaveState[turnNumber];
       return (
         <ExpectationCommentCard
           turnNumber={turnNumber}
-          expectation={baseExpected}
-          editable={false}
+          expectation={
+            canEditCaseInPlace
+              ? caseDraftExpectations[turnNumber] ?? baseExpected
+              : baseExpected
+          }
+          originalExpectation={canEditCaseInPlace ? baseExpected : undefined}
+          expectationEdited={Boolean(turn.expectation_edited)}
+          editable={canEditCaseInPlace}
+          onChangeExpectation={
+            canEditCaseInPlace
+              ? (val) => {
+                  setCaseDraftExpectations((prev) => ({
+                    ...prev,
+                    [turnNumber]: val,
+                  }));
+                  setCaseSaveState((prev) =>
+                    prev[turnNumber]?.error
+                      ? {
+                          ...prev,
+                          [turnNumber]: { saving: false, error: null },
+                        }
+                      : prev
+                  );
+                }
+              : undefined
+          }
+          onSaveExpectation={
+            canEditCaseInPlace
+              ? () => void handleSaveCaseTurnExpectation(turnNumber)
+              : undefined
+          }
+          saving={Boolean(saveInfo?.saving)}
+          saveError={saveInfo?.error ?? null}
           review={turn.eval_review}
         />
       );
     },
-    [caseTranscript, displayCaseDetail]
+    [
+      caseTranscript,
+      displayCaseDetail,
+      canEditCaseInPlace,
+      caseDraftExpectations,
+      caseSaveState,
+      handleSaveCaseTurnExpectation,
+    ]
+  );
+
+  const renderCaseUserBody = useCallback(
+    (_msg: ChatMessage, idx: number) => {
+      if (!canEditCaseInPlace || !displayCaseDetail) return undefined;
+      const meta = caseTranscript.metaByMsgIndex[idx];
+      if (!meta) return undefined;
+      const { turn, turnNumber } = meta;
+      const promptKey = `case:${displayCaseDetail.id}:${turnNumber}`;
+      const isEditing = editingPromptKey === promptKey;
+      if (!isEditing) {
+        return renderClickablePromptBody(turn.question || "", () => {
+          setEditingPromptKey(promptKey);
+          setEditingPromptText(turn.question || "");
+          setPromptError(null);
+        });
+      }
+      return renderInlinePromptEditor(
+        turn.question || "",
+        () => void handleSaveCaseTurnPromptInPlace(turnNumber),
+        {
+          saveLabel: overview?.has_config ? "Save & Rerun" : "Save",
+          busy: savingPrompt || Boolean(isStartingRun),
+        }
+      );
+    },
+    [
+      canEditCaseInPlace,
+      displayCaseDetail,
+      caseTranscript,
+      editingPromptKey,
+      overview?.has_config,
+      savingPrompt,
+      isStartingRun,
+      renderClickablePromptBody,
+      renderInlinePromptEditor,
+      handleSaveCaseTurnPromptInPlace,
+    ]
   );
 
   const renderCaseHeaderStart = useCallback(
@@ -1495,40 +1901,69 @@ export function EvalDashboard({
       const canReplayTurn =
         Boolean(overview?.has_config) &&
         !(isViewingLiveRun && liveSnapshot.status === "running");
-      if (!canReplayTurn) return null;
+      const canDeleteTurn = canEditCaseInPlace && visibleTurns.length > 1;
+      if (!canReplayTurn && !canDeleteTurn) return null;
 
       return (
-        <button
-          type="button"
-          disabled={Boolean(isStartingRun)}
-          onClick={() => {
-            onStartRun({
-              suite_id: resolvedSuiteId,
-              case_ids: displayCaseDetail.id,
-              turn: turnNumber,
-              source_job_id: effectiveJobId || undefined,
-              triggered_by: actorName.trim() || undefined,
-            });
-          }}
-          title={`Rerun from Turn ${turnNumber}`}
-          aria-label={`Rerun from Turn ${turnNumber}`}
-          className={TRANSCRIPT_FLOATING_ACTION_BTN_CLASS}
-        >
-          <RotateCcw className="size-3.5 shrink-0" aria-hidden="true" />
-        </button>
+        <>
+          {canReplayTurn && (
+            <button
+              type="button"
+              disabled={Boolean(isStartingRun)}
+              onClick={() => {
+                onStartRun({
+                  suite_id: resolvedSuiteId,
+                  case_ids: displayCaseDetail.id,
+                  turn: turnNumber,
+                  source_job_id: effectiveJobId || undefined,
+                  triggered_by: actorName.trim() || undefined,
+                });
+              }}
+              title={`Rerun from Turn ${turnNumber}`}
+              aria-label={`Rerun from Turn ${turnNumber}`}
+              className={TRANSCRIPT_FLOATING_ACTION_BTN_CLASS}
+            >
+              <RotateCcw className="size-3.5 shrink-0" aria-hidden="true" />
+            </button>
+          )}
+          {canDeleteTurn && (
+            <button
+              type="button"
+              disabled={savingPrompt || Boolean(isStartingRun)}
+              onClick={() => void handleDeleteCaseTurnInPlace(turnNumber)}
+              title={
+                overview?.has_config
+                  ? `Delete Turn ${turnNumber} & Rerun`
+                  : `Delete Turn ${turnNumber}`
+              }
+              aria-label={
+                overview?.has_config
+                  ? `Delete Turn ${turnNumber} and Rerun`
+                  : `Delete Turn ${turnNumber}`
+              }
+              className={`${TRANSCRIPT_FLOATING_ACTION_BTN_CLASS} hover:text-solar-red`}
+            >
+              <Trash2 className="size-3.5 shrink-0" aria-hidden="true" />
+            </button>
+          )}
+        </>
       );
     },
     [
       caseTranscript,
       displayCaseDetail,
+      canEditCaseInPlace,
+      visibleTurns.length,
       isViewingLiveRun,
       liveSnapshot.status,
       overview?.has_config,
       isStartingRun,
+      savingPrompt,
       effectiveJobId,
       actorName,
       onStartRun,
       resolvedSuiteId,
+      handleDeleteCaseTurnInPlace,
     ]
   );
 
@@ -3164,7 +3599,7 @@ export function EvalDashboard({
                     <span className="font-mono text-sm font-bold text-bea-text-strong">
                       {activeDraft.draftId}
                     </span>
-                    <span className="tag tag-warning py-0 text-[10px]">
+                    <span className="text-[11px] font-medium text-solar-orange">
                       Unsaved
                     </span>
                     {activeDraft.sourceCaseId && (
@@ -3234,9 +3669,24 @@ export function EvalDashboard({
                         {activeDraft.tags.map((tag) => (
                           <span
                             key={tag}
-                            className="tag tag-neutral py-0 text-[10px] font-normal"
+                            className="group/tag tag tag-neutral gap-1 py-0 pr-1 text-[10px] font-normal"
                           >
-                            {tag}
+                            <span>{tag}</span>
+                            <button
+                              type="button"
+                              disabled={isDraftBusy}
+                              onClick={() =>
+                                updateDraftById(activeDraft.draftId, (d) => ({
+                                  ...d,
+                                  tags: d.tags.filter((item) => item !== tag),
+                                }))
+                              }
+                              title={`Remove tag "${tag}"`}
+                              aria-label={`Remove tag ${tag}`}
+                              className="inline-flex size-3.5 shrink-0 items-center justify-center rounded text-bea-text-secondary opacity-0 transition-opacity hover:bg-bea-canvas hover:text-solar-red group-hover/tag:opacity-100 group-focus-within/tag:opacity-100 [@media(hover:none)]:opacity-100 disabled:pointer-events-none"
+                            >
+                              <X className="size-2.5 shrink-0" aria-hidden="true" />
+                            </button>
                           </span>
                         ))}
                         <button
@@ -3280,95 +3730,111 @@ export function EvalDashboard({
                 </div>
               </div>
 
-              {/* Morphed Draft Hero Right: Dynamic Split-Dropdown CTA (AI Review / Save) + Discard */}
+              {/* Morphed Draft Hero Right: Dynamic Continuous White-on-Solar Split CTA (AI Review / Save) + Discard */}
               <div className="flex shrink-0 flex-wrap items-center gap-1.5 lg:flex-nowrap">
                 {(() => {
                   const isDraftReviewed = Boolean(activeDraft.review);
-                  const splitPrimaryVariant = isDraftReviewed
-                    ? canPromoteActiveDraft
-                      ? "btn-solar"
-                      : "btn-secondary"
-                    : "btn-primary";
+                  const isPrimaryDisabled = isDraftReviewed
+                    ? !canPromoteActiveDraft
+                    : !canJudgeActiveDraft;
+                  const isDropdownDisabled =
+                    activeDraft.streaming ||
+                    activeDraft.judging ||
+                    (!canJudgeActiveDraft && !canPromoteActiveDraft);
                   return (
                     <div
                       className="relative inline-flex items-center"
                       ref={draftActionMenuRef}
                     >
-                      {!isDraftReviewed ? (
-                        <button
-                          type="button"
-                          disabled={!canJudgeActiveDraft}
-                          onClick={() =>
-                            void handleRunDraftJudge(activeDraft.draftId)
-                          }
-                          title={
-                            activeDraft.turns.length === 0
-                              ? "Send at least one message before running AI Review"
-                              : draftHasIncompleteTurn
-                              ? "Wait for or retry incomplete agent turns before running AI Review"
-                              : "Evaluate draft turns using AI Review"
-                          }
-                          aria-label="AI Review"
-                          className={`btn btn-sm ${splitPrimaryVariant} rounded-r-none`}
-                        >
-                          {activeDraft.judging ? (
-                            <Loader2
-                              className="size-3.5 shrink-0 animate-spin"
-                              aria-hidden="true"
-                            />
-                          ) : (
-                            <Scale
+                      <div
+                        className={`inline-flex items-center overflow-hidden rounded-[var(--radius-control)] white-on-solar transition-opacity ${
+                          isPrimaryDisabled && isDropdownDisabled
+                            ? "opacity-50"
+                            : ""
+                        }`}
+                      >
+                        {!isDraftReviewed ? (
+                          <button
+                            type="button"
+                            disabled={isPrimaryDisabled}
+                            onClick={() =>
+                              void handleRunDraftJudge(activeDraft.draftId)
+                            }
+                            title={
+                              activeDraft.turns.length === 0
+                                ? "Send at least one message before running AI Review"
+                                : draftHasIncompleteTurn
+                                ? "Wait for or retry incomplete agent turns before running AI Review"
+                                : "Evaluate draft turns using AI Review"
+                            }
+                            aria-label="AI Review"
+                            className={`inline-flex min-h-[var(--control-height-sm)] items-center justify-center gap-1.5 bg-transparent px-2.5 text-xs font-semibold leading-none whitespace-nowrap text-white transition hover:bg-black/10 active:translate-y-px disabled:cursor-not-allowed ${
+                              isPrimaryDisabled && !isDropdownDisabled
+                                ? "opacity-55"
+                                : ""
+                            }`}
+                          >
+                            {activeDraft.judging ? (
+                              <Loader2
+                                className="size-3.5 shrink-0 animate-spin"
+                                aria-hidden="true"
+                              />
+                            ) : (
+                              <Scale
+                                className="size-3.5 shrink-0"
+                                aria-hidden="true"
+                              />
+                            )}
+                            <span>
+                              {activeDraft.judging
+                                ? "Reviewing..."
+                                : "AI Review"}
+                            </span>
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            disabled={isPrimaryDisabled}
+                            onClick={() =>
+                              openPromoteModalForDraft(activeDraft.draftId)
+                            }
+                            title={`Save ${activeDraft.draftId} and create a Latest Result record`}
+                            aria-label={`Save ${activeDraft.draftId}`}
+                            className={`inline-flex min-h-[var(--control-height-sm)] items-center justify-center gap-1.5 bg-transparent px-2.5 text-xs font-semibold leading-none whitespace-nowrap text-white transition hover:bg-black/10 active:translate-y-px disabled:cursor-not-allowed ${
+                              isPrimaryDisabled && !isDropdownDisabled
+                                ? "opacity-55"
+                                : ""
+                            }`}
+                          >
+                            <Save
                               className="size-3.5 shrink-0"
                               aria-hidden="true"
                             />
-                          )}
-                          <span>
-                            {activeDraft.judging ? "Reviewing..." : "AI Review"}
-                          </span>
-                        </button>
-                      ) : (
+                            <span>Save</span>
+                          </button>
+                        )}
+
                         <button
                           type="button"
-                          disabled={!canPromoteActiveDraft}
-                          onClick={() =>
-                            openPromoteModalForDraft(activeDraft.draftId)
-                          }
-                          title={`Save ${activeDraft.draftId} and create a Latest Result record`}
-                          aria-label={`Save ${activeDraft.draftId}`}
-                          className={`btn btn-sm ${splitPrimaryVariant} rounded-r-none`}
+                          disabled={isDropdownDisabled}
+                          aria-haspopup="menu"
+                          aria-expanded={draftActionMenuOpen}
+                          aria-label="More draft actions"
+                          onClick={() => {
+                            const next = !draftActionMenuOpen;
+                            closeAllMenus();
+                            setDraftActionMenuOpen(next);
+                          }}
+                          className="inline-flex min-h-[var(--control-height-sm)] items-center justify-center border-l border-white/25 bg-transparent px-1.5 text-white transition hover:bg-black/10 active:translate-y-px disabled:cursor-not-allowed"
                         >
-                          <Save
-                            className="size-3.5 shrink-0"
+                          <ChevronDown
+                            className={`size-3.5 shrink-0 transition-transform ${
+                              draftActionMenuOpen ? "rotate-180" : ""
+                            }`}
                             aria-hidden="true"
                           />
-                          <span>Save</span>
                         </button>
-                      )}
-
-                      <button
-                        type="button"
-                        disabled={activeDraft.streaming || activeDraft.judging}
-                        aria-haspopup="menu"
-                        aria-expanded={draftActionMenuOpen}
-                        aria-label="More draft actions"
-                        onClick={() => {
-                          const next = !draftActionMenuOpen;
-                          closeAllMenus();
-                          setDraftActionMenuOpen(next);
-                        }}
-                        className={`btn btn-sm ${splitPrimaryVariant} rounded-l-none border-l px-1.5 ${
-                          isDraftReviewed && !canPromoteActiveDraft
-                            ? "border-bea-border"
-                            : "border-white/25"
-                        }`}
-                      >
-                        <ChevronDown
-                          className={`size-3.5 shrink-0 transition-transform ${
-                            draftActionMenuOpen ? "rotate-180" : ""
-                          }`}
-                          aria-hidden="true"
-                        />
-                      </button>
+                      </div>
 
                       {draftActionMenuOpen && (
                         <div className="dropdown-menu absolute top-full right-0 z-30 mt-1.5 w-60 p-1.5">
@@ -4051,14 +4517,128 @@ export function EvalDashboard({
                         <span>Run snapshot</span>
                       </span>
                     )}
-                    {(displayCaseDetail?.tags || []).map((tag) => (
-                      <span
-                        key={tag}
-                        className="tag tag-neutral py-0 text-[10px] font-normal"
+                    {canEditCaseInPlace && editingCaseTags ? (
+                      <form
+                        onSubmit={(e) => {
+                          e.preventDefault();
+                          const nextTags = Array.from(
+                            new Set(
+                              caseTagsInput
+                                .split(",")
+                                .map((s) => s.trim())
+                                .filter(Boolean)
+                            )
+                          );
+                          void handleSaveCaseTagsList(nextTags);
+                        }}
+                        className="inline-flex items-center gap-1"
                       >
-                        {tag}
-                      </span>
-                    ))}
+                        <Tag
+                          className="size-3.5 shrink-0 text-bea-text-secondary"
+                          aria-hidden="true"
+                        />
+                        <input
+                          type="text"
+                          autoFocus
+                          value={caseTagsInput}
+                          disabled={savingCaseTags}
+                          onChange={(e) => setCaseTagsInput(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === "Escape" && !savingCaseTags) {
+                              e.preventDefault();
+                              setEditingCaseTags(false);
+                            }
+                          }}
+                          placeholder="tag1, tag2"
+                          aria-label="Case tags (comma-separated)"
+                          className="input input-sm h-6 w-44 px-2 py-0 text-[11px]"
+                        />
+                        <button
+                          type="submit"
+                          disabled={savingCaseTags}
+                          title="Save case tags"
+                          aria-label="Save case tags"
+                          className="btn btn-sm btn-icon btn-primary size-6 min-h-0"
+                        >
+                          {savingCaseTags ? (
+                            <Loader2
+                              className="size-3.5 shrink-0 animate-spin"
+                              aria-hidden="true"
+                            />
+                          ) : (
+                            <Check className="size-3.5 shrink-0" aria-hidden="true" />
+                          )}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={savingCaseTags}
+                          onClick={() => setEditingCaseTags(false)}
+                          title="Cancel editing case tags"
+                          aria-label="Cancel editing case tags"
+                          className="btn btn-sm btn-icon btn-ghost size-6 min-h-0"
+                        >
+                          <X className="size-3.5 shrink-0" aria-hidden="true" />
+                        </button>
+                      </form>
+                    ) : (
+                      <>
+                        {(displayCaseDetail?.tags || []).map((tag) =>
+                          canEditCaseInPlace ? (
+                            <span
+                              key={tag}
+                              className="group/tag tag tag-neutral gap-1 py-0 pr-1 text-[10px] font-normal"
+                            >
+                              <span>{tag}</span>
+                              <button
+                                type="button"
+                                disabled={savingCaseTags}
+                                onClick={() =>
+                                  void handleSaveCaseTagsList(
+                                    (displayCaseDetail?.tags || []).filter(
+                                      (item) => item !== tag
+                                    )
+                                  )
+                                }
+                                title={`Remove tag "${tag}"`}
+                                aria-label={`Remove tag ${tag}`}
+                                className="inline-flex size-3.5 shrink-0 items-center justify-center rounded text-bea-text-secondary opacity-0 transition-opacity hover:bg-bea-canvas hover:text-solar-red group-hover/tag:opacity-100 group-focus-within/tag:opacity-100 [@media(hover:none)]:opacity-100 disabled:pointer-events-none"
+                              >
+                                <X className="size-2.5 shrink-0" aria-hidden="true" />
+                              </button>
+                            </span>
+                          ) : (
+                            <span
+                              key={tag}
+                              className="tag tag-neutral py-0 text-[10px] font-normal"
+                            >
+                              {tag}
+                            </span>
+                          )
+                        )}
+                        {canEditCaseInPlace && (
+                          <button
+                            type="button"
+                            disabled={savingCaseTags}
+                            onClick={() => {
+                              setCaseTagsInput(
+                                (displayCaseDetail?.tags || []).join(", ")
+                              );
+                              setEditingCaseTags(true);
+                            }}
+                            title="Edit case tags"
+                            aria-label="Edit case tags"
+                            className="btn btn-sm btn-ghost h-6 min-h-0 px-1.5 text-[11px] font-medium text-bea-text-secondary"
+                          >
+                            <Tag className="size-3.5 shrink-0" aria-hidden="true" />
+                            <span>
+                              {(displayCaseDetail?.tags || []).length > 0
+                                ? "Edit tags"
+                                : "Add tags"}
+                            </span>
+                          </button>
+                        )}
+                      </>
+                    )}
                   </div>
 
                   <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-bea-text-secondary">
@@ -4109,7 +4689,7 @@ export function EvalDashboard({
                 </div>
               </div>
 
-              {/* Morphed Case Hero Right: Refresh + History + Export + Edit in Playground + Rerun + Ask */}
+              {/* Morphed Case Hero Right: Refresh + History + Actions (Copy to Playground & Export) + Rerun + Ask */}
               <div className="flex shrink-0 flex-wrap items-center gap-1.5 lg:flex-nowrap">
                 <button
                   type="button"
@@ -4144,7 +4724,7 @@ export function EvalDashboard({
                   />
                 </button>
 
-                {/* Case Export Dropdown */}
+                {/* Case Actions Dropdown (Copy to Playground + Export CSV/Markdown/JSON) */}
                 <div className="relative" ref={detailExportMenuRef}>
                   <button
                     type="button"
@@ -4156,19 +4736,19 @@ export function EvalDashboard({
                       closeAllMenus();
                       setDetailExportMenuOpen(next);
                     }}
-                    title={`Export ${selectedCaseId} (CSV, Markdown, JSON)`}
-                    aria-label="Export Case"
+                    title={`Actions for ${selectedCaseId} (Copy to Playground & Export)`}
+                    aria-label="Case Actions"
                     className={`btn btn-sm ${
                       detailExportMenuOpen ? "btn-primary" : "btn-secondary"
                     }`}
                   >
-                    <Download
+                    <SlidersHorizontal
                       className={`size-3.5 shrink-0 ${
                         detailExportMenuOpen ? "" : "text-bea-text-secondary"
                       }`}
                       aria-hidden="true"
                     />
-                    <span>Export</span>
+                    <span>Actions</span>
                     <ChevronDown
                       className={`size-3.5 shrink-0 transition-transform ${
                         detailExportMenuOpen
@@ -4183,6 +4763,22 @@ export function EvalDashboard({
                     <div className="dropdown-menu absolute right-0 z-30 mt-1.5 w-60 p-1.5">
                       <button
                         type="button"
+                        onClick={handleOpenCaseInPlayground}
+                        className="dropdown-item text-xs"
+                      >
+                        <span className="inline-flex items-center gap-2">
+                          <Copy
+                            className="size-3.5 shrink-0 text-solar-red"
+                            aria-hidden="true"
+                          />
+                          <span>Copy to Playground</span>
+                        </span>
+                      </button>
+
+                      <div className="my-1 border-t border-bea-border" />
+
+                      <button
+                        type="button"
                         onClick={() => {
                           setDetailExportMenuOpen(false);
                           triggerCaseExport("csv");
@@ -4190,7 +4786,10 @@ export function EvalDashboard({
                         className="dropdown-item text-xs"
                       >
                         <span className="inline-flex items-center gap-2">
-                          <FileSpreadsheet className="size-3.5 shrink-0 text-bea-teal" />
+                          <FileSpreadsheet
+                            className="size-3.5 shrink-0 text-bea-teal"
+                            aria-hidden="true"
+                          />
                           <span>Export Case CSV (.csv)</span>
                         </span>
                       </button>
@@ -4203,7 +4802,10 @@ export function EvalDashboard({
                         className="dropdown-item text-xs"
                       >
                         <span className="inline-flex items-center gap-2">
-                          <FileCode2 className="size-3.5 shrink-0 text-bea-blue" />
+                          <FileCode2
+                            className="size-3.5 shrink-0 text-bea-blue"
+                            aria-hidden="true"
+                          />
                           <span>
                             Export Transcript (.md)
                             {activeIteration && activeIterations.length > 1
@@ -4221,7 +4823,10 @@ export function EvalDashboard({
                         className="dropdown-item text-xs"
                       >
                         <span className="inline-flex items-center gap-2">
-                          <FileJson className="size-3.5 shrink-0 text-solar-orange" />
+                          <FileJson
+                            className="size-3.5 shrink-0 text-solar-orange"
+                            aria-hidden="true"
+                          />
                           <span>
                             Export Case JSON (.json)
                             {activeIteration && activeIterations.length > 1
@@ -4233,22 +4838,6 @@ export function EvalDashboard({
                     </div>
                   )}
                 </div>
-
-                {/* Edit in Playground (clones frozen Latest/Legacy case into unsaved Playground draft) */}
-                <button
-                  type="button"
-                  disabled={!displayCaseDetail}
-                  onClick={handleOpenCaseInPlayground}
-                  title={`Open a copy of ${selectedCaseId} in Playground to edit turns, expectations, or run AI Review`}
-                  aria-label={`Edit ${selectedCaseId} in Playground`}
-                  className="btn btn-sm btn-secondary"
-                >
-                  <Pencil
-                    className="size-3.5 shrink-0 text-bea-text-secondary"
-                    aria-hidden="true"
-                  />
-                  <span>Edit in Playground</span>
-                </button>
 
                 {/* Rerun Case Dropdown (creates new job/result & redirects) */}
                 {overview?.has_config && (
@@ -4486,10 +5075,11 @@ export function EvalDashboard({
             </div>
           )}
 
-        {/* Morphed Case Hero Row 2: Iteration Tabs (R1/R2/...) & Clamped AI Review */}
+        {/* Morphed Case Hero Row 2: Errors, Iteration Tabs (R1/R2/...) & Clamped AI Review */}
         {isCaseHeroActive &&
           displayCaseDetail &&
-          (activeIterations.length > 1 ||
+          ((promptError && !editingPromptKey) ||
+            activeIterations.length > 1 ||
             displayCaseDetail.eval_review?.notes ||
             activeIteration?.eval_review?.notes) &&
           (() => {
@@ -4501,6 +5091,25 @@ export function EvalDashboard({
             const canToggleNotes = totalNotesLen > 160;
             return (
               <div className="mt-2 space-y-1.5 border-t border-bea-border/70 pt-2">
+                {promptError && !editingPromptKey && (
+                  <div className="alert alert-danger items-start gap-3 py-1.5 text-xs">
+                    <AlertTriangle
+                      className="mt-0.5 size-4 shrink-0"
+                      aria-hidden="true"
+                    />
+                    <span className="min-w-0 flex-1">{promptError}</span>
+                    <button
+                      type="button"
+                      onClick={() => setPromptError(null)}
+                      title="Dismiss error"
+                      aria-label="Dismiss error"
+                      className="btn btn-sm btn-icon btn-ghost size-6 min-h-0 shrink-0"
+                    >
+                      <X className="size-3.5 shrink-0" aria-hidden="true" />
+                    </button>
+                  </div>
+                )}
+
                 {activeIterations.length > 1 &&
                   (() => {
                     const totalIters = activeIterations.length;
@@ -5073,11 +5682,12 @@ export function EvalDashboard({
                           key={d.draftId}
                           type="button"
                           onClick={() => setSelectedCaseId(d.draftId)}
-                          className={`flex w-full cursor-pointer flex-col gap-1.5 rounded-xl border border-dashed p-3 text-left transition ${
-                            isSelected
-                              ? "border-solar-red border-l-4 bg-bea-card shadow-xs"
-                              : "border-solar-orange/65 bg-bea-card hover:border-solar-red/70"
-                          }`}
+                          className={`flex w-full cursor-pointer flex-col gap-1.5 rounded-xl border p-3 text-left transition ${getSidebarCardToneClass(
+                            d.review?.status,
+                            isSelected,
+                            d.streaming || d.judging,
+                            true
+                          )}`}
                         >
                           <div className="flex items-center justify-between gap-2">
                             <div className="flex min-w-0 items-center gap-1.5">
@@ -5098,7 +5708,7 @@ export function EvalDashboard({
                               <span className="truncate font-mono text-xs font-bold text-bea-text-strong">
                                 {d.draftId}
                               </span>
-                              <span className="tag tag-warning py-0 text-[10px]">
+                              <span className="shrink-0 text-[11px] font-medium text-solar-orange">
                                 Unsaved
                               </span>
                               {d.sourceCaseId && (
@@ -5174,13 +5784,12 @@ export function EvalDashboard({
                               prev === c.id ? "" : c.id
                             )
                           }
-                          className={`flex w-full cursor-pointer flex-col gap-1.5 rounded-xl border p-3 text-left transition ${
-                            isSelected
-                              ? "border-solar-red border-l-4 bg-bea-card shadow-xs"
-                              : liveProg
-                              ? "border-solar-orange/60 bg-bea-card hover:border-solar-red/60"
-                              : "border-bea-border bg-bea-card hover:border-solar-orange/60"
-                          }`}
+                          className={`flex w-full cursor-pointer flex-col gap-1.5 rounded-xl border p-3 text-left transition ${getSidebarCardToneClass(
+                            c.status,
+                            isSelected,
+                            Boolean(liveProg),
+                            false
+                          )}`}
                         >
                           <div className="flex items-center justify-between gap-2">
                             <div className="flex min-w-0 items-center gap-1.5">
@@ -6063,6 +6672,7 @@ export function EvalDashboard({
                 renderLeftMargin={renderCaseLeftAside}
                 renderHeaderStart={renderCaseHeaderStart}
                 renderHeaderEnd={renderCaseHeaderEnd}
+                renderUserBody={renderCaseUserBody}
                 renderFloatingActions={renderCaseFloatingActions}
                 renderAssistantEmpty={renderCaseAssistantEmpty}
                 renderFooter={renderCaseFooter}
@@ -6544,6 +7154,12 @@ export function EvalDashboard({
         const modalTitle = `Save ${promotingDraft.draftId || "Draft"} to Test Cases`;
         const turnCount = promotingDraft.turns.length;
         const reviewSnapshot = promotingDraft.review;
+        const normalizedTargetId = promoteCaseId.trim().toLowerCase();
+        const existingCaseMatch = Boolean(
+          normalizedTargetId &&
+            cases.some((c) => c.id.toLowerCase() === normalizedTargetId)
+        );
+        const isUpdatingExisting = existingCaseMatch && promoteOverwrite;
         const closePromoteModal = () => {
           setPromoteModalOpen(false);
         };
@@ -6603,13 +7219,30 @@ export function EvalDashboard({
                     className="input font-mono text-xs"
                   />
                   <p className="text-[11px] text-bea-text-secondary">
-                    Saves all {turnCount}{" "}
-                    {turnCount === 1 ? "turn" : "turns"} and creates a new Latest
-                    Result record in test set{" "}
-                    <span className="font-semibold text-bea-text-strong">
-                      {activeSuite?.name || resolvedSuiteId}
-                    </span>
-                    .
+                    {isUpdatingExisting ? (
+                      <>
+                        Updates existing case{" "}
+                        <span className="font-mono font-semibold text-bea-text-strong">
+                          {promoteCaseId.trim()}
+                        </span>{" "}
+                        ({turnCount} {turnCount === 1 ? "turn" : "turns"}) and
+                        creates a new Latest Result record in{" "}
+                        <span className="font-semibold text-bea-text-strong">
+                          {activeSuite?.name || resolvedSuiteId}
+                        </span>
+                        .
+                      </>
+                    ) : (
+                      <>
+                        Saves all {turnCount}{" "}
+                        {turnCount === 1 ? "turn" : "turns"} as a new case and
+                        creates a Latest Result record in{" "}
+                        <span className="font-semibold text-bea-text-strong">
+                          {activeSuite?.name || resolvedSuiteId}
+                        </span>
+                        .
+                      </>
+                    )}
                   </p>
                 </div>
 
@@ -6699,7 +7332,11 @@ export function EvalDashboard({
                       />
                     )}
                     <span>
-                      {promotingCase ? "Saving..." : "Save & Create Result"}
+                      {promotingCase
+                        ? "Saving..."
+                        : isUpdatingExisting
+                        ? "Update Case & Create Result"
+                        : "Create Case & Result"}
                     </span>
                   </button>
                 </div>

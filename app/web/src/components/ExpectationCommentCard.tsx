@@ -171,7 +171,7 @@ export const ExpectationCommentCard = React.memo(function ExpectationCommentCard
 
           <div className="flex shrink-0 flex-wrap items-center gap-1.5">
             {isDirty && (
-              <span className="tag tag-danger py-0 text-[10px]">
+              <span className="text-[11px] font-medium text-solar-red">
                 Unsaved
               </span>
             )}
