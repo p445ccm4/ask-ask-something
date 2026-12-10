@@ -103,6 +103,7 @@ class PlaygroundPromoteRequest(BaseModel):
     eval_review: dict[str, Any] | None = None
     tags: list[str] = Field(default_factory=list)
     overwrite: bool = False
+    triggered_by: str = ""
     env: EnvName | None = None
 
 
@@ -1099,11 +1100,6 @@ class EvalService:
                     raise ValueError(f"Case '{cid}' Turn {idx} is missing a question.")
                 q = f"[Attached {', '.join(str(a.get('name') or 'file') for a in atts)}]"
             exp = merge_expected_fields(t)
-            if not exp:
-                raise ValueError(
-                    f"Case '{cid}' Turn {idx} is missing an Expectation. "
-                    "Enter an expected answer or behavior before saving."
-                )
             case_turn: dict[str, Any] = {"question": q, "expected": exp}
             if atts:
                 case_turn["attachments"] = atts
@@ -1139,9 +1135,10 @@ class EvalService:
             suite["id"],
             [upsert_payload],
             replace_all=False,
-            validate_expectations=True,
+            validate_expectations=False,
         )
 
+        created_job_id: str | None = None
         if has_any_response or req.eval_review:
             conv_rev = (
                 normalize_eval_review(req.eval_review, preserve_fractional_score=True)
@@ -1155,6 +1152,28 @@ class EvalService:
                     ),
                 )
             )
+            created_job_id = f"eval_{uuid4().hex[:10]}"
+            proj = _as_project(project_or_ws)
+            try:
+                repo_cwd = Path(proj.path_for_env(suite["env"])).expanduser()
+                git_sha = _read_git_sha(repo_cwd)
+            except Exception:
+                git_sha = ""
+            suite_cfg = suite.get("config") or {}
+            self._db.create_run(
+                job_id=created_job_id,
+                project_id=proj.id,
+                env=suite["env"],
+                suite_id=suite["id"],
+                endpoint=str(suite_cfg.get("endpoint") or ""),
+                command=["playground-save", cid],
+                runs_requested=1,
+                case_ids_filter=cid,
+                git_sha=git_sha,
+                triggered_by=(req.triggered_by or "").strip(),
+                config_snapshot=suite_cfg if isinstance(suite_cfg, dict) else {},
+                rubric_snapshot_md=str(suite.get("rubric_md") or ""),
+            )
             self._db.record_case_result(
                 suite_id=suite["id"],
                 case_id=cid,
@@ -1163,12 +1182,15 @@ class EvalService:
                     "eval_review": conv_rev,
                     "turns": result_turns,
                 },
-                job_id=None,
+                job_id=created_job_id,
+                run_index=1,
             )
+            self._db.finish_run(created_job_id, status="completed", exit_code=0)
 
         return {
             "ok": True,
             "suite_id": suite["id"],
+            "job_id": created_job_id,
             "case": self._db.get_case_detail(suite["id"], cid),
             "summary": self._db.get_suite_summary(suite["id"]),
         }

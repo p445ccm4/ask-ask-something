@@ -9,7 +9,9 @@ import {
 import {
   countDraftMissingExpectations,
   createDraftCase,
+  createDraftFromCase,
   filterDraftCases,
+  hasCompletedAgentResponse,
   mergeDraftTurnsForApi,
   nextDraftCaseId,
   removeTurnFromDraft,
@@ -196,4 +198,85 @@ test("removeTurnFromDraft deletes target turn and renumbers remaining expectatio
   assert.deepEqual(updated.draftExpectations, { 3: "Exp A", 4: "Exp C" });
   assert.deepEqual(updated.expandedTurns, { 3: false, 4: true });
   assert.equal(updated.review, null);
+});
+
+test("createDraftFromCase clones turns, tags, and expectations while clearing review and session", () => {
+  const forked = createDraftFromCase(
+    { id: "CASE-01", tags: ["smoke", "hr"] },
+    [
+      {
+        turn: 1,
+        question: "How many days?",
+        expected: "18 days",
+        attachments: [{ name: "policy.pdf", fixture_id: "fx_1" }],
+        raw_response: { text: "18 days.", sources: ["policy.pdf"] },
+        eval_review: { status: "PASS", score: 1, notes: "Exact" },
+      },
+      {
+        turn: 2,
+        question: "Carryover?",
+        expected_answer: "5 days",
+        expected_behavior: "Cite section 3",
+        raw_response: { text: "Up to 5 days.", sources: [] },
+      },
+    ],
+    [{ draftId: "DRAFT-1" }],
+    [{ id: "CASE-01" }],
+    99999
+  );
+
+  assert.equal(forked.draftId, "DRAFT-2");
+  assert.equal(forked.sourceCaseId, "CASE-01");
+  assert.deepEqual(forked.tags, ["smoke", "hr"]);
+  assert.equal(forked.sessionId, null);
+  assert.equal(forked.review, null);
+  assert.equal(forked.createdAt, 99999);
+  assert.deepEqual(forked.draftExpectations, {
+    1: "18 days",
+    2: "5 days\n\nCite section 3",
+  });
+  assert.equal(forked.turns[0].eval_review, undefined);
+  assert.equal(forked.turns[0].raw_response?.text, "18 days.");
+  assert.deepEqual(forked.turns[0].attachments, [
+    { name: "policy.pdf", fixture_id: "fx_1" },
+  ]);
+});
+
+test("hasCompletedAgentResponse enforces agent response presence and error-free state", () => {
+  assert.equal(
+    hasCompletedAgentResponse({
+      streaming: false,
+      raw_response: { text: "Hello", sources: [] },
+    }),
+    true
+  );
+  assert.equal(
+    hasCompletedAgentResponse({
+      streaming: true,
+      raw_response: { text: "Partial", sources: [] },
+    }),
+    false
+  );
+  assert.equal(
+    hasCompletedAgentResponse({
+      streaming: false,
+      error: "Request aborted",
+      raw_response: { text: "", sources: [] },
+    }),
+    false
+  );
+  assert.equal(
+    hasCompletedAgentResponse({
+      streaming: false,
+      raw_response: { text: "", sources: [], error: "Agent error" },
+    }),
+    false
+  );
+  assert.equal(
+    hasCompletedAgentResponse({
+      streaming: false,
+      raw_response: undefined,
+    }),
+    false
+  );
 });

@@ -99,13 +99,12 @@ export const ExpectationCommentCard = React.memo(function ExpectationCommentCard
   saving = false,
   saveError = null,
   review,
-  placeholder = "Describe what a good answer should include...",
+  placeholder = "Optional: describe what a good answer should include...",
 }: ExpectationCommentCardProps) {
   const [editing, setEditing] = useState(false);
   const saveInFlightRef = useRef(false);
 
   const trimmed = expectation.trim();
-  const isMissing = trimmed.length === 0;
   const isDirty =
     originalExpectation !== undefined && expectation !== originalExpectation;
   const hasSaveHandler = Boolean(onSaveExpectation);
@@ -140,9 +139,7 @@ export const ExpectationCommentCard = React.memo(function ExpectationCommentCard
     expectationEdited && !isDirty && hasEvaluatedStatus
   );
 
-  const cardBorderClass = isMissing
-    ? "border-solar-orange/65"
-    : isDirty
+  const cardBorderClass = isDirty
     ? "border-solar-red/60"
     : isStaleResult
     ? "border-solar-orange/55"
@@ -150,12 +147,12 @@ export const ExpectationCommentCard = React.memo(function ExpectationCommentCard
 
   const { textClass, stripeClass } = getReviewToneClasses(statusUpper);
 
-  // Draft / Follow-up mode (no per-turn save button) shows textarea directly when editable;
-  // Saved-case mode shows crisp editable text until clicked (or while dirty/missing/errored).
+  // Playground mode (no per-turn save button) shows textarea directly when editable;
+  // Saved-case mode shows crisp read-only text when frozen, or editable text when editable.
   const showTextarea =
     editable &&
     Boolean(onChangeExpectation) &&
-    (!onSaveExpectation || editing || isDirty || isMissing || Boolean(saveError));
+    (!onSaveExpectation || editing || isDirty || Boolean(saveError));
 
   const showReviewSection = Boolean(review?.notes || hasEvaluatedStatus);
 
@@ -174,22 +171,16 @@ export const ExpectationCommentCard = React.memo(function ExpectationCommentCard
 
           <div className="flex shrink-0 flex-wrap items-center gap-1.5">
             {isDirty && (
-              <span className="text-[11px] font-semibold text-solar-red">
+              <span className="tag tag-danger py-0 text-[10px]">
                 Unsaved
               </span>
             )}
             {isStaleResult && (
               <span
-                title="Expected answer edited since the last test run — run tests again to refresh score"
-                className="text-[11px] font-semibold text-solar-orange"
+                title="Expected answer edited since the last test run — rerun tests to refresh score"
+                className="tag tag-warning py-0 text-[10px]"
               >
                 Edited
-              </span>
-            )}
-            {!hasEvaluatedStatus && isMissing && (
-              <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-solar-orange">
-                <AlertTriangle className="size-3 shrink-0" aria-hidden="true" />
-                <span>Required</span>
               </span>
             )}
           </div>
@@ -216,7 +207,6 @@ export const ExpectationCommentCard = React.memo(function ExpectationCommentCard
                   (e.metaKey || e.ctrlKey) &&
                   onSaveExpectation &&
                   !saving &&
-                  !isMissing &&
                   isDirty
                 ) {
                   e.preventDefault();
@@ -224,27 +214,13 @@ export const ExpectationCommentCard = React.memo(function ExpectationCommentCard
                 }
               }}
               placeholder={placeholder}
-              className={`textarea min-h-[4.25rem] bg-bea-card px-2 py-1.5 text-xs leading-relaxed ${
-                isMissing
-                  ? "border-solar-orange/75 focus:border-solar-orange"
-                  : ""
-              }`}
+              className="textarea min-h-[4.25rem] bg-bea-card px-2 py-1.5 text-xs leading-relaxed"
             />
-
-            {isMissing && (
-              <div className="flex items-start gap-1.5 rounded border border-solar-orange/40 bg-solar-orange/10 px-2 py-1 text-[11px] leading-snug text-bea-text-strong">
-                <AlertTriangle
-                  className="mt-0.5 size-3 shrink-0 text-solar-orange"
-                  aria-hidden="true"
-                />
-                <span>Expected answer required before checking or saving.</span>
-              </div>
-            )}
 
             {saveError && (
               <div className="flex items-start gap-1.5 rounded border border-solar-red/40 bg-solar-red/10 px-2 py-1 text-[11px] leading-snug text-bea-burgundy">
                 <AlertTriangle
-                  className="mt-0.5 size-3 shrink-0 text-solar-red"
+                  className="mt-0.5 size-3.5 shrink-0 text-solar-red"
                   aria-hidden="true"
                 />
                 <span>{saveError}</span>
@@ -269,7 +245,7 @@ export const ExpectationCommentCard = React.memo(function ExpectationCommentCard
                 </button>
                 <button
                   type="button"
-                  disabled={saving || isMissing || !isDirty}
+                  disabled={saving || !isDirty}
                   onClick={() => void onSaveExpectation()}
                   className="btn btn-sm btn-primary h-6 min-h-0 px-2 text-[11px]"
                 >
@@ -295,7 +271,11 @@ export const ExpectationCommentCard = React.memo(function ExpectationCommentCard
           >
             <div className="flex items-start justify-between gap-1.5">
               <p className="min-w-0 flex-1 text-xs font-medium leading-relaxed whitespace-pre-wrap break-words text-bea-text-strong">
-                {trimmed}
+                {trimmed || (
+                  <span className="font-normal italic text-bea-text-secondary">
+                    No expectation specified
+                  </span>
+                )}
               </p>
               <Pencil
                 className="mt-0.5 size-3 shrink-0 text-bea-text-secondary opacity-0 transition-opacity group-hover/exp:opacity-100 group-focus-visible/exp:opacity-100"
@@ -307,7 +287,7 @@ export const ExpectationCommentCard = React.memo(function ExpectationCommentCard
           <p className="text-xs font-medium leading-relaxed whitespace-pre-wrap break-words text-bea-text-strong">
             {trimmed || (
               <span className="font-normal italic text-bea-text-secondary">
-                No expected answer specified
+                No expectation specified
               </span>
             )}
           </p>

@@ -1938,9 +1938,17 @@ def _aggregate_conversation_review(
     if not evaluate or not turn_records:
         return {"status": "PENDING_REVIEW", "score": 0.0, "notes": ""}
 
+    evaluated_turns = [
+        t
+        for t in turn_records
+        if str(_get_turn_review(t).get("status", "")).upper() in _EVALUATED_STATUSES
+    ]
+    if not evaluated_turns:
+        return {"status": "PENDING_REVIEW", "score": 0.0, "notes": ""}
+
     statuses = [
         str(_get_turn_review(t).get("status", "PENDING_REVIEW")).upper()
-        for t in turn_records
+        for t in evaluated_turns
     ]
     scores = [
         float(
@@ -1949,30 +1957,30 @@ def _aggregate_conversation_review(
                 score_from_status(str(_get_turn_review(t).get("status", ""))),
             )
         )
-        for t in turn_records
+        for t in evaluated_turns
     ]
     avg_score = round(sum(scores) / len(scores), 2) if scores else 0.0
-    total_turns = len(turn_records)
+    total_evaluated = len(evaluated_turns)
     pass_turns = sum(1 for s in statuses if s == "PASS")
 
     if all(s == "PASS" for s in statuses):
         return {
             "status": "PASS",
             "score": avg_score,
-            "notes": f"All {total_turns}/{total_turns} turns passed.",
+            "notes": f"All {total_evaluated}/{total_evaluated} turns passed.",
         }
 
     for target_status in ("FAIL", "PARTIAL"):
         if any(s == target_status for s in statuses):
             notes = [
                 f"Turn {t.get('turn', idx)}: {_get_turn_review(t).get('notes') or target_status}"
-                for idx, t in enumerate(turn_records, 1)
+                for idx, t in enumerate(evaluated_turns, 1)
                 if str(_get_turn_review(t).get("status", "")).upper() == target_status
             ]
             return {
                 "status": target_status,
                 "score": avg_score,
-                "notes": f"Passed {pass_turns}/{total_turns} turns. " + " | ".join(notes),
+                "notes": f"Passed {pass_turns}/{total_evaluated} turns. " + " | ".join(notes),
             }
 
     return {"status": "PENDING_REVIEW", "score": avg_score, "notes": ""}
@@ -2687,6 +2695,9 @@ async def judge_conversation_turns(
         raise ValueError("At least one conversation turn is required for evaluation.")
 
     normalized_records: list[dict[str, Any]] = []
+    has_any_expected = any(
+        isinstance(t, dict) and bool(merge_expected_fields(t)) for t in turns
+    )
     for idx, t in enumerate(turns, 1):
         if not isinstance(t, dict):
             raise ValueError(f"Turn {idx} must be an object.")
@@ -2694,11 +2705,6 @@ async def judge_conversation_turns(
         if not question:
             raise ValueError(f"Turn {idx} is missing a question.")
         expected = merge_expected_fields(t)
-        if not expected:
-            raise ValueError(
-                f"Turn {idx} is missing an Expectation. "
-                "Enter an expected answer or behavior before running LLM-as-a-Judge."
-            )
         raw_resp = t.get("raw_response")
         if not isinstance(raw_resp, dict):
             raise ValueError(f"Turn {idx} does not have an assistant response to judge yet.")
@@ -2728,6 +2734,10 @@ async def judge_conversation_turns(
     judge_semaphore = asyncio.Semaphore(max(1, judge_conc)) if judge_conc > 0 else None
 
     async def _eval_one(idx: int, rec: dict[str, Any]) -> dict[str, Any]:
+        out = {k: v for k, v in rec.items() if k != "_runtime_attachments"}
+        if has_any_expected and not str(rec.get("expected") or "").strip():
+            out["eval_review"] = None
+            return out
         eval_input = dict(rec)
         eval_input["id"] = f"{case_id} (Turn {rec['turn']})"
         review = await evaluate_turn_result(
@@ -2739,7 +2749,6 @@ async def judge_conversation_turns(
             judge_semaphore=judge_semaphore,
             judge_rate_limiter=judge_limiter,
         )
-        out = {k: v for k, v in rec.items() if k != "_runtime_attachments"}
         out["eval_review"] = review
         return out
 
@@ -3257,10 +3266,16 @@ async def run_eval_batch(
                         },
                     )
 
+                has_any_expected = any(
+                    bool(merge_expected_fields(tr)) for tr in turn_records
+                )
                 for idx_tr, turn_record in enumerate(turn_records):
                     if idx_tr in replayed_turn_indices:
                         continue
                     if evaluate:
+                        if has_any_expected and not merge_expected_fields(turn_record):
+                            turn_record["eval_review"] = None
+                            continue
                         eval_input = dict(turn_record)
                         eval_input["id"] = f"{q_id} (Turn {turn_record['turn']})"
                         if idx_tr < len(runtime_atts_by_turn) and runtime_atts_by_turn[idx_tr]:

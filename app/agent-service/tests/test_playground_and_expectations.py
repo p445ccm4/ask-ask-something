@@ -60,7 +60,7 @@ def _seed_project_and_suite(
     return client, pid, sid, settings.data_dir / "ask_workbench.db"
 
 
-def test_merge_expected_fields_and_strict_case_validation(tmp_path: Path) -> None:
+def test_merge_expected_fields_and_optional_expectations(tmp_path: Path) -> None:
     assert merge_expected_fields({"expected": "Unified text"}) == "Unified text"
     # Authoritative empty "expected" overrides legacy fields
     assert (
@@ -80,25 +80,20 @@ def test_merge_expected_fields_and_strict_case_validation(tmp_path: Path) -> Non
 
     client, pid, sid, db_path = _seed_project_and_suite(tmp_path)
 
-    # POST /cases blocks missing/empty expectations (HTTP 400)
-    bad_post = client.post(
+    # POST /cases allows empty expectations (expectations are optional)
+    optional_post = client.post(
         f"/projects/{pid}/eval/suites/{sid}/cases",
-        json={"cases": [{"id": "C-EMPTY", "turns": [{"question": "Hi?", "expected": ""}]}]},
+        json={"cases": [{"id": "C-OPT", "turns": [{"question": "Hi?", "expected": ""}]}]},
     )
-    assert bad_post.status_code == 400
+    assert optional_post.status_code == 200
+    assert optional_post.json()["upserted_count"] == 1
 
-    bad_legacy_post = client.post(
+    # POST /cases still rejects missing question turns (HTTP 400)
+    bad_no_q = client.post(
         f"/projects/{pid}/eval/suites/{sid}/cases",
-        json={
-            "cases": [
-                {
-                    "id": "C-EMPTY-2",
-                    "turns": [{"question": "Hi?", "expected_answer": "", "expected_behavior": ""}],
-                }
-            ]
-        },
+        json={"cases": [{"id": "C-NOQ", "turns": [{"question": "   ", "expected": "x"}]}]},
     )
-    assert bad_legacy_post.status_code == 400
+    assert bad_no_q.status_code == 400
 
     # POST /cases succeeds with unified "expected"
     good_post = client.post(
@@ -143,8 +138,8 @@ def test_merge_expected_fields_and_strict_case_validation(tmp_path: Path) -> Non
     legacy_detail = client.get(f"/projects/{pid}/eval/suites/{sid}/cases/C-LEGACY").json()["case"]
     assert legacy_detail["turns"][0]["expected"] == "Ans A\n\nBeh B"
 
-    # PATCH /cases/{id} rejects empty expectation with 400 and succeeds with valid update
-    bad_patch = client.patch(
+    # PATCH /cases/{id} allows clearing expectation to empty and updating text
+    clear_patch = client.patch(
         f"/projects/{pid}/eval/suites/{sid}/cases/C-OK",
         json={
             "turns": [
@@ -153,7 +148,8 @@ def test_merge_expected_fields_and_strict_case_validation(tmp_path: Path) -> Non
             ]
         },
     )
-    assert bad_patch.status_code == 400
+    assert clear_patch.status_code == 200
+    assert clear_patch.json()["case"]["turns"][0]["expected"] == ""
 
     good_patch = client.patch(
         f"/projects/{pid}/eval/suites/{sid}/cases/C-OK",
@@ -433,8 +429,28 @@ def test_playground_stream_session_judge_and_promote_flow(
             for c in observed_calls
         )
 
-        # 3. Judge blocks empty expectation (HTTP 400)
-        bad_judge = client.post(
+        # 3. Configure mock Gemini judge client/evaluator
+        async def _fake_get_judge_client(_judge_cfg: dict[str, Any]) -> object:
+            return object()
+
+        evaluated_turns: list[dict[str, Any]] = []
+
+        async def _fake_eval_turn(
+            record: dict[str, Any], **kwargs: Any
+        ) -> dict[str, Any]:
+            evaluated_turns.append(record)
+            return {
+                "status": "PASS",
+                "score": 1.0,
+                "notes": f"Called lookup_policy. Matched expectation: {record['expected']}",
+            }
+
+        monkeypatch.setattr(eval_runner, "_get_judge_client_async", _fake_get_judge_client)
+        monkeypatch.setattr(eval_runner, "evaluate_turn_result", _fake_eval_turn)
+
+        # 3a. Judge succeeds when NO turn has expectations (falls back to suite rubric / general quality)
+        evaluated_turns.clear()
+        rubric_only_judge = client.post(
             f"/projects/{pid}/eval/suites/{sid}/playground/judge",
             json={
                 "env": "dev",
@@ -448,24 +464,46 @@ def test_playground_stream_session_judge_and_promote_flow(
                 ],
             },
         )
-        assert bad_judge.status_code == 400
+        assert rubric_only_judge.status_code == 200
+        rubric_judged = rubric_only_judge.json()
+        assert len(evaluated_turns) == 1
+        assert rubric_judged["eval_review"]["status"] == "PASS"
+        assert rubric_judged["turns"][0]["eval_review"]["status"] == "PASS"
 
-        # 4. Judge succeeds when expectations are non-empty (mock Gemini client/evaluator)
-        async def _fake_get_judge_client(_judge_cfg: dict[str, Any]) -> object:
-            return object()
+        # 3b. Multi-turn Judge skips empty-expectation turns without penalty when another turn has expectations
+        evaluated_turns.clear()
+        mixed_judge = client.post(
+            f"/projects/{pid}/eval/suites/{sid}/playground/judge",
+            json={
+                "env": "dev",
+                "case_id": "PG-MIXED",
+                "turns": [
+                    {
+                        "turn": 1,
+                        "question": "Warmup question",
+                        "expected": "",
+                        "raw_response": raw_resp,
+                    },
+                    {
+                        "turn": 2,
+                        "question": "How many annual leave days?",
+                        "expected": "Must state 18 days from HR handbook.",
+                        "raw_response": raw_resp,
+                    },
+                ],
+            },
+        )
+        assert mixed_judge.status_code == 200
+        mixed_judged = mixed_judge.json()
+        assert len(evaluated_turns) == 1
+        assert evaluated_turns[0]["turn"] == 2
+        assert mixed_judged["turns"][0]["eval_review"] is None
+        assert mixed_judged["turns"][1]["eval_review"]["status"] == "PASS"
+        assert mixed_judged["eval_review"]["status"] == "PASS"
+        assert mixed_judged["eval_review"]["score"] == 1.0
 
-        async def _fake_eval_turn(
-            record: dict[str, Any], **kwargs: Any
-        ) -> dict[str, Any]:
-            return {
-                "status": "PASS",
-                "score": 1.0,
-                "notes": f"Called lookup_policy. Matched expectation: {record['expected']}",
-            }
-
-        monkeypatch.setattr(eval_runner, "_get_judge_client_async", _fake_get_judge_client)
-        monkeypatch.setattr(eval_runner, "evaluate_turn_result", _fake_eval_turn)
-
+        # 4. Judge succeeds when expectations are non-empty
+        evaluated_turns.clear()
         good_judge = client.post(
             f"/projects/{pid}/eval/suites/{sid}/playground/judge",
             json={
@@ -487,12 +525,13 @@ def test_playground_stream_session_judge_and_promote_flow(
         assert judged["eval_review"]["score"] == 1.0
         assert judged["turns"][0]["eval_review"]["status"] == "PASS"
 
-        # 5. Promote blocks empty expectation (HTTP 400)
-        bad_promote = client.post(
+        # 5. Promote succeeds WITHOUT expectations and WITHOUT AI Review, creating a PENDING_REVIEW job_id
+        unreviewed_promote = client.post(
             f"/projects/{pid}/eval/suites/{sid}/playground/promote",
             json={
                 "env": "dev",
-                "case_id": "PG-001",
+                "case_id": "PG-UNREV",
+                "triggered_by": "qa.tester@example.com",
                 "turns": [
                     {
                         "turn": 1,
@@ -503,25 +542,44 @@ def test_playground_stream_session_judge_and_promote_flow(
                 ],
             },
         )
-        assert bad_promote.status_code == 400
+        assert unreviewed_promote.status_code == 200
+        unrev_body = unreviewed_promote.json()
+        assert unrev_body["job_id"] and unrev_body["job_id"].startswith("eval_")
+        assert unrev_body["case"]["id"] == "PG-UNREV"
+        assert unrev_body["case"]["eval_review"]["status"] == "PENDING"
+        assert unrev_body["case"]["job_id"] == unrev_body["job_id"]
 
-        # 6. Promote succeeds and saves result snapshot + tool_events into SQLite
+        unrev_runs = client.get(f"/projects/{pid}/eval/suites/{sid}/runs").json()["runs"]
+        matching_unrev_run = next(r for r in unrev_runs if r["job_id"] == unrev_body["job_id"])
+        assert matching_unrev_run["status"] == "completed"
+        assert matching_unrev_run["triggered_by"] == "qa.tester@example.com"
+
+        # 6. Promote succeeds with AI Review and saves job_id + result snapshot + tool_events into SQLite
         good_promote = client.post(
             f"/projects/{pid}/eval/suites/{sid}/playground/promote",
             json={
                 "env": "dev",
                 "case_id": "PG-001",
                 "tags": ["playground"],
+                "triggered_by": "alice@example.com",
                 "eval_review": judged["eval_review"],
                 "turns": judged["turns"],
             },
         )
         assert good_promote.status_code == 200
-        promoted_case = good_promote.json()["case"]
+        good_body = good_promote.json()
+        assert good_body["job_id"] and good_body["job_id"].startswith("eval_")
+        promoted_case = good_body["case"]
         assert promoted_case["id"] == "PG-001"
         assert promoted_case["eval_review"]["status"] == "PASS"
         assert len(promoted_case["turns"][0]["raw_response"]["tool_events"]) == 2
-        assert good_promote.json()["summary"]["pass_count"] == 1
+        assert good_body["summary"]["pass_count"] == 1
+
+        runs_after_good = client.get(f"/projects/{pid}/eval/suites/{sid}/runs").json()["runs"]
+        matching_good_run = next(r for r in runs_after_good if r["job_id"] == good_body["job_id"])
+        assert matching_good_run["status"] == "completed"
+        assert matching_good_run["triggered_by"] == "alice@example.com"
+        assert matching_good_run["case_ids_filter"] == "PG-001"
 
         # 7. Duplicate ID returns 409 unless overwrite=True
         dup_promote = client.post(
@@ -546,6 +604,7 @@ def test_playground_stream_session_judge_and_promote_flow(
             },
         )
         assert overwrite_promote.status_code == 200
+        assert overwrite_promote.json()["job_id"].startswith("eval_")
 
         fetched = client.get(f"/projects/{pid}/eval/suites/{sid}/cases/PG-001")
         assert fetched.status_code == 200

@@ -329,6 +329,7 @@ export interface PlaygroundJudgeResponse {
 export interface PlaygroundPromoteResponse {
   ok: boolean;
   suite_id: string;
+  job_id?: string | null;
   case: EvalCaseDetail;
   summary: EvalSummaryStats;
 }

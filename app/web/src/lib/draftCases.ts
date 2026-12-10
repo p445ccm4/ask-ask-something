@@ -1,12 +1,15 @@
 import type {
   EvalAttachment,
+  EvalCaseDetail,
   EvalCaseSummary,
   EvalReview,
+  EvalTurnResult,
   PlaygroundTurn,
 } from "./types.ts";
 
 export interface DraftCaseRecord {
   draftId: string;
+  sourceCaseId?: string | null;
   tags: string[];
   turns: PlaygroundTurn[];
   draftExpectations: Record<number, string>;
@@ -53,6 +56,7 @@ export function createDraftCase(
 ): DraftCaseRecord {
   return {
     draftId: nextDraftCaseId(existingDrafts, savedCases),
+    sourceCaseId: null,
     tags: [],
     turns: [],
     draftExpectations: {},
@@ -66,6 +70,69 @@ export function createDraftCase(
     review: null,
     createdAt: now,
   };
+}
+
+/**
+ * Fork an existing saved or snapshot case into an unsaved Playground draft
+ * so users can freely CRUD turns/expectations and run AI Review without mutating DB.
+ */
+export function createDraftFromCase(
+  caseDetail: Pick<EvalCaseDetail, "id" | "tags">,
+  turns: readonly EvalTurnResult[],
+  existingDrafts: readonly Pick<DraftCaseRecord, "draftId">[],
+  savedCases: readonly Pick<EvalCaseSummary, "id">[] = [],
+  now = Date.now()
+): DraftCaseRecord {
+  const draftExpectations: Record<number, string> = {};
+  const expandedTurns: Record<number, boolean> = {};
+  const clonedTurns: PlaygroundTurn[] = turns.map((t, idx) => {
+    const turnNum = idx + 1;
+    const exp = (
+      t.expected ??
+      [t.expected_answer, t.expected_behavior].filter(Boolean).join("\n\n")
+    ).trim();
+    draftExpectations[turnNum] = exp;
+    expandedTurns[turnNum] = true;
+    return {
+      turn: turnNum,
+      question: t.question || "",
+      expected: exp,
+      ...(t.attachments && t.attachments.length > 0
+        ? { attachments: [...t.attachments] }
+        : {}),
+      raw_response: t.raw_response ? { ...t.raw_response } : undefined,
+      eval_review: undefined,
+    };
+  });
+
+  return {
+    draftId: nextDraftCaseId(existingDrafts, savedCases),
+    sourceCaseId: caseDetail.id,
+    tags: [...(caseDetail.tags || [])],
+    turns: clonedTurns,
+    draftExpectations,
+    expandedTurns,
+    pendingAttachments: [],
+    sessionId: null,
+    userId: null,
+    streaming: false,
+    judging: false,
+    error: null,
+    review: null,
+    createdAt: now,
+  };
+}
+
+/**
+ * True when a Playground turn has finished streaming with a valid agent response (no error).
+ */
+export function hasCompletedAgentResponse(
+  turn: Pick<PlaygroundTurn, "streaming" | "error" | "raw_response">
+): boolean {
+  if (turn.streaming || turn.error) return false;
+  if (!turn.raw_response) return false;
+  if (turn.raw_response.error) return false;
+  return true;
 }
 
 /**

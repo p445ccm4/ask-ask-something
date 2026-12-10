@@ -292,7 +292,7 @@ def normalize_turns(raw_item: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def validate_cases_expectations(cases: list[dict[str, Any]]) -> None:
-    """Validate that every turn in every case has a non-empty unified Expectation."""
+    """Validate that every case has a case ID and at least one question turn (expectations are optional)."""
     for idx, item in enumerate(cases, 1):
         cid = str(item.get("id") or item.get("case_id") or "").strip()
         if not cid:
@@ -300,12 +300,6 @@ def validate_cases_expectations(cases: list[dict[str, Any]]) -> None:
         turns = normalize_turns(item)
         if not turns:
             raise ValueError(f"Case '{cid}' must contain at least one question turn.")
-        for t_idx, t in enumerate(turns, 1):
-            if not merge_expected_fields(t):
-                raise ValueError(
-                    f"Case '{cid}' Turn {t_idx} is missing an Expectation. "
-                    "Enter an expected answer or behavior before saving."
-                )
 
 
 def aggregate_case_iterations(rows: Sequence[Mapping[str, Any] | sqlite3.Row]) -> dict[str, Any]:

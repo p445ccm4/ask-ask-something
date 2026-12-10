@@ -238,11 +238,11 @@ export const LiveRunBanner = React.memo(function LiveRunBanner({
 
         {/* Right: Controls */}
         <div className="flex shrink-0 flex-wrap items-center gap-1.5">
-          {selectedJobId && onReturnToLatest && (
+          {selectedJobId && snap.jobId === selectedJobId && onReturnToLatest && (
             <button
               type="button"
               onClick={onReturnToLatest}
-              title="Return to merged Latest Results across all runs"
+              title="Return to Latest Results"
               className="btn btn-sm btn-secondary"
             >
               <ArrowLeft className="size-3.5 shrink-0" aria-hidden="true" />
@@ -287,7 +287,7 @@ export const LiveRunBanner = React.memo(function LiveRunBanner({
               onClick={() => onCancelRun(snap.jobId!)}
               className="btn btn-sm btn-secondary text-solar-red hover:border-solar-red/50"
             >
-              <Square className="size-3 shrink-0" aria-hidden="true" />
+              <Square className="size-3.5 shrink-0" aria-hidden="true" />
               <span>Cancel</span>
             </button>
           )}
