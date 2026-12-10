@@ -178,7 +178,7 @@ export const ExpectationCommentCard = React.memo(function ExpectationCommentCard
             {isStaleResult && (
               <span
                 title="Expected answer edited since the last test run — rerun tests to refresh score"
-                className="tag tag-warning py-0 text-[10px]"
+                className="tag tag-neutral py-0 text-[10px] font-normal"
               >
                 Edited
               </span>

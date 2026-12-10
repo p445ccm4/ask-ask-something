@@ -18,7 +18,6 @@ import {
   ChevronDown,
   ChevronRight,
   Clock,
-  Copy,
   Database,
   Download,
   FileCode2,
@@ -521,25 +520,13 @@ export function EvalDashboard({
   // AI review expansion state in Cases view
   const [judgeSummaryExpanded, setJudgeSummaryExpanded] = useState(false);
 
-  // Inline Tags editing (Playground draft & Latest Result case)
+  // Inline Tags editing (Playground draft only)
   const [editingDraftTags, setEditingDraftTags] = useState(false);
   const [draftTagsInput, setDraftTagsInput] = useState("");
-  const [editingCaseTags, setEditingCaseTags] = useState(false);
-  const [caseTagsInput, setCaseTagsInput] = useState("");
-  const [savingCaseTags, setSavingCaseTags] = useState(false);
 
-  // In-place Expected Answer edits on Latest Result cases
-  const [caseDraftExpectations, setCaseDraftExpectations] = useState<
-    Record<number, string>
-  >({});
-  const [caseSaveState, setCaseSaveState] = useState<
-    Record<number, { saving: boolean; error: string | null }>
-  >({});
-
-  // Inline user prompt editing (Playground mode & Latest Result in-place edit)
+  // Inline user prompt editing (Playground mode only)
   const [editingPromptKey, setEditingPromptKey] = useState<string | null>(null);
   const [editingPromptText, setEditingPromptText] = useState("");
-  const [savingPrompt, setSavingPrompt] = useState(false);
   const [promptError, setPromptError] = useState<string | null>(null);
 
   // Save/Promote modal for promoting an unsaved Playground draft to SQLite
@@ -768,9 +755,6 @@ export function EvalDashboard({
   useEffect(() => {
     setJudgeSummaryExpanded(false);
     setEditingDraftTags(false);
-    setEditingCaseTags(false);
-    setCaseDraftExpectations({});
-    setCaseSaveState({});
     setEditingPromptKey(null);
     setEditingPromptText("");
     setPromptError(null);
@@ -1307,12 +1291,6 @@ export function EvalDashboard({
     setSidebarCollapsed(false);
   }, [closeAllMenus, displayCaseDetail, visibleTurns, cases]);
 
-  // In-place editing is enabled on Latest Result (non-live, non-snapshot);
-  // Legacy Run Snapshots stay strictly read-only.
-  const canEditCaseInPlace = Boolean(
-    displayCaseDetail && !selectedJobId && !isViewingLiveRun
-  );
-
   // Case Detail MessageList adapter
   const caseTranscript = useMemo(
     () => turnsToChatMessages<EvalTurnResult>(visibleTurns),
@@ -1321,272 +1299,8 @@ export function EvalDashboard({
 
   const isDraftBusy = Boolean(activeDraft?.streaming || activeDraft?.judging);
 
-  const patchActiveCase = useCallback(
-    async (
-      caseId: string,
-      payload: { tags?: string[]; turns?: Array<Record<string, unknown>> }
-    ) => {
-      if (!projectId || !resolvedSuiteId) return null;
-      const res = await fetch(
-        apiUrl(
-          `/api/projects/${encodeURIComponent(
-            projectId
-          )}/eval/suites/${encodeURIComponent(
-            resolvedSuiteId
-          )}/cases/${encodeURIComponent(caseId)}`
-        ),
-        {
-          method: "PATCH",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(payload),
-        }
-      );
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.detail || "Failed to update eval case");
-      }
-      if (data.case) {
-        setCaseDetail(data.case as EvalCaseDetail);
-      }
-      onRefresh();
-      return data.case as EvalCaseDetail;
-    },
-    [projectId, resolvedSuiteId, onRefresh]
-  );
-
-  const handleSaveCaseTurnExpectation = useCallback(
-    async (turnNum: number) => {
-      if (
-        !projectId ||
-        !resolvedSuiteId ||
-        !displayCaseDetail ||
-        selectedJobId ||
-        isViewingLiveRun
-      ) {
-        return;
-      }
-      const baseTurns = displayCaseDetail.turns || [];
-      if (!baseTurns.some((t) => t.turn === turnNum)) return;
-
-      const updatedTurns = baseTurns.map((t) => ({
-        turn: t.turn,
-        question: t.question,
-        expected: (
-          caseDraftExpectations[t.turn] ?? getTurnExpectation(t)
-        ).trim(),
-        ...(t.attachments && t.attachments.length > 0
-          ? { attachments: t.attachments }
-          : {}),
-      }));
-
-      setCaseSaveState((prev) => ({
-        ...prev,
-        [turnNum]: { saving: true, error: null },
-      }));
-
-      try {
-        await patchActiveCase(displayCaseDetail.id, { turns: updatedTurns });
-        setCaseDraftExpectations({});
-        setCaseSaveState((prev) => ({
-          ...prev,
-          [turnNum]: { saving: false, error: null },
-        }));
-      } catch (err) {
-        setCaseSaveState((prev) => ({
-          ...prev,
-          [turnNum]: {
-            saving: false,
-            error: err instanceof Error ? err.message : String(err),
-          },
-        }));
-      }
-    },
-    [
-      projectId,
-      resolvedSuiteId,
-      displayCaseDetail,
-      selectedJobId,
-      isViewingLiveRun,
-      caseDraftExpectations,
-      patchActiveCase,
-    ]
-  );
-
-  const handleSaveCaseTagsList = useCallback(
-    async (nextTags: string[]) => {
-      if (
-        !projectId ||
-        !resolvedSuiteId ||
-        !displayCaseDetail ||
-        selectedJobId ||
-        isViewingLiveRun
-      ) {
-        return;
-      }
-      setSavingCaseTags(true);
-      try {
-        await patchActiveCase(displayCaseDetail.id, { tags: nextTags });
-        setEditingCaseTags(false);
-      } catch (err) {
-        setPromptError(err instanceof Error ? err.message : String(err));
-      } finally {
-        setSavingCaseTags(false);
-      }
-    },
-    [
-      projectId,
-      resolvedSuiteId,
-      displayCaseDetail,
-      selectedJobId,
-      isViewingLiveRun,
-      patchActiveCase,
-    ]
-  );
-
-  const handleSaveCaseTurnPromptInPlace = useCallback(
-    async (turnNum: number) => {
-      if (
-        !projectId ||
-        !resolvedSuiteId ||
-        !displayCaseDetail ||
-        selectedJobId ||
-        isViewingLiveRun
-      ) {
-        return;
-      }
-      const trimmed = editingPromptText.trim();
-      if (!trimmed) {
-        setPromptError("Prompt cannot be empty.");
-        return;
-      }
-      const baseTurns = displayCaseDetail.turns || [];
-      const currentQuestion = (
-        baseTurns.find((t) => t.turn === turnNum)?.question || ""
-      ).trim();
-      if (trimmed === currentQuestion) {
-        setEditingPromptKey(null);
-        setPromptError(null);
-        return;
-      }
-      const updatedTurns = baseTurns.map((t) => ({
-        turn: t.turn,
-        question: t.turn === turnNum ? trimmed : t.question,
-        expected: (
-          caseDraftExpectations[t.turn] ?? getTurnExpectation(t)
-        ).trim(),
-        ...(t.attachments && t.attachments.length > 0
-          ? { attachments: t.attachments }
-          : {}),
-      }));
-      const canReplayTurn =
-        turnNum > 1 &&
-        turnNum === baseTurns.length &&
-        Boolean(baseTurns[turnNum - 2]?.raw_response);
-      setSavingPrompt(true);
-      setPromptError(null);
-      try {
-        const targetCaseId = displayCaseDetail.id;
-        await patchActiveCase(targetCaseId, { turns: updatedTurns });
-        setCaseDraftExpectations({});
-        setSelectedIterRun(null);
-        setEditingPromptKey(null);
-        if (overview?.has_config) {
-          onStartRun({
-            suite_id: resolvedSuiteId,
-            case_ids: targetCaseId,
-            ...(canReplayTurn ? { turn: turnNum } : {}),
-            triggered_by: actorName.trim() || undefined,
-          });
-        }
-      } catch (err) {
-        setPromptError(err instanceof Error ? err.message : String(err));
-      } finally {
-        setSavingPrompt(false);
-      }
-    },
-    [
-      projectId,
-      resolvedSuiteId,
-      displayCaseDetail,
-      selectedJobId,
-      isViewingLiveRun,
-      editingPromptText,
-      caseDraftExpectations,
-      patchActiveCase,
-      overview?.has_config,
-      onStartRun,
-      actorName,
-    ]
-  );
-
-  const handleDeleteCaseTurnInPlace = useCallback(
-    async (turnNum: number) => {
-      if (
-        !projectId ||
-        !resolvedSuiteId ||
-        !displayCaseDetail ||
-        selectedJobId ||
-        isViewingLiveRun
-      ) {
-        return;
-      }
-      const baseTurns = displayCaseDetail.turns || [];
-      if (baseTurns.length <= 1) return;
-      const remainingTurns = baseTurns
-        .filter((t) => t.turn !== turnNum)
-        .map((t) => ({
-          turn: t.turn,
-          question: t.question,
-          expected: (
-            caseDraftExpectations[t.turn] ?? getTurnExpectation(t)
-          ).trim(),
-          ...(t.attachments && t.attachments.length > 0
-            ? { attachments: t.attachments }
-            : {}),
-        }));
-      setSavingPrompt(true);
-      setPromptError(null);
-      try {
-        const targetCaseId = displayCaseDetail.id;
-        await patchActiveCase(targetCaseId, { turns: remainingTurns });
-        setCaseDraftExpectations({});
-        setSelectedIterRun(null);
-        setEditingPromptKey(null);
-        if (overview?.has_config) {
-          onStartRun({
-            suite_id: resolvedSuiteId,
-            case_ids: targetCaseId,
-            triggered_by: actorName.trim() || undefined,
-          });
-        }
-      } catch (err) {
-        setPromptError(err instanceof Error ? err.message : String(err));
-      } finally {
-        setSavingPrompt(false);
-      }
-    },
-    [
-      projectId,
-      resolvedSuiteId,
-      displayCaseDetail,
-      selectedJobId,
-      isViewingLiveRun,
-      caseDraftExpectations,
-      patchActiveCase,
-      overview?.has_config,
-      onStartRun,
-      actorName,
-    ]
-  );
-
   const renderInlinePromptEditor = useCallback(
-    (
-      originalText: string,
-      onSave: () => void | Promise<void>,
-      options?: { saveLabel?: string; busy?: boolean }
-    ) => {
-      const busy = options?.busy ?? isDraftBusy;
-      const saveLabel = options?.saveLabel ?? "Save & Replay";
+    (originalText: string, onSave: () => void | Promise<void>) => {
       const trimmedDraft = editingPromptText.trim();
       const isEmpty = trimmedDraft.length === 0;
       const isDirty = trimmedDraft !== originalText.trim();
@@ -1599,20 +1313,20 @@ export function EvalDashboard({
             rows={3}
             autoFocus
             value={editingPromptText}
-            disabled={busy}
+            disabled={isDraftBusy}
             onChange={(e) => {
               setEditingPromptText(e.target.value);
               if (promptError) setPromptError(null);
             }}
             onKeyDown={(e) => {
-              if (e.key === "Escape" && !busy) {
+              if (e.key === "Escape" && !isDraftBusy) {
                 e.preventDefault();
                 setEditingPromptKey(null);
                 setPromptError(null);
               } else if (
                 e.key === "Enter" &&
                 (e.metaKey || e.ctrlKey) &&
-                !busy &&
+                !isDraftBusy &&
                 !isEmpty &&
                 isDirty
               ) {
@@ -1633,7 +1347,7 @@ export function EvalDashboard({
           <div className="flex items-center justify-end gap-1.5 pt-0.5">
             <button
               type="button"
-              disabled={busy}
+              disabled={isDraftBusy}
               onClick={() => {
                 setEditingPromptKey(null);
                 setPromptError(null);
@@ -1645,11 +1359,11 @@ export function EvalDashboard({
             </button>
             <button
               type="button"
-              disabled={busy || isEmpty || !isDirty}
+              disabled={isDraftBusy || isEmpty || !isDirty}
               onClick={() => void onSave()}
               className="btn btn-sm btn-primary h-6 min-h-0 px-2 text-[11px]"
             >
-              {busy ? (
+              {isDraftBusy ? (
                 <Loader2
                   className="size-3.5 shrink-0 animate-spin"
                   aria-hidden="true"
@@ -1657,7 +1371,7 @@ export function EvalDashboard({
               ) : (
                 <Check className="size-3.5 shrink-0" aria-hidden="true" />
               )}
-              <span>{busy ? "Saving..." : saveLabel}</span>
+              <span>{isDraftBusy ? "Replaying..." : "Save & Replay"}</span>
             </button>
           </div>
         </div>
@@ -1715,93 +1429,17 @@ export function EvalDashboard({
         (displayCaseDetail.turns || []).find((t) => t.turn === turnNumber) ||
         turn;
       const baseExpected = getTurnExpectation(baseTurn);
-      const saveInfo = caseSaveState[turnNumber];
       return (
         <ExpectationCommentCard
           turnNumber={turnNumber}
-          expectation={
-            canEditCaseInPlace
-              ? caseDraftExpectations[turnNumber] ?? baseExpected
-              : baseExpected
-          }
-          originalExpectation={canEditCaseInPlace ? baseExpected : undefined}
+          expectation={baseExpected}
           expectationEdited={Boolean(turn.expectation_edited)}
-          editable={canEditCaseInPlace}
-          onChangeExpectation={
-            canEditCaseInPlace
-              ? (val) => {
-                  setCaseDraftExpectations((prev) => ({
-                    ...prev,
-                    [turnNumber]: val,
-                  }));
-                  setCaseSaveState((prev) =>
-                    prev[turnNumber]?.error
-                      ? {
-                          ...prev,
-                          [turnNumber]: { saving: false, error: null },
-                        }
-                      : prev
-                  );
-                }
-              : undefined
-          }
-          onSaveExpectation={
-            canEditCaseInPlace
-              ? () => void handleSaveCaseTurnExpectation(turnNumber)
-              : undefined
-          }
-          saving={Boolean(saveInfo?.saving)}
-          saveError={saveInfo?.error ?? null}
+          editable={false}
           review={turn.eval_review}
         />
       );
     },
-    [
-      caseTranscript,
-      displayCaseDetail,
-      canEditCaseInPlace,
-      caseDraftExpectations,
-      caseSaveState,
-      handleSaveCaseTurnExpectation,
-    ]
-  );
-
-  const renderCaseUserBody = useCallback(
-    (_msg: ChatMessage, idx: number) => {
-      if (!canEditCaseInPlace || !displayCaseDetail) return undefined;
-      const meta = caseTranscript.metaByMsgIndex[idx];
-      if (!meta) return undefined;
-      const { turn, turnNumber } = meta;
-      const promptKey = `case:${displayCaseDetail.id}:${turnNumber}`;
-      const isEditing = editingPromptKey === promptKey;
-      if (!isEditing) {
-        return renderClickablePromptBody(turn.question || "", () => {
-          setEditingPromptKey(promptKey);
-          setEditingPromptText(turn.question || "");
-          setPromptError(null);
-        });
-      }
-      return renderInlinePromptEditor(
-        turn.question || "",
-        () => void handleSaveCaseTurnPromptInPlace(turnNumber),
-        {
-          saveLabel: overview?.has_config ? "Save & Rerun" : "Save",
-          busy: savingPrompt || Boolean(isStartingRun),
-        }
-      );
-    },
-    [
-      canEditCaseInPlace,
-      displayCaseDetail,
-      caseTranscript,
-      editingPromptKey,
-      overview?.has_config,
-      savingPrompt,
-      isStartingRun,
-      renderClickablePromptBody,
-      renderInlinePromptEditor,
-      handleSaveCaseTurnPromptInPlace,
-    ]
+    [caseTranscript, displayCaseDetail]
   );
 
   const renderCaseHeaderStart = useCallback(
@@ -1901,69 +1539,40 @@ export function EvalDashboard({
       const canReplayTurn =
         Boolean(overview?.has_config) &&
         !(isViewingLiveRun && liveSnapshot.status === "running");
-      const canDeleteTurn = canEditCaseInPlace && visibleTurns.length > 1;
-      if (!canReplayTurn && !canDeleteTurn) return null;
+      if (!canReplayTurn) return null;
 
       return (
-        <>
-          {canReplayTurn && (
-            <button
-              type="button"
-              disabled={Boolean(isStartingRun)}
-              onClick={() => {
-                onStartRun({
-                  suite_id: resolvedSuiteId,
-                  case_ids: displayCaseDetail.id,
-                  turn: turnNumber,
-                  source_job_id: effectiveJobId || undefined,
-                  triggered_by: actorName.trim() || undefined,
-                });
-              }}
-              title={`Rerun from Turn ${turnNumber}`}
-              aria-label={`Rerun from Turn ${turnNumber}`}
-              className={TRANSCRIPT_FLOATING_ACTION_BTN_CLASS}
-            >
-              <RotateCcw className="size-3.5 shrink-0" aria-hidden="true" />
-            </button>
-          )}
-          {canDeleteTurn && (
-            <button
-              type="button"
-              disabled={savingPrompt || Boolean(isStartingRun)}
-              onClick={() => void handleDeleteCaseTurnInPlace(turnNumber)}
-              title={
-                overview?.has_config
-                  ? `Delete Turn ${turnNumber} & Rerun`
-                  : `Delete Turn ${turnNumber}`
-              }
-              aria-label={
-                overview?.has_config
-                  ? `Delete Turn ${turnNumber} and Rerun`
-                  : `Delete Turn ${turnNumber}`
-              }
-              className={`${TRANSCRIPT_FLOATING_ACTION_BTN_CLASS} hover:text-solar-red`}
-            >
-              <Trash2 className="size-3.5 shrink-0" aria-hidden="true" />
-            </button>
-          )}
-        </>
+        <button
+          type="button"
+          disabled={Boolean(isStartingRun)}
+          onClick={() => {
+            onStartRun({
+              suite_id: resolvedSuiteId,
+              case_ids: displayCaseDetail.id,
+              turn: turnNumber,
+              source_job_id: effectiveJobId || undefined,
+              triggered_by: actorName.trim() || undefined,
+            });
+          }}
+          title={`Rerun from Turn ${turnNumber}`}
+          aria-label={`Rerun from Turn ${turnNumber}`}
+          className={TRANSCRIPT_FLOATING_ACTION_BTN_CLASS}
+        >
+          <RotateCcw className="size-3.5 shrink-0" aria-hidden="true" />
+        </button>
       );
     },
     [
       caseTranscript,
       displayCaseDetail,
-      canEditCaseInPlace,
-      visibleTurns.length,
       isViewingLiveRun,
       liveSnapshot.status,
       overview?.has_config,
       isStartingRun,
-      savingPrompt,
       effectiveJobId,
       actorName,
       onStartRun,
       resolvedSuiteId,
-      handleDeleteCaseTurnInPlace,
     ]
   );
 
@@ -3599,11 +3208,11 @@ export function EvalDashboard({
                     <span className="font-mono text-sm font-bold text-bea-text-strong">
                       {activeDraft.draftId}
                     </span>
-                    <span className="text-[11px] font-medium text-solar-orange">
+                    <span className="text-[11px] font-medium text-bea-text-secondary">
                       Unsaved
                     </span>
                     {activeDraft.sourceCaseId && (
-                      <span className="tag tag-neutral py-0 text-[10px]">
+                      <span className="tag tag-neutral py-0 text-[10px] font-normal">
                         From {activeDraft.sourceCaseId}
                       </span>
                     )}
@@ -4498,12 +4107,12 @@ export function EvalDashboard({
                       </span>
                     )}
                     {caseIsFlaky && (
-                      <span className="tag tag-warning py-0 text-[10px]">
+                      <span className="tag tag-neutral py-0 text-[10px] font-normal">
                         Flaky
                       </span>
                     )}
                     {isViewingLiveRun && activeCaseSummary?.liveProgress && (
-                      <span className="tag tag-warning py-0 font-mono text-[10px]">
+                      <span className="tag tag-neutral py-0 font-mono text-[10px] font-normal">
                         <span className="size-1.5 animate-pulse rounded-full bg-solar-orange" />
                         <span>
                           {formatCaseProgressBadge(
@@ -4513,132 +4122,18 @@ export function EvalDashboard({
                       </span>
                     )}
                     {selectedJobId && !(isViewingLiveRun && liveSnapshot.status === "running") && (
-                      <span className="tag tag-neutral py-0 text-[10px]">
+                      <span className="tag tag-neutral py-0 text-[10px] font-normal">
                         <span>Run snapshot</span>
                       </span>
                     )}
-                    {canEditCaseInPlace && editingCaseTags ? (
-                      <form
-                        onSubmit={(e) => {
-                          e.preventDefault();
-                          const nextTags = Array.from(
-                            new Set(
-                              caseTagsInput
-                                .split(",")
-                                .map((s) => s.trim())
-                                .filter(Boolean)
-                            )
-                          );
-                          void handleSaveCaseTagsList(nextTags);
-                        }}
-                        className="inline-flex items-center gap-1"
+                    {(displayCaseDetail?.tags || []).map((tag) => (
+                      <span
+                        key={tag}
+                        className="tag tag-neutral py-0 text-[10px] font-normal"
                       >
-                        <Tag
-                          className="size-3.5 shrink-0 text-bea-text-secondary"
-                          aria-hidden="true"
-                        />
-                        <input
-                          type="text"
-                          autoFocus
-                          value={caseTagsInput}
-                          disabled={savingCaseTags}
-                          onChange={(e) => setCaseTagsInput(e.target.value)}
-                          onKeyDown={(e) => {
-                            if (e.key === "Escape" && !savingCaseTags) {
-                              e.preventDefault();
-                              setEditingCaseTags(false);
-                            }
-                          }}
-                          placeholder="tag1, tag2"
-                          aria-label="Case tags (comma-separated)"
-                          className="input input-sm h-6 w-44 px-2 py-0 text-[11px]"
-                        />
-                        <button
-                          type="submit"
-                          disabled={savingCaseTags}
-                          title="Save case tags"
-                          aria-label="Save case tags"
-                          className="btn btn-sm btn-icon btn-primary size-6 min-h-0"
-                        >
-                          {savingCaseTags ? (
-                            <Loader2
-                              className="size-3.5 shrink-0 animate-spin"
-                              aria-hidden="true"
-                            />
-                          ) : (
-                            <Check className="size-3.5 shrink-0" aria-hidden="true" />
-                          )}
-                        </button>
-                        <button
-                          type="button"
-                          disabled={savingCaseTags}
-                          onClick={() => setEditingCaseTags(false)}
-                          title="Cancel editing case tags"
-                          aria-label="Cancel editing case tags"
-                          className="btn btn-sm btn-icon btn-ghost size-6 min-h-0"
-                        >
-                          <X className="size-3.5 shrink-0" aria-hidden="true" />
-                        </button>
-                      </form>
-                    ) : (
-                      <>
-                        {(displayCaseDetail?.tags || []).map((tag) =>
-                          canEditCaseInPlace ? (
-                            <span
-                              key={tag}
-                              className="group/tag tag tag-neutral gap-1 py-0 pr-1 text-[10px] font-normal"
-                            >
-                              <span>{tag}</span>
-                              <button
-                                type="button"
-                                disabled={savingCaseTags}
-                                onClick={() =>
-                                  void handleSaveCaseTagsList(
-                                    (displayCaseDetail?.tags || []).filter(
-                                      (item) => item !== tag
-                                    )
-                                  )
-                                }
-                                title={`Remove tag "${tag}"`}
-                                aria-label={`Remove tag ${tag}`}
-                                className="inline-flex size-3.5 shrink-0 items-center justify-center rounded text-bea-text-secondary opacity-0 transition-opacity hover:bg-bea-canvas hover:text-solar-red group-hover/tag:opacity-100 group-focus-within/tag:opacity-100 [@media(hover:none)]:opacity-100 disabled:pointer-events-none"
-                              >
-                                <X className="size-2.5 shrink-0" aria-hidden="true" />
-                              </button>
-                            </span>
-                          ) : (
-                            <span
-                              key={tag}
-                              className="tag tag-neutral py-0 text-[10px] font-normal"
-                            >
-                              {tag}
-                            </span>
-                          )
-                        )}
-                        {canEditCaseInPlace && (
-                          <button
-                            type="button"
-                            disabled={savingCaseTags}
-                            onClick={() => {
-                              setCaseTagsInput(
-                                (displayCaseDetail?.tags || []).join(", ")
-                              );
-                              setEditingCaseTags(true);
-                            }}
-                            title="Edit case tags"
-                            aria-label="Edit case tags"
-                            className="btn btn-sm btn-ghost h-6 min-h-0 px-1.5 text-[11px] font-medium text-bea-text-secondary"
-                          >
-                            <Tag className="size-3.5 shrink-0" aria-hidden="true" />
-                            <span>
-                              {(displayCaseDetail?.tags || []).length > 0
-                                ? "Edit tags"
-                                : "Add tags"}
-                            </span>
-                          </button>
-                        )}
-                      </>
-                    )}
+                        {tag}
+                      </span>
+                    ))}
                   </div>
 
                   <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-bea-text-secondary">
@@ -4689,7 +4184,7 @@ export function EvalDashboard({
                 </div>
               </div>
 
-              {/* Morphed Case Hero Right: Refresh + History + Actions (Copy to Playground & Export) + Rerun + Ask */}
+              {/* Morphed Case Hero Right: Refresh + History + Copy to Playground (Edit) + Export + Rerun + Ask */}
               <div className="flex shrink-0 flex-wrap items-center gap-1.5 lg:flex-nowrap">
                 <button
                   type="button"
@@ -4724,7 +4219,21 @@ export function EvalDashboard({
                   />
                 </button>
 
-                {/* Case Actions Dropdown (Copy to Playground + Export CSV/Markdown/JSON) */}
+                <button
+                  type="button"
+                  disabled={!displayCaseDetail}
+                  onClick={handleOpenCaseInPlayground}
+                  title={`Copy ${selectedCaseId} to Playground to edit`}
+                  aria-label={`Copy ${selectedCaseId} to Playground to edit`}
+                  className="btn btn-sm btn-icon btn-secondary"
+                >
+                  <Pencil
+                    className="size-3.5 shrink-0 text-bea-text-secondary"
+                    aria-hidden="true"
+                  />
+                </button>
+
+                {/* Case Export Dropdown */}
                 <div className="relative" ref={detailExportMenuRef}>
                   <button
                     type="button"
@@ -4736,19 +4245,19 @@ export function EvalDashboard({
                       closeAllMenus();
                       setDetailExportMenuOpen(next);
                     }}
-                    title={`Actions for ${selectedCaseId} (Copy to Playground & Export)`}
-                    aria-label="Case Actions"
+                    title={`Export ${selectedCaseId} (CSV, Markdown, JSON)`}
+                    aria-label="Export Case"
                     className={`btn btn-sm ${
                       detailExportMenuOpen ? "btn-primary" : "btn-secondary"
                     }`}
                   >
-                    <SlidersHorizontal
+                    <Download
                       className={`size-3.5 shrink-0 ${
                         detailExportMenuOpen ? "" : "text-bea-text-secondary"
                       }`}
                       aria-hidden="true"
                     />
-                    <span>Actions</span>
+                    <span>Export</span>
                     <ChevronDown
                       className={`size-3.5 shrink-0 transition-transform ${
                         detailExportMenuOpen
@@ -4761,22 +4270,6 @@ export function EvalDashboard({
 
                   {detailExportMenuOpen && displayCaseDetail && (
                     <div className="dropdown-menu absolute right-0 z-30 mt-1.5 w-60 p-1.5">
-                      <button
-                        type="button"
-                        onClick={handleOpenCaseInPlayground}
-                        className="dropdown-item text-xs"
-                      >
-                        <span className="inline-flex items-center gap-2">
-                          <Copy
-                            className="size-3.5 shrink-0 text-solar-red"
-                            aria-hidden="true"
-                          />
-                          <span>Copy to Playground</span>
-                        </span>
-                      </button>
-
-                      <div className="my-1 border-t border-bea-border" />
-
                       <button
                         type="button"
                         onClick={() => {
@@ -5075,11 +4568,10 @@ export function EvalDashboard({
             </div>
           )}
 
-        {/* Morphed Case Hero Row 2: Errors, Iteration Tabs (R1/R2/...) & Clamped AI Review */}
+        {/* Morphed Case Hero Row 2: Iteration Tabs (R1/R2/...) & Clamped AI Review */}
         {isCaseHeroActive &&
           displayCaseDetail &&
-          ((promptError && !editingPromptKey) ||
-            activeIterations.length > 1 ||
+          (activeIterations.length > 1 ||
             displayCaseDetail.eval_review?.notes ||
             activeIteration?.eval_review?.notes) &&
           (() => {
@@ -5091,25 +4583,6 @@ export function EvalDashboard({
             const canToggleNotes = totalNotesLen > 160;
             return (
               <div className="mt-2 space-y-1.5 border-t border-bea-border/70 pt-2">
-                {promptError && !editingPromptKey && (
-                  <div className="alert alert-danger items-start gap-3 py-1.5 text-xs">
-                    <AlertTriangle
-                      className="mt-0.5 size-4 shrink-0"
-                      aria-hidden="true"
-                    />
-                    <span className="min-w-0 flex-1">{promptError}</span>
-                    <button
-                      type="button"
-                      onClick={() => setPromptError(null)}
-                      title="Dismiss error"
-                      aria-label="Dismiss error"
-                      className="btn btn-sm btn-icon btn-ghost size-6 min-h-0 shrink-0"
-                    >
-                      <X className="size-3.5 shrink-0" aria-hidden="true" />
-                    </button>
-                  </div>
-                )}
-
                 {activeIterations.length > 1 &&
                   (() => {
                     const totalIters = activeIterations.length;
@@ -5708,11 +5181,11 @@ export function EvalDashboard({
                               <span className="truncate font-mono text-xs font-bold text-bea-text-strong">
                                 {d.draftId}
                               </span>
-                              <span className="shrink-0 text-[11px] font-medium text-solar-orange">
+                              <span className="shrink-0 text-[11px] font-medium text-bea-text-secondary">
                                 Unsaved
                               </span>
                               {d.sourceCaseId && (
-                                <span className="tag tag-neutral py-0 text-[10px]">
+                                <span className="tag tag-neutral py-0 text-[10px] font-normal">
                                   From {d.sourceCaseId}
                                 </span>
                               )}
@@ -5809,11 +5282,11 @@ export function EvalDashboard({
                                 {c.id}
                               </span>
                               {liveBadge ? (
-                                <span className="tag tag-warning shrink-0 py-0 font-mono text-[10px]">
+                                <span className="tag tag-neutral shrink-0 py-0 font-mono text-[10px] font-normal">
                                   {liveBadge}
                                 </span>
                               ) : isQueuedLive ? (
-                                <span className="tag tag-neutral shrink-0 py-0 text-[10px]">
+                                <span className="tag tag-neutral shrink-0 py-0 text-[10px] font-normal">
                                   Queued
                                 </span>
                               ) : multiRunTotal > 1 && (c.runs_count || 0) > 0 ? (
@@ -6017,17 +5490,17 @@ export function EvalDashboard({
                       <h2 className="text-section-title">
                         {activeSuite?.name || "Test Set Overview"}
                       </h2>
-                      <span className="tag tag-neutral py-0 font-mono text-[10px] uppercase">
+                      <span className="tag tag-neutral py-0 font-mono text-[10px] font-normal uppercase">
                         <span>{activeEnv}</span>
                       </span>
                       {isViewingLiveRun && (
-                        <span className="tag tag-info py-0 text-[10px]">
+                        <span className="tag tag-neutral py-0 text-[10px] font-normal">
                           <span className="size-1.5 animate-pulse rounded-full bg-bea-blue" />
                           <span>Live Run</span>
                         </span>
                       )}
                       {selectedJobId && !(isViewingLiveRun && liveSnapshot.status === "running") && (
-                        <span className="tag tag-neutral py-0 text-[10px]">
+                        <span className="tag tag-neutral py-0 text-[10px] font-normal">
                           <span>Run snapshot</span>
                         </span>
                       )}
@@ -6305,11 +5778,11 @@ export function EvalDashboard({
                         </span>
                       </div>
                       <div className="flex flex-wrap items-center gap-1.5">
-                        <span className="tag tag-neutral py-0 font-mono text-[10px]">
+                        <span className="tag tag-neutral py-0 font-mono text-[10px] font-normal">
                           <span>{runsRequested}x runs</span>
                         </span>
                         {(summary?.flaky_count ?? 0) > 0 && (
-                          <span className="tag tag-warning py-0 font-mono text-[10px]">
+                          <span className="tag tag-neutral py-0 font-mono text-[10px] font-normal">
                             <span>{summary?.flaky_count} flaky</span>
                           </span>
                         )}
@@ -6559,7 +6032,7 @@ export function EvalDashboard({
                                     <span>{st}</span>
                                   </span>
                                   {c.is_flaky && (
-                                    <span className="tag tag-warning py-0 text-[10px]">
+                                    <span className="tag tag-neutral py-0 text-[10px] font-normal">
                                       <span>Flaky</span>
                                     </span>
                                   )}
@@ -6672,7 +6145,6 @@ export function EvalDashboard({
                 renderLeftMargin={renderCaseLeftAside}
                 renderHeaderStart={renderCaseHeaderStart}
                 renderHeaderEnd={renderCaseHeaderEnd}
-                renderUserBody={renderCaseUserBody}
                 renderFloatingActions={renderCaseFloatingActions}
                 renderAssistantEmpty={renderCaseAssistantEmpty}
                 renderFooter={renderCaseFooter}
