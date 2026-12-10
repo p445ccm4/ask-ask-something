@@ -47,7 +47,6 @@ import {
   SlidersHorizontal,
   Sparkles,
   Square,
-  Tag,
   Trash2,
   User,
   X,
@@ -520,10 +519,6 @@ export function EvalDashboard({
   // AI review expansion state in Cases view
   const [judgeSummaryExpanded, setJudgeSummaryExpanded] = useState(false);
 
-  // Inline Tags editing (Playground draft only)
-  const [editingDraftTags, setEditingDraftTags] = useState(false);
-  const [draftTagsInput, setDraftTagsInput] = useState("");
-
   // Inline user prompt editing (Playground mode only)
   const [editingPromptKey, setEditingPromptKey] = useState<string | null>(null);
   const [editingPromptText, setEditingPromptText] = useState("");
@@ -533,7 +528,6 @@ export function EvalDashboard({
   const [promoteModalOpen, setPromoteModalOpen] = useState(false);
   const [promotingDraftId, setPromotingDraftId] = useState<string>("");
   const [promoteCaseId, setPromoteCaseId] = useState("");
-  const [promoteTagsInput, setPromoteTagsInput] = useState("");
   const [promoteOverwrite, setPromoteOverwrite] = useState(false);
   const [promotingCase, setPromotingCase] = useState(false);
   const [promoteError, setPromoteError] = useState<string | null>(null);
@@ -735,7 +729,6 @@ export function EvalDashboard({
     setDraftCases([]);
     setPromoteModalOpen(false);
     setPromotingDraftId("");
-    setEditingDraftTags(false);
     setEditingPromptKey(null);
     setPromptError(null);
     setDraftActionMenuOpen(false);
@@ -754,7 +747,6 @@ export function EvalDashboard({
   // Reset inline edit state when selected case, job snapshot, or suite changes
   useEffect(() => {
     setJudgeSummaryExpanded(false);
-    setEditingDraftTags(false);
     setEditingPromptKey(null);
     setEditingPromptText("");
     setPromptError(null);
@@ -2496,11 +2488,6 @@ export function EvalDashboard({
           ? targetDraft.sourceCaseId
           : suggestPromoteCaseId(cases)
       );
-      setPromoteTagsInput(
-        targetDraft && targetDraft.tags.length > 0
-          ? targetDraft.tags.join(", ")
-          : "playground"
-      );
       setPromoteOverwrite(Boolean(targetDraft?.sourceCaseId));
       setPromoteError(null);
       setPromoteModalOpen(true);
@@ -2523,11 +2510,6 @@ export function EvalDashboard({
         setPromoteError("Case ID is required.");
         return;
       }
-
-      const tags = promoteTagsInput
-        .split(",")
-        .map((s) => s.trim())
-        .filter(Boolean);
 
       const draft = draftCasesRef.current.find(
         (d) => d.draftId === promotingDraftId
@@ -2559,7 +2541,6 @@ export function EvalDashboard({
             body: JSON.stringify({
               env: activeEnv,
               case_id: cid,
-              tags,
               overwrite: promoteOverwrite,
               triggered_by: actorName.trim() || "",
               eval_review: draft.review || undefined,
@@ -2597,7 +2578,6 @@ export function EvalDashboard({
       projectId,
       resolvedSuiteId,
       promoteCaseId,
-      promoteTagsInput,
       promoteOverwrite,
       activeEnv,
       actorName,
@@ -3202,120 +3182,19 @@ export function EvalDashboard({
 
                 <div className="hidden h-8 w-px shrink-0 bg-bea-border sm:block" />
 
-                {/* Draft ID, Unsaved Badge, Source Case Tag, Inline Draft Tags & Env/Turn Metadata */}
+                {/* Draft ID, Unsaved Text, Source Case Badge & Env/Turn Metadata */}
                 <div className="min-w-0 flex-1 space-y-0.5">
                   <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-                    <span className="font-mono text-sm font-bold text-bea-text-strong">
+                    <span className="inline-flex items-center font-mono text-sm leading-none font-bold text-bea-text-strong">
                       {activeDraft.draftId}
                     </span>
-                    <span className="text-[11px] font-medium text-bea-text-secondary">
+                    <span className="inline-flex items-center text-[11px] leading-none font-medium text-bea-text-secondary">
                       Unsaved
                     </span>
                     {activeDraft.sourceCaseId && (
                       <span className="tag tag-neutral py-0 text-[10px] font-normal">
                         From {activeDraft.sourceCaseId}
                       </span>
-                    )}
-                    {editingDraftTags ? (
-                      <form
-                        onSubmit={(e) => {
-                          e.preventDefault();
-                          const nextTags = Array.from(
-                            new Set(
-                              draftTagsInput
-                                .split(",")
-                                .map((s) => s.trim())
-                                .filter(Boolean)
-                            )
-                          );
-                          updateDraftById(activeDraft.draftId, (d) => ({
-                            ...d,
-                            tags: nextTags,
-                          }));
-                          setEditingDraftTags(false);
-                        }}
-                        className="inline-flex items-center gap-1"
-                      >
-                        <Tag
-                          className="size-3.5 shrink-0 text-bea-text-secondary"
-                          aria-hidden="true"
-                        />
-                        <input
-                          type="text"
-                          autoFocus
-                          value={draftTagsInput}
-                          onChange={(e) => setDraftTagsInput(e.target.value)}
-                          onKeyDown={(e) => {
-                            if (e.key === "Escape") {
-                              e.preventDefault();
-                              setEditingDraftTags(false);
-                            }
-                          }}
-                          placeholder="tag1, tag2"
-                          aria-label="Draft tags (comma-separated)"
-                          className="input input-sm h-6 w-44 px-2 py-0 text-[11px]"
-                        />
-                        <button
-                          type="submit"
-                          title="Apply draft tags"
-                          aria-label="Apply draft tags"
-                          className="btn btn-sm btn-icon btn-primary size-6 min-h-0"
-                        >
-                          <Check className="size-3.5 shrink-0" aria-hidden="true" />
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setEditingDraftTags(false)}
-                          title="Cancel editing draft tags"
-                          aria-label="Cancel editing draft tags"
-                          className="btn btn-sm btn-icon btn-ghost size-6 min-h-0"
-                        >
-                          <X className="size-3.5 shrink-0" aria-hidden="true" />
-                        </button>
-                      </form>
-                    ) : (
-                      <>
-                        {activeDraft.tags.map((tag) => (
-                          <span
-                            key={tag}
-                            className="group/tag tag tag-neutral gap-1 py-0 pr-1 text-[10px] font-normal"
-                          >
-                            <span>{tag}</span>
-                            <button
-                              type="button"
-                              disabled={isDraftBusy}
-                              onClick={() =>
-                                updateDraftById(activeDraft.draftId, (d) => ({
-                                  ...d,
-                                  tags: d.tags.filter((item) => item !== tag),
-                                }))
-                              }
-                              title={`Remove tag "${tag}"`}
-                              aria-label={`Remove tag ${tag}`}
-                              className="inline-flex size-3.5 shrink-0 items-center justify-center rounded text-bea-text-secondary opacity-0 transition-opacity hover:bg-bea-canvas hover:text-solar-red group-hover/tag:opacity-100 group-focus-within/tag:opacity-100 [@media(hover:none)]:opacity-100 disabled:pointer-events-none"
-                            >
-                              <X className="size-2.5 shrink-0" aria-hidden="true" />
-                            </button>
-                          </span>
-                        ))}
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setDraftTagsInput(activeDraft.tags.join(", "));
-                            setEditingDraftTags(true);
-                          }}
-                          title="Edit draft tags"
-                          aria-label="Edit draft tags"
-                          className="btn btn-sm btn-ghost h-6 min-h-0 px-1.5 text-[11px] font-medium text-bea-text-secondary"
-                        >
-                          <Tag className="size-3.5 shrink-0" aria-hidden="true" />
-                          <span>
-                            {activeDraft.tags.length > 0
-                              ? "Edit tags"
-                              : "Add tags"}
-                          </span>
-                        </button>
-                      </>
                     )}
                   </div>
 
@@ -3726,7 +3605,7 @@ export function EvalDashboard({
                     }}
                     title="Export or import Excel / CSV"
                     aria-label="Export or import"
-                    className={`btn btn-sm ${
+                    className={`btn btn-sm gap-1 px-2 ${
                       exportMenuOpen ? "btn-primary" : "btn-secondary"
                     }`}
                   >
@@ -3736,9 +3615,8 @@ export function EvalDashboard({
                       }`}
                       aria-hidden="true"
                     />
-                    <span>Export</span>
                     <ChevronDown
-                      className={`size-3.5 shrink-0 transition-transform ${
+                      className={`size-3 shrink-0 transition-transform ${
                         exportMenuOpen
                           ? "rotate-180"
                           : "text-bea-text-secondary"
@@ -4126,14 +4004,6 @@ export function EvalDashboard({
                         <span>Run snapshot</span>
                       </span>
                     )}
-                    {(displayCaseDetail?.tags || []).map((tag) => (
-                      <span
-                        key={tag}
-                        className="tag tag-neutral py-0 text-[10px] font-normal"
-                      >
-                        {tag}
-                      </span>
-                    ))}
                   </div>
 
                   <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-bea-text-secondary">
@@ -4247,7 +4117,7 @@ export function EvalDashboard({
                     }}
                     title={`Export ${selectedCaseId} (CSV, Markdown, JSON)`}
                     aria-label="Export Case"
-                    className={`btn btn-sm ${
+                    className={`btn btn-sm gap-1 px-2 ${
                       detailExportMenuOpen ? "btn-primary" : "btn-secondary"
                     }`}
                   >
@@ -4257,9 +4127,8 @@ export function EvalDashboard({
                       }`}
                       aria-hidden="true"
                     />
-                    <span>Export</span>
                     <ChevronDown
-                      className={`size-3.5 shrink-0 transition-transform ${
+                      className={`size-3 shrink-0 transition-transform ${
                         detailExportMenuOpen
                           ? "rotate-180"
                           : "text-bea-text-secondary"
@@ -4901,13 +4770,14 @@ export function EvalDashboard({
                     type="button"
                     onClick={handleCreateDraftCase}
                     title="New Test Case Draft (chat live with target agent)"
-                    aria-label="Add Test Case"
-                    className="btn btn-sm btn-icon btn-secondary"
+                    aria-label="New Test Case Draft"
+                    className="btn btn-sm btn-primary"
                   >
                     <Plus
-                      className="size-3.5 shrink-0 text-solar-red"
+                      className="size-3.5 shrink-0"
                       aria-hidden="true"
                     />
+                    <span>New</span>
                   </button>
                 )}
                 <button
@@ -5168,20 +5038,20 @@ export function EvalDashboard({
                                 title={
                                   d.streaming
                                     ? "Streaming response"
-                                    : d.review?.status || "Unsaved draft"
+                                    : d.judging
+                                    ? "Running AI Review"
+                                    : `Status: ${d.review?.status || "PENDING"}`
                                 }
                                 className={`size-2 shrink-0 rounded-full ${
-                                  d.streaming
-                                    ? "animate-pulse bg-solar-red"
-                                    : d.review?.status
-                                    ? getStatusDotClass(d.review.status)
-                                    : "bg-solar-orange"
+                                  d.streaming || d.judging
+                                    ? "animate-pulse bg-solar-orange"
+                                    : getStatusDotClass(d.review?.status)
                                 }`}
                               />
-                              <span className="truncate font-mono text-xs font-bold text-bea-text-strong">
+                              <span className="truncate font-mono text-xs leading-none font-bold text-bea-text-strong">
                                 {d.draftId}
                               </span>
-                              <span className="shrink-0 text-[11px] font-medium text-bea-text-secondary">
+                              <span className="inline-flex shrink-0 items-center text-[11px] leading-none font-medium text-bea-text-secondary">
                                 Unsaved
                               </span>
                               {d.sourceCaseId && (
@@ -6716,24 +6586,6 @@ export function EvalDashboard({
                       </>
                     )}
                   </p>
-                </div>
-
-                <div className="space-y-1.5">
-                  <label
-                    htmlFor="promote-tags"
-                    className="block text-xs font-semibold text-bea-text-strong"
-                  >
-                    Tags (optional, comma-separated)
-                  </label>
-                  <input
-                    id="promote-tags"
-                    type="text"
-                    value={promoteTagsInput}
-                    disabled={promotingCase}
-                    onChange={(e) => setPromoteTagsInput(e.target.value)}
-                    placeholder="playground, regression"
-                    className="input text-xs"
-                  />
                 </div>
 
                 <label className="flex cursor-pointer items-center gap-2 text-xs text-bea-text-strong select-none">

@@ -10,7 +10,6 @@ import type {
 export interface DraftCaseRecord {
   draftId: string;
   sourceCaseId?: string | null;
-  tags: string[];
   turns: PlaygroundTurn[];
   draftExpectations: Record<number, string>;
   expandedTurns: Record<number, boolean>;
@@ -57,7 +56,6 @@ export function createDraftCase(
   return {
     draftId: nextDraftCaseId(existingDrafts, savedCases),
     sourceCaseId: null,
-    tags: [],
     turns: [],
     draftExpectations: {},
     expandedTurns: {},
@@ -77,7 +75,7 @@ export function createDraftCase(
  * so users can freely CRUD turns/expectations and run AI Review without mutating DB.
  */
 export function createDraftFromCase(
-  caseDetail: Pick<EvalCaseDetail, "id" | "tags">,
+  caseDetail: Pick<EvalCaseDetail, "id">,
   turns: readonly EvalTurnResult[],
   existingDrafts: readonly Pick<DraftCaseRecord, "draftId">[],
   savedCases: readonly Pick<EvalCaseSummary, "id">[] = [],
@@ -108,7 +106,6 @@ export function createDraftFromCase(
   return {
     draftId: nextDraftCaseId(existingDrafts, savedCases),
     sourceCaseId: caseDetail.id,
-    tags: [...(caseDetail.tags || [])],
     turns: clonedTurns,
     draftExpectations,
     expandedTurns,
@@ -168,7 +165,7 @@ export function countDraftMissingExpectations(
 
 /**
  * Filter draft cases by the sidebar search query (case-insensitive substring match
- * against draftId, tags, turn questions, expectations, or judge notes).
+ * against draftId, turn questions, expectations, or judge notes).
  */
 export function filterDraftCases(
   drafts: readonly DraftCaseRecord[],
@@ -178,7 +175,6 @@ export function filterDraftCases(
   if (!q) return [...drafts];
   return drafts.filter((d) => {
     if (d.draftId.toLowerCase().includes(q)) return true;
-    if (d.tags.some((tag) => tag.toLowerCase().includes(q))) return true;
     if (d.review?.notes && d.review.notes.toLowerCase().includes(q)) return true;
     return d.turns.some(
       (t) =>

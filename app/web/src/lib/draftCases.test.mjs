@@ -33,7 +33,6 @@ test("nextDraftCaseId picks lowest unused DRAFT-N avoiding drafts and saved case
 test("createDraftCase initializes an empty live-chat draft record", () => {
   const d = createDraftCase([], [{ id: "C-1" }], 12345);
   assert.equal(d.draftId, "DRAFT-1");
-  assert.deepEqual(d.tags, []);
   assert.deepEqual(d.turns, []);
   assert.deepEqual(d.draftExpectations, {});
   assert.deepEqual(d.expandedTurns, {});
@@ -91,11 +90,10 @@ test("countDraftMissingExpectations and mergeDraftTurnsForApi reflect edited exp
   assert.equal("attachments" in merged[1], false);
 });
 
-test("filterDraftCases matches draftId, tags, turn question, expectation, or judge notes", () => {
+test("filterDraftCases matches draftId, turn question, expectation, or judge notes", () => {
   const d1 = {
     ...createDraftCase([], [], 1),
     draftId: "DRAFT-1",
-    tags: ["multimodal"],
     turns: [
       {
         turn: 1,
@@ -123,7 +121,7 @@ test("filterDraftCases matches draftId, tags, turn question, expectation, or jud
     ["DRAFT-1"]
   );
   assert.deepEqual(
-    filterDraftCases([d1, d2], "multi").map((d) => d.draftId),
+    filterDraftCases([d1, d2], "18 days").map((d) => d.draftId),
     ["DRAFT-1"]
   );
   assert.deepEqual(
@@ -200,9 +198,9 @@ test("removeTurnFromDraft deletes target turn and renumbers remaining expectatio
   assert.equal(updated.review, null);
 });
 
-test("createDraftFromCase clones turns, tags, and expectations while clearing review and session", () => {
+test("createDraftFromCase clones turns and expectations while clearing review and session", () => {
   const forked = createDraftFromCase(
-    { id: "CASE-01", tags: ["smoke", "hr"] },
+    { id: "CASE-01" },
     [
       {
         turn: 1,
@@ -227,7 +225,6 @@ test("createDraftFromCase clones turns, tags, and expectations while clearing re
 
   assert.equal(forked.draftId, "DRAFT-2");
   assert.equal(forked.sourceCaseId, "CASE-01");
-  assert.deepEqual(forked.tags, ["smoke", "hr"]);
   assert.equal(forked.sessionId, null);
   assert.equal(forked.review, null);
   assert.equal(forked.createdAt, 99999);

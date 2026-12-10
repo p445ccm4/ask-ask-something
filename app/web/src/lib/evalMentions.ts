@@ -79,7 +79,7 @@ export function caseSummaryToMentionItem(
     title: c.notes
       ? `Case ${c.id} (${status}) — ${c.notes}`
       : `Case ${c.id} (${status})${c.first_question ? ` · ${c.first_question}` : ""}`,
-    keywords: [c.id, c.first_question, status, ...(c.tags || [])].filter(
+    keywords: [c.id, c.first_question, status].filter(
       Boolean
     ),
   };
