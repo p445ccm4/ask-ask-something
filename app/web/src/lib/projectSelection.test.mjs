@@ -7,6 +7,7 @@ import {
   getHomePickerHref,
   getNewProjectHref,
   getProjectHref,
+  parseRunIndexParam,
   readStoredProjectId,
   resolveActiveProjectId,
   resolveProjectEnv,
@@ -194,6 +195,43 @@ test("getProjectHref encodes project IDs and optional query params cleanly", () 
     getProjectHref("ask-hr", { env: "invalid", suiteId: "  ", jobId: "" }),
     "/projects/ask-hr"
   );
+  assert.equal(
+    getProjectHref("ask-hr", {
+      env: "dev",
+      suiteId: "core-v1",
+      jobId: "job_123",
+      caseId: "CASE-01",
+      runIndex: 3,
+    }),
+    "/projects/ask-hr?env=dev&suite=core-v1&job=job_123&case=CASE-01&run=3"
+  );
+  assert.equal(
+    getProjectHref("ask-hr", {
+      env: "dev",
+      caseId: "",
+      runIndex: 3,
+    }),
+    "/projects/ask-hr?env=dev"
+  );
+  assert.equal(
+    getProjectHref("ask-hr", {
+      env: "dev",
+      caseId: "CASE-01",
+      runIndex: 0,
+    }),
+    "/projects/ask-hr?env=dev&case=CASE-01"
+  );
+});
+
+test("parseRunIndexParam parses positive integer run indices safely", () => {
+  assert.equal(parseRunIndexParam("1"), 1);
+  assert.equal(parseRunIndexParam(" 12 "), 12);
+  assert.equal(parseRunIndexParam("0"), null);
+  assert.equal(parseRunIndexParam("-2"), null);
+  assert.equal(parseRunIndexParam("2.5"), null);
+  assert.equal(parseRunIndexParam("abc"), null);
+  assert.equal(parseRunIndexParam(null), null);
+  assert.equal(parseRunIndexParam(undefined), null);
 });
 
 test("decodeProjectParam decodes URL segments safely", () => {

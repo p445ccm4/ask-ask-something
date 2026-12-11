@@ -37,7 +37,6 @@ import {
   PinOff,
   Play,
   Plus,
-  RefreshCw,
   RotateCcw,
   Save,
   Scale,
@@ -91,6 +90,11 @@ import {
 } from "@/lib/draftCases";
 import { detectEndpointTarget } from "@/lib/endpointTarget";
 import { readEvalActorName, writeEvalActorName } from "@/lib/evalActor";
+import {
+  getEvalDashboardStorageKey,
+  readEvalDashboardState,
+  writeEvalDashboardState,
+} from "@/lib/evalDashboardStorage";
 import type { EvalRunStore } from "@/lib/evalRunStore";
 import {
   formatRelativeTime,
@@ -133,14 +137,20 @@ interface EvalDashboardProps {
   activeSuiteId: string;
   selectedJobId?: string;
   activeJobId?: string | null;
+  urlCaseId?: string;
+  urlRunIndex?: number | null;
   overview: EvalOverview | null;
   overviewVersion: number;
-  loading: boolean;
   evalRunStore: EvalRunStore;
   isEvalRunning: boolean;
   isStartingRun?: boolean;
   onSelectSuite: (suiteId: string) => void;
   onSelectJobId?: (jobId: string) => void;
+  onUrlCaseChange?: (
+    caseId: string,
+    runIndex: number | null,
+    suiteIdOverride?: string
+  ) => void;
   onRefresh: () => void;
   onStartRun: (req: {
     suite_id?: string;
@@ -403,14 +413,16 @@ export function EvalDashboard({
   activeSuiteId,
   selectedJobId = "",
   activeJobId = null,
+  urlCaseId = "",
+  urlRunIndex = null,
   overview,
   overviewVersion,
-  loading,
   evalRunStore,
   isEvalRunning,
   isStartingRun = false,
   onSelectSuite,
   onSelectJobId,
+  onUrlCaseChange,
   onRefresh,
   onStartRun,
   onCancelRun,
@@ -537,9 +549,13 @@ export function EvalDashboard({
   const [casesLoading, setCasesLoading] = useState(false);
 
   // Selected case detail & active iteration index (for multi-run inspection)
-  const [selectedCaseId, setSelectedCaseId] = useState<string>("");
+  const [selectedCaseId, setSelectedCaseId] = useState<string>(urlCaseId);
+  const selectedCaseIdRef = useRef<string>(selectedCaseId);
+  selectedCaseIdRef.current = selectedCaseId;
   const [caseDetail, setCaseDetail] = useState<EvalCaseDetail | null>(null);
-  const [selectedIterRun, setSelectedIterRun] = useState<number | null>(null);
+  const [selectedIterRun, setSelectedIterRun] = useState<number | null>(
+    urlRunIndex
+  );
   const [iterStatusFilter, setIterStatusFilter] = useState<
     "ALL" | "PASS" | "PARTIAL" | "FAIL"
   >("ALL");
@@ -574,6 +590,76 @@ export function EvalDashboard({
 
   const activeSuite = overview?.active_suite || null;
   const resolvedSuiteId = activeSuite?.id || activeSuiteId || "";
+  const resolvedSuiteIdRef = useRef<string>(resolvedSuiteId);
+  resolvedSuiteIdRef.current = resolvedSuiteId;
+
+  const urlCaseIdRef = useRef<string>(urlCaseId);
+  urlCaseIdRef.current = urlCaseId;
+  const urlRunIndexRef = useRef<number | null>(urlRunIndex);
+  urlRunIndexRef.current = urlRunIndex;
+  const pendingUrlCaseRef = useRef<string | undefined>(undefined);
+  const pendingUrlRunRef = useRef<number | null | undefined>(undefined);
+
+  const selectCase = useCallback(
+    (
+      nextCaseId: string,
+      nextRunIndex: number | null = null,
+      opts?: { syncUrl?: boolean }
+    ) => {
+      const cleanCase = nextCaseId.trim();
+      const cleanRun = cleanCase ? nextRunIndex : null;
+      selectedCaseIdRef.current = cleanCase;
+      setSelectedCaseId(cleanCase);
+      setSelectedIterRun(cleanRun);
+      if (opts?.syncUrl !== false) {
+        if (cleanCase !== urlCaseIdRef.current) {
+          pendingUrlCaseRef.current = cleanCase;
+        }
+        if (cleanRun !== urlRunIndexRef.current) {
+          pendingUrlRunRef.current = cleanRun;
+        }
+        onUrlCaseChange?.(cleanCase, cleanRun, resolvedSuiteIdRef.current);
+      }
+    },
+    [onUrlCaseChange]
+  );
+
+  const selectIterRun = useCallback(
+    (nextRunIndex: number | null, opts?: { syncUrl?: boolean }) => {
+      setSelectedIterRun(nextRunIndex);
+      const currCase = selectedCaseIdRef.current;
+      if (opts?.syncUrl !== false && currCase) {
+        if (currCase !== urlCaseIdRef.current) {
+          pendingUrlCaseRef.current = currCase;
+        }
+        if (nextRunIndex !== urlRunIndexRef.current) {
+          pendingUrlRunRef.current = nextRunIndex;
+        }
+        onUrlCaseChange?.(currCase, nextRunIndex, resolvedSuiteIdRef.current);
+      }
+    },
+    [onUrlCaseChange]
+  );
+
+  useEffect(() => {
+    if (pendingUrlCaseRef.current !== undefined) {
+      if (urlCaseId === pendingUrlCaseRef.current) {
+        pendingUrlCaseRef.current = undefined;
+      }
+      return;
+    }
+    setSelectedCaseId((curr) => (curr === urlCaseId ? curr : urlCaseId));
+  }, [urlCaseId]);
+
+  useEffect(() => {
+    if (pendingUrlRunRef.current !== undefined) {
+      if (urlRunIndex === pendingUrlRunRef.current) {
+        pendingUrlRunRef.current = undefined;
+      }
+      return;
+    }
+    setSelectedIterRun((curr) => (curr === urlRunIndex ? curr : urlRunIndex));
+  }, [urlRunIndex]);
 
   const suiteActiveJobs = useMemo(
     () =>
@@ -710,21 +796,90 @@ export function EvalDashboard({
     }
   }, [overview]);
 
-  // Reset selection & unsaved draft cases when project/env/suite changes
+  const storageKey = useMemo(
+    () => getEvalDashboardStorageKey(projectId, activeEnv, resolvedSuiteId),
+    [projectId, activeEnv, resolvedSuiteId]
+  );
+  const [hydratedStorageKey, setHydratedStorageKey] = useState("");
+
+  // Hydrate unsaved draft cases & dashboard UI/filter state per (project, env, suite) tab session
   useEffect(() => {
-    setSelectedCaseId("");
-    setCaseDetail(null);
     for (const ctrl of Object.values(draftAbortRefs.current)) {
       ctrl.abort();
     }
     draftAbortRefs.current = {};
-    setDraftCases([]);
+    setCaseDetail(null);
     setPromoteModalOpen(false);
     setPromotingDraftId("");
     setEditingPromptKey(null);
+    setEditingPromptText("");
     setPromptError(null);
     setDraftActionMenuOpen(false);
-  }, [projectId, activeEnv, resolvedSuiteId]);
+    pendingUrlCaseRef.current = undefined;
+    pendingUrlRunRef.current = undefined;
+
+    if (!storageKey) {
+      draftCasesRef.current = [];
+      setDraftCases([]);
+      setStatusFilters([]);
+      setTurnFilter("ALL");
+      setSortBy("ORDER");
+      setCaseSearch("");
+      setDebouncedSearch("");
+      setSidebarCollapsed(false);
+      setSuiteRunCount(1);
+      setCaseRunCount(1);
+      setIterStatusFilter("ALL");
+      setJudgeSummaryExpanded(false);
+      setHydratedStorageKey("");
+      return;
+    }
+
+    const saved = readEvalDashboardState(storageKey);
+    draftCasesRef.current = saved.draftCases;
+    setDraftCases(saved.draftCases);
+    setStatusFilters(saved.statusFilters);
+    setTurnFilter(saved.turnFilter);
+    setSortBy(saved.sortBy);
+    setCaseSearch(saved.caseSearch);
+    setDebouncedSearch(saved.caseSearch.trim());
+    setSidebarCollapsed(saved.sidebarCollapsed);
+    setSuiteRunCount(saved.suiteRunCount);
+    setCaseRunCount(saved.caseRunCount);
+    setIterStatusFilter(saved.iterStatusFilter);
+    setJudgeSummaryExpanded(saved.judgeSummaryExpanded);
+    setHydratedStorageKey(storageKey);
+  }, [storageKey]);
+
+  // Persist unsaved draft cases & dashboard UI/filter state to sessionStorage
+  useEffect(() => {
+    if (!storageKey || hydratedStorageKey !== storageKey) return;
+    writeEvalDashboardState(storageKey, {
+      draftCases,
+      statusFilters,
+      turnFilter,
+      sortBy,
+      caseSearch,
+      sidebarCollapsed,
+      suiteRunCount,
+      caseRunCount,
+      iterStatusFilter,
+      judgeSummaryExpanded,
+    });
+  }, [
+    storageKey,
+    hydratedStorageKey,
+    draftCases,
+    statusFilters,
+    turnFilter,
+    sortBy,
+    caseSearch,
+    sidebarCollapsed,
+    suiteRunCount,
+    caseRunCount,
+    iterStatusFilter,
+    judgeSummaryExpanded,
+  ]);
 
   // Abort all in-flight draft streams on unmount
   useEffect(() => {
@@ -736,14 +891,21 @@ export function EvalDashboard({
     };
   }, []);
 
-  // Reset inline edit state when selected case, job snapshot, or suite changes
+  // Reset inline edit & view-only expansion state when navigating between cases or jobs
+  const prevNavRef = useRef({ selectedCaseId, selectedJobId });
   useEffect(() => {
-    setJudgeSummaryExpanded(false);
     setEditingPromptKey(null);
     setEditingPromptText("");
     setPromptError(null);
     setDraftActionMenuOpen(false);
-    setSelectedIterRun(null);
+    if (
+      prevNavRef.current.selectedCaseId !== selectedCaseId ||
+      prevNavRef.current.selectedJobId !== selectedJobId
+    ) {
+      prevNavRef.current = { selectedCaseId, selectedJobId };
+      setJudgeSummaryExpanded(false);
+      setIterStatusFilter("ALL");
+    }
   }, [selectedCaseId, selectedJobId, resolvedSuiteId]);
 
   // Debounce case search
@@ -794,15 +956,17 @@ export function EvalDashboard({
           const pendingCase = pendingJumpCaseIdRef.current;
           if (pendingCase) {
             pendingJumpCaseIdRef.current = null;
-            setSelectedCaseId(pendingCase);
+            selectCase(pendingCase, null);
           } else {
-            setSelectedCaseId((curr) => {
-              if (curr && draftCasesRef.current.some((d) => d.draftId === curr)) {
-                return curr;
-              }
-              if (curr && incoming.some((c) => c.id === curr)) return curr;
-              return "";
-            });
+            const curr = selectedCaseIdRef.current;
+            const keepDraft =
+              Boolean(curr) &&
+              draftCasesRef.current.some((d) => d.draftId === curr);
+            const keepSaved =
+              Boolean(curr) && incoming.some((c) => c.id === curr);
+            if (curr && !keepDraft && !keepSaved) {
+              selectCase("", null);
+            }
           }
         }
       } finally {
@@ -818,12 +982,20 @@ export function EvalDashboard({
       turnFilter,
       sortBy,
       debouncedSearch,
+      selectCase,
     ]
   );
 
   useEffect(() => {
+    if (storageKey && hydratedStorageKey !== storageKey) return;
     void fetchCasesPage(0, false);
-  }, [fetchCasesPage, overviewVersion, caseDetailVersion]);
+  }, [
+    fetchCasesPage,
+    overviewVersion,
+    caseDetailVersion,
+    storageKey,
+    hydratedStorageKey,
+  ]);
 
   useEffect(() => {
     onCasesLoaded?.(cases);
@@ -833,10 +1005,16 @@ export function EvalDashboard({
 
   // Fetch full case detail (skip for client-side unsaved drafts)
   useEffect(() => {
-    setIterStatusFilter("ALL");
-    if (!projectId || !resolvedSuiteId || !selectedCaseId || isDraftSelected) {
+    if (storageKey && hydratedStorageKey !== storageKey) return;
+    if (!selectedCaseId || isDraftSelected) {
       setCaseDetail(null);
       setSelectedIterRun(null);
+      setDetailError(null);
+      setDetailLoading(false);
+      return;
+    }
+    if (!projectId || !resolvedSuiteId) {
+      setCaseDetail(null);
       setDetailError(null);
       setDetailLoading(false);
       return;
@@ -897,6 +1075,8 @@ export function EvalDashboard({
     effectiveJobId,
     overviewVersion,
     caseDetailVersion,
+    storageKey,
+    hydratedStorageKey,
   ]);
 
   // Debounced detail refresh when the currently inspected case finishes an iteration during a live run
@@ -1091,11 +1271,11 @@ export function EvalDashboard({
       if (targetJobId !== selectedJobId) {
         onSelectJobId?.(targetJobId);
       }
-      setSelectedCaseId(targetCaseId);
+      selectCase(targetCaseId, null);
       setLogsModalOpen(false);
       setCaseHistoryModalOpen(false);
     },
-    [onSelectJobId, selectedJobId]
+    [onSelectJobId, selectedJobId, selectCase]
   );
 
   const lastHandledJumpNonceRef = useRef(0);
@@ -1205,9 +1385,9 @@ export function EvalDashboard({
       cases
     );
     setDraftCases((prev) => [nextDraft, ...prev]);
-    setSelectedCaseId(nextDraft.draftId);
+    selectCase(nextDraft.draftId, null);
     setSidebarCollapsed(false);
-  }, [closeAllMenus, displayCaseDetail, visibleTurns, cases]);
+  }, [closeAllMenus, displayCaseDetail, visibleTurns, cases, selectCase]);
 
   // Case Detail MessageList adapter
   const caseTranscript = useMemo(
@@ -1610,9 +1790,9 @@ export function EvalDashboard({
     if (!resolvedSuiteId) return;
     const nextDraft = createDraftCase(draftCasesRef.current, cases);
     setDraftCases((prev) => [nextDraft, ...prev]);
-    setSelectedCaseId(nextDraft.draftId);
+    selectCase(nextDraft.draftId, null);
     setSidebarCollapsed(false);
-  }, [closeAllMenus, resolvedSuiteId, cases]);
+  }, [closeAllMenus, resolvedSuiteId, cases, selectCase]);
 
   const handleDiscardDraftCase = useCallback(
     (draftId: string) => {
@@ -1645,7 +1825,7 @@ export function EvalDashboard({
         setPromotingDraftId("");
       }
       if (selectedCaseId === draftId) {
-        setSelectedCaseId(remaining[0]?.draftId || cases[0]?.id || "");
+        selectCase(remaining[0]?.draftId || cases[0]?.id || "", null);
       }
     },
     [
@@ -1655,6 +1835,7 @@ export function EvalDashboard({
       promotingDraftId,
       selectedCaseId,
       cases,
+      selectCase,
     ]
   );
 
@@ -2487,10 +2668,10 @@ export function EvalDashboard({
           prev.filter((item) => item.draftId !== draft.draftId)
         );
         pendingJumpCaseIdRef.current = saved.case.id;
-        setSelectedCaseId(saved.case.id);
         if (selectedJobId) {
           onSelectJobId?.("");
         }
+        selectCase(saved.case.id, null);
         setCaseDetailVersion((v) => v + 1);
         onRefresh();
       } catch (err) {
@@ -2509,6 +2690,7 @@ export function EvalDashboard({
       actorName,
       selectedJobId,
       onSelectJobId,
+      selectCase,
       onRefresh,
     ]
   );
@@ -3045,7 +3227,7 @@ export function EvalDashboard({
                   type="button"
                   onClick={() => {
                     closeAllMenus();
-                    setSelectedCaseId("");
+                    selectCase("", null);
                   }}
                   title="Return to Suite Triage Overview"
                   aria-label="Back to Suite Overview"
@@ -3446,7 +3628,7 @@ export function EvalDashboard({
                 </div>
               </div>
 
-              {/* Right: Test Set Toolbar (Active Jobs + Refresh + History + Export/Import + Run/Rerun Tests + Ask) */}
+              {/* Right: Test Set Toolbar (Active Jobs + History + Export/Import + Run/Rerun Tests + Ask) */}
               <div className="flex shrink-0 flex-wrap items-center gap-1.5 lg:flex-nowrap">
                 <ActiveJobsPopover
                   activeJobs={suiteActiveJobs}
@@ -3454,22 +3636,6 @@ export function EvalDashboard({
                   onWatchJob={(jid) => onSelectJobId?.(jid)}
                   onCancelJob={(jid) => onCancelRun?.(jid)}
                 />
-
-                <button
-                  type="button"
-                  onClick={onRefresh}
-                  disabled={loading}
-                  title="Refresh overview & git status"
-                  aria-label="Refresh"
-                  className="btn btn-sm btn-icon btn-secondary"
-                >
-                  <RefreshCw
-                    className={`size-3.5 shrink-0 text-bea-text-secondary ${
-                      loading ? "animate-spin" : ""
-                    }`}
-                    aria-hidden="true"
-                  />
-                </button>
 
                 <button
                   type="button"
@@ -3810,7 +3976,7 @@ export function EvalDashboard({
                   type="button"
                   onClick={() => {
                     closeAllMenus();
-                    setSelectedCaseId("");
+                    selectCase("", null);
                   }}
                   title="Return to Test Set Overview"
                   aria-label="Back to Test Set Overview"
@@ -3948,23 +4114,8 @@ export function EvalDashboard({
                 </div>
               </div>
 
-              {/* Morphed Case Hero Right: Refresh + History + Copy to Playground (Edit) + Export + Rerun + Ask */}
+              {/* Morphed Case Hero Right: History + Copy to Playground (Edit) + Export + Rerun + Ask */}
               <div className="flex shrink-0 flex-wrap items-center gap-1.5 lg:flex-nowrap">
-                <button
-                  type="button"
-                  onClick={onRefresh}
-                  disabled={loading}
-                  title="Refresh overview & git status"
-                  aria-label="Refresh"
-                  className="btn btn-sm btn-icon btn-secondary"
-                >
-                  <RefreshCw
-                    className={`size-3.5 shrink-0 text-bea-text-secondary ${
-                      loading ? "animate-spin" : ""
-                    }`}
-                    aria-hidden="true"
-                  />
-                </button>
 
                 <button
                   type="button"
@@ -4385,7 +4536,7 @@ export function EvalDashboard({
                             nextFilter
                         );
                         if (firstMatch) {
-                          setSelectedIterRun(firstMatch.run_index);
+                          selectIterRun(firstMatch.run_index);
                         }
                       }
                     };
@@ -4463,7 +4614,7 @@ export function EvalDashboard({
                                 aria-label="Jump to iteration"
                                 value={activeIteration?.run_index ?? 1}
                                 onChange={(e) =>
-                                  setSelectedIterRun(Number(e.target.value))
+                                  selectIterRun(Number(e.target.value))
                                 }
                                 className="input input-sm h-6 min-h-0 w-auto py-0 pr-6 pl-2 font-mono text-[11px]"
                               >
@@ -4516,7 +4667,7 @@ export function EvalDashboard({
                                 type="button"
                                 role="tab"
                                 aria-selected={isCurrent}
-                                onClick={() => setSelectedIterRun(it.run_index)}
+                                onClick={() => selectIterRun(it.run_index)}
                                 title={`Run #${it.run_index}: ${
                                   isLiveIter ? iterBadge : itStatus
                                 }${
@@ -4918,7 +5069,7 @@ export function EvalDashboard({
                         <button
                           key={d.draftId}
                           type="button"
-                          onClick={() => setSelectedCaseId(d.draftId)}
+                          onClick={() => selectCase(d.draftId, null)}
                           className={`flex w-full cursor-pointer flex-col gap-1.5 rounded-xl border p-3 text-left transition ${getSidebarCardToneClass(
                             d.review?.status,
                             isSelected,
@@ -5017,9 +5168,7 @@ export function EvalDashboard({
                               : `Inspect ${c.id}`
                           }
                           onClick={() =>
-                            setSelectedCaseId((prev) =>
-                              prev === c.id ? "" : c.id
-                            )
+                            selectCase(selectedCaseId === c.id ? "" : c.id, null)
                           }
                           className={`flex w-full cursor-pointer flex-col gap-1.5 rounded-xl border p-3 text-left transition ${getSidebarCardToneClass(
                             c.status,
