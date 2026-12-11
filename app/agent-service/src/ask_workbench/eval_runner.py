@@ -2330,6 +2330,160 @@ Return a JSON object with keys: `status` ("PASS", "PARTIAL", or "FAIL") and `not
     }
 
 
+async def synthesize_conversation_review_notes(
+    *,
+    case_id: str,
+    turn_records: list[dict[str, Any]],
+    conv_review: dict[str, Any],
+    agent_name: str,
+    judge_cfg: dict[str, Any],
+    domain_rubric: str = "",
+    max_retries: int = 4,
+    judge_semaphore: asyncio.Semaphore | None = None,
+    judge_rate_limiter: _RateLimiter | None = None,
+) -> str | None:
+    """Synthesize a concise, black-box cross-turn Case-level AI Review for multi-turn PARTIAL/FAIL cases."""
+    status_upper = str(conv_review.get("status") or "").upper()
+    if status_upper not in ("PARTIAL", "FAIL"):
+        return None
+
+    evaluated_turns = [
+        t
+        for t in turn_records
+        if str(_get_turn_review(t).get("status", "")).upper() in _EVALUATED_STATUSES
+    ]
+    if len(evaluated_turns) < 2:
+        return None
+
+    try:
+        client = await _get_judge_client_async(judge_cfg)
+    except Exception:
+        return None
+    if client is None or not hasattr(client, "aio"):
+        return None
+
+    from google.genai import types  # type: ignore
+
+    judge_model = str(judge_cfg.get("model") or DEFAULT_JUDGE_MODEL)
+    pass_turns = sum(
+        1
+        for t in evaluated_turns
+        if str(_get_turn_review(t).get("status", "")).upper() == "PASS"
+    )
+    total_evaluated = len(evaluated_turns)
+
+    turn_blocks: list[str] = []
+    for idx, t in enumerate(turn_records, 1):
+        t_num = t.get("turn", idx)
+        raw_resp = t.get("raw_response") or {}
+        t_rev = _get_turn_review(t)
+        t_status = str(t_rev.get("status") or "NOT_EVALUATED").upper()
+        t_score = t_rev.get("score")
+        t_notes = str(t_rev.get("notes") or "").strip()
+        q_text = str(t.get("question") or "").strip()[:1500]
+        exp_text = merge_expected_fields(t)[:1500]
+        ans_text = str(raw_resp.get("text") or raw_resp.get("error") or "").strip()[:2500]
+
+        tool_names = [
+            str(tc.get("name") or "")
+            for tc in (raw_resp.get("tool_calls") or [])
+            if isinstance(tc, dict) and tc.get("name")
+        ]
+        art_summaries: list[str] = []
+        for art in raw_resp.get("artifacts") or []:
+            if not isinstance(art, dict):
+                continue
+            fname = str(art.get("filename") or "artifact")
+            kind = str(art.get("kind") or "")
+            pinsp = art.get("pptx_inspection")
+            qa_warns = (
+                [str(w) for w in (pinsp.get("qa_warnings") or [])[:10]]
+                if isinstance(pinsp, dict)
+                else []
+            )
+            item = f"{fname} ({kind})" if kind else fname
+            if qa_warns:
+                item += f" [QA warnings: {'; '.join(qa_warns)}]"
+            art_summaries.append(item)
+
+        lines = [
+            f"### Turn {t_num} ({t_status}{f', score={t_score}' if t_score is not None else ''})",
+            f"- **User Question**: {q_text or '(none)'}",
+            f"- **Expectation**: {exp_text or '(none specified)'}",
+            f"- **Agent Answer**: {ans_text or '(empty)'}",
+        ]
+        if tool_names:
+            lines.append(f"- **Tool Calls**: {', '.join(tool_names[:20])}")
+        if art_summaries:
+            lines.append(f"- **Artifacts**: {'; '.join(art_summaries[:10])}")
+        if t_notes:
+            lines.append(f"- **Turn AI Review Notes**: {t_notes[:1500]}")
+        turn_blocks.append("\n".join(lines))
+
+    domain_block = (
+        f"\n### Domain-Specific Evaluation Rules\n{domain_rubric.strip()}\n"
+        if domain_rubric.strip()
+        else ""
+    )
+
+    synth_prompt = f"""You are writing the Case-level AI Review summary for a multi-turn evaluation of {agent_name}.
+
+### Case Overview
+- **Case ID**: {case_id}
+- **Overall Status**: {status_upper} ({pass_turns}/{total_evaluated} evaluated turns passed, mean score={conv_review.get('score')})
+{domain_block}
+### Full Conversation & Per-Turn Reviews
+{chr(10).join(turn_blocks)}
+
+### Instructions
+Write a concise, high-signal Case-level AI Review for the whole conversation:
+1. **Do NOT repeat per-turn lists**: The UI already shows each turn's detailed AI Review next to that turn. Do NOT copy-paste or mechanically list `Turn 1: ... | Turn 2: ...` one by one.
+2. **Synthesize across turns naturally**: Decide yourself what is most important to highlight based on the conversation—for example, recurring gaps appearing across multiple turns, how an earlier turn's output carried over into later turns, cross-turn consistency/coherence, or separating core failures from minor localized issues. Do NOT use rigid headings or forced template sections.
+3. **Strictly Black-Box / Observable Evidence Only**: You do NOT have access to the agent's source code, system prompt, or internal implementation. Never speculate about internal code/prompt root causes and never suggest code or prompt fixes. Describe only observable conversation behaviors, outputs, tool calls, artifacts, and gaps against expectations.
+4. **Concise Formatting**: Keep it tight and scannable in plain Markdown (1 short paragraph or up to 3 concise bullets; no top-level headings; no redundant status prefix like "Passed X/Y turns"). Match the primary language of the turn review notes and user questions (e.g., Traditional Chinese if those are in Traditional Chinese, otherwise English).
+
+Return JSON with key `notes`."""
+
+    response_schema = {
+        "type": "OBJECT",
+        "properties": {
+            "notes": {"type": "STRING"},
+        },
+        "required": ["notes"],
+    }
+
+    async def _call_synth() -> str | None:
+        if judge_rate_limiter is not None:
+            await judge_rate_limiter.acquire()
+        resp = await client.aio.models.generate_content(
+            model=judge_model,
+            contents=synth_prompt,
+            config=types.GenerateContentConfig(
+                response_mime_type="application/json",
+                response_schema=response_schema,
+                temperature=0.0,
+            ),
+        )
+        parsed = json.loads(resp.text or "{}")
+        text = str(parsed.get("notes") or "").strip()
+        return text or None
+
+    for attempt in range(max_retries):
+        try:
+            if judge_semaphore is not None:
+                async with judge_semaphore:
+                    return await _call_synth()
+            return await _call_synth()
+        except Exception as exc:
+            last_err = str(exc) or exc.__class__.__name__
+            if any(m in last_err for m in RETRYABLE_ERROR_MARKERS) and attempt < max_retries - 1:
+                await asyncio.sleep(min(30.0, 3.0 * (attempt + 1) + random.uniform(0.5, 2.5)))
+                continue
+            return None
+
+    return None
+
+
 def _load_cached_turns(
     target_turn: int | None,
     from_results: Path | None,
@@ -2840,6 +2994,18 @@ async def judge_conversation_turns(
         *(_eval_one(i, rec) for i, rec in enumerate(normalized_records))
     )
     conv_review = _aggregate_conversation_review(list(judged_turns), evaluate=True)
+    synth_notes = await synthesize_conversation_review_notes(
+        case_id=case_id,
+        turn_records=list(judged_turns),
+        conv_review=conv_review,
+        agent_name=agent_name,
+        judge_cfg=judge_cfg,
+        domain_rubric=domain_rubric,
+        judge_semaphore=judge_semaphore,
+        judge_rate_limiter=judge_limiter,
+    )
+    if synth_notes:
+        conv_review["notes"] = synth_notes
     return {
         "eval_review": conv_review,
         "turns": list(judged_turns),
@@ -3464,6 +3630,19 @@ async def run_eval_batch(
 
                 elapsed = round(time.perf_counter() - t0, 2)
                 conv_review = _aggregate_conversation_review(turn_records, evaluate=evaluate)
+                if evaluate:
+                    synth_notes = await synthesize_conversation_review_notes(
+                        case_id=q_id,
+                        turn_records=turn_records,
+                        conv_review=conv_review,
+                        agent_name=agent_name,
+                        judge_cfg=judge_cfg,
+                        domain_rubric=domain_rubric,
+                        judge_semaphore=judge_semaphore,
+                        judge_rate_limiter=judge_limiter,
+                    )
+                    if synth_notes:
+                        conv_review["notes"] = synth_notes
                 record: dict[str, Any] = {
                     "id": q_id,
                     "eval_review": conv_review,
