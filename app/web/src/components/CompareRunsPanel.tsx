@@ -222,18 +222,15 @@ function AgentChatResponseBubble({
 
       {/* AI Review inside bubble footer */}
       {notes && (
-        <div className="mt-auto flex items-start gap-2 rounded-lg border border-dotted border-bea-border-strong/70 bg-bea-surface-subtle/80 p-2.5 text-[11px] leading-relaxed text-bea-text-primary">
-          <span
-            title="AI Review"
-            aria-label="AI Review"
-            className="mt-0.5 inline-flex shrink-0 items-center text-bea-text-secondary"
-          >
-            <Scale className="size-3.5 shrink-0" aria-hidden="true" />
-          </span>
+        <div className="mt-auto space-y-1 rounded-lg border border-bea-border bg-bea-surface-subtle p-2.5 text-xs leading-relaxed text-bea-text-primary">
+          <div className="inline-flex items-center gap-1.5 text-xs font-semibold leading-none text-bea-text-strong">
+            <Scale className="size-3.5 shrink-0 text-bea-text-secondary" aria-hidden="true" />
+            <span>AI Review</span>
+          </div>
           <EvalMarkdown
             content={notes}
             compact
-            className="min-w-0 flex-1 text-[11px] text-bea-text-primary"
+            className="min-w-0 text-xs text-bea-text-primary"
           />
         </div>
       )}
@@ -1088,14 +1085,10 @@ export function CompareRunsPanel({
                     {(selectedEntry.diff.base_notes ||
                       selectedEntry.diff.target_notes) && (
                       <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-                        <div className="rounded-lg border border-dotted border-bea-border-strong bg-bea-surface-subtle p-2.5 text-xs">
-                          <div
-                            title="Before · AI Review"
-                            aria-label="Before · AI Review"
-                            className="mb-1 inline-flex items-center gap-1.5 text-[10px] font-bold tracking-wide text-bea-text-secondary uppercase"
-                          >
-                            <Scale className="size-3.5 shrink-0" aria-hidden="true" />
-                            <span>Before</span>
+                        <div className="space-y-1 rounded-lg border border-bea-border bg-bea-surface-subtle p-3 text-xs">
+                          <div className="inline-flex items-center gap-1.5 text-xs font-semibold leading-none text-bea-text-strong">
+                            <Scale className="size-3.5 shrink-0 text-bea-text-secondary" aria-hidden="true" />
+                            <span>Before · AI Review</span>
                           </div>
                           {selectedEntry.diff.base_notes ? (
                             <EvalMarkdown
@@ -1105,17 +1098,13 @@ export function CompareRunsPanel({
                               className="text-xs text-bea-text-primary"
                             />
                           ) : (
-                            <div className="text-bea-text-primary">—</div>
+                            <div className="text-bea-text-secondary">—</div>
                           )}
                         </div>
-                        <div className="rounded-lg border border-dotted border-bea-border-strong bg-bea-surface-subtle p-2.5 text-xs">
-                          <div
-                            title="After · AI Review"
-                            aria-label="After · AI Review"
-                            className="mb-1 inline-flex items-center gap-1.5 text-[10px] font-bold tracking-wide text-bea-text-secondary uppercase"
-                          >
-                            <Scale className="size-3.5 shrink-0" aria-hidden="true" />
-                            <span>After</span>
+                        <div className="space-y-1 rounded-lg border border-bea-border bg-bea-surface-subtle p-3 text-xs">
+                          <div className="inline-flex items-center gap-1.5 text-xs font-semibold leading-none text-bea-text-strong">
+                            <Scale className="size-3.5 shrink-0 text-bea-text-secondary" aria-hidden="true" />
+                            <span>After · AI Review</span>
                           </div>
                           {selectedEntry.diff.target_notes ? (
                             <EvalMarkdown
@@ -1125,7 +1114,7 @@ export function CompareRunsPanel({
                               className="text-xs text-bea-text-primary"
                             />
                           ) : (
-                            <div className="text-bea-text-primary">—</div>
+                            <div className="text-bea-text-secondary">—</div>
                           )}
                         </div>
                       </div>

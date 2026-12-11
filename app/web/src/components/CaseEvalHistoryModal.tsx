@@ -169,12 +169,10 @@ export function CaseEvalHistoryModal({
                     <th>Run</th>
                     <th>Date &amp; Time</th>
                     <th>Status &amp; Score</th>
-                    <th aria-label="AI Review">
-                      <span
-                        title="AI Review"
-                        className="inline-flex items-center"
-                      >
+                    <th>
+                      <span className="inline-flex items-center gap-1.5 leading-none">
                         <Scale className="size-3.5 shrink-0" aria-hidden="true" />
+                        <span>AI Review</span>
                       </span>
                     </th>
                     <th aria-label="Open snapshot" className="w-10" />

@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import asyncio
 import base64
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
 import json
 from pathlib import Path
 import threading
+from types import SimpleNamespace
 from typing import Any
 from urllib.parse import urlparse
 import zipfile
@@ -820,3 +822,116 @@ def test_fastapi_fixture_and_artifact_routes_and_traversal_guard(tmp_path: Path)
 
     bad = client.get(f"/eval/artifacts/{suite['id']}/../secret.txt")
     assert bad.status_code in (400, 403, 404)
+
+
+@pytest.mark.asyncio
+async def test_synthesize_conversation_review_notes_context_and_guards(monkeypatch: pytest.MonkeyPatch) -> None:
+    captured_prompts: list[str] = []
+
+    class _FakeModels:
+        async def generate_content(self, *, model: str, contents: Any, config: Any) -> Any:
+            captured_prompts.append(str(contents))
+            return SimpleNamespace(
+                text=json.dumps(
+                    {
+                        "notes": "Both Turn 1 planning and Turn 2 layout omitted the required ending slide, while Turn 3 export completed cleanly."
+                    }
+                )
+            )
+
+    class _FakeClient:
+        def __init__(self) -> None:
+            self.aio = SimpleNamespace(models=_FakeModels())
+
+    async def _fake_client(cfg: dict[str, Any]) -> Any:
+        return _FakeClient()
+
+    monkeypatch.setattr(eval_runner, "_get_judge_client_async", _fake_client)
+
+    turns_multi = [
+        {
+            "turn": 1,
+            "question": "Plan 5 slides",
+            "expected": "Include ending slide",
+            "raw_response": {"text": "Slide 1..5 timeline", "tool_calls": [{"name": "plan_storyline"}]},
+            "eval_review": {"status": "FAIL", "score": 0.0, "notes": "- Missing ending slide"},
+        },
+        {
+            "turn": 2,
+            "question": "Generate layouts",
+            "expected": "Use ty_* ending layout",
+            "raw_response": {"text": "4 options without ty_*", "artifacts": [{"filename": "preview.html", "kind": "html"}]},
+            "eval_review": {"status": "FAIL", "score": 0.0, "notes": "- Missing ty_* layout"},
+        },
+        {
+            "turn": 3,
+            "question": "Export PPTX",
+            "expected": "Valid PPTX output",
+            "raw_response": {"text": "Exported deck.pptx"},
+            "eval_review": {"status": "PASS", "score": 1.0, "notes": ""},
+        },
+    ]
+
+    # 1. Skips all-PASS cases
+    assert (
+        await eval_runner.synthesize_conversation_review_notes(
+            case_id="C_PASS",
+            turn_records=turns_multi,
+            conv_review={"status": "PASS", "score": 1.0, "notes": ""},
+            agent_name="PPT Agent",
+            judge_cfg={"backend": "api-key", "model": "gemini-4-argon"},
+        )
+        is None
+    )
+    assert captured_prompts == []
+
+    # 2. Skips single-evaluated-turn cases
+    assert (
+        await eval_runner.synthesize_conversation_review_notes(
+            case_id="C_SINGLE",
+            turn_records=turns_multi[:1],
+            conv_review={"status": "FAIL", "score": 0.0, "notes": "Passed 0/1 turns. Turn 1: - Missing ending slide"},
+            agent_name="PPT Agent",
+            judge_cfg={"backend": "api-key", "model": "gemini-4-argon"},
+        )
+        is None
+    )
+    assert captured_prompts == []
+
+    # 3. Synthesizes for multi-turn FAIL/PARTIAL with full context and black-box constraints
+    synth = await eval_runner.synthesize_conversation_review_notes(
+        case_id="C_MULTI",
+        turn_records=turns_multi,
+        conv_review={"status": "FAIL", "score": 0.33, "notes": "fallback"},
+        agent_name="PPT Agent",
+        judge_cfg={"backend": "api-key", "model": "gemini-4-argon"},
+        domain_rubric="Always include cover and ending slides.",
+    )
+    assert synth == (
+        "Both Turn 1 planning and Turn 2 layout omitted the required ending slide, "
+        "while Turn 3 export completed cleanly."
+    )
+    assert len(captured_prompts) == 1
+    prompt = captured_prompts[0]
+    assert "### Turn 1 (FAIL" in prompt
+    assert "### Turn 2 (FAIL" in prompt
+    assert "### Turn 3 (PASS" in prompt
+    assert "plan_storyline" in prompt
+    assert "preview.html (html)" in prompt
+    assert "Always include cover and ending slides." in prompt
+    assert "source code" in prompt
+    assert "Do NOT use rigid headings" in prompt
+
+    # 4. Gracefully returns None when client lacks .aio (e.g. unit-test dummy client)
+    monkeypatch.setattr(eval_runner, "_get_judge_client_async", lambda cfg: asyncio.sleep(0, result=object()))
+    assert (
+        await eval_runner.synthesize_conversation_review_notes(
+            case_id="C_DUMMY",
+            turn_records=turns_multi,
+            conv_review={"status": "FAIL", "score": 0.33, "notes": "fallback"},
+            agent_name="PPT Agent",
+            judge_cfg={"backend": "api-key"},
+        )
+        is None
+    )
+
