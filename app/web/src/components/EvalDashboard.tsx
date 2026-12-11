@@ -16,9 +16,7 @@ import {
   Check,
   CheckCircle2,
   ChevronDown,
-  ChevronRight,
   Clock,
-  Database,
   Download,
   FileCode2,
   FileJson,
@@ -545,7 +543,6 @@ export function EvalDashboard({
   const [iterStatusFilter, setIterStatusFilter] = useState<
     "ALL" | "PASS" | "PARTIAL" | "FAIL"
   >("ALL");
-  const [showAllPerRun, setShowAllPerRun] = useState(false);
   const [detailLoading, setDetailLoading] = useState(false);
   const [detailError, setDetailError] = useState<string | null>(null);
   const pendingJumpCaseIdRef = useRef<string | null>(null);
@@ -574,10 +571,6 @@ export function EvalDashboard({
   const [compareLoading, setCompareLoading] = useState(false);
   const [compareError, setCompareError] = useState<string | null>(null);
   const lastComparedKeyRef = useRef<string>("");
-
-  // Legacy import status
-  const [importingLegacy, setImportingLegacy] = useState(false);
-  const [legacyMessage, setLegacyMessage] = useState<string | null>(null);
 
   const activeSuite = overview?.active_suite || null;
   const resolvedSuiteId = activeSuite?.id || activeSuiteId || "";
@@ -721,7 +714,6 @@ export function EvalDashboard({
   useEffect(() => {
     setSelectedCaseId("");
     setCaseDetail(null);
-    setLegacyMessage(null);
     for (const ctrl of Object.values(draftAbortRefs.current)) {
       ctrl.abort();
     }
@@ -1119,37 +1111,6 @@ export function EvalDashboard({
     );
   }, [jumpToCaseRequest, jumpToCaseSnapshot, selectedJobId]);
 
-  const handleImportLegacy = async () => {
-    if (!projectId) return;
-    setImportingLegacy(true);
-    setLegacyMessage(null);
-    try {
-      const res = await fetch(
-        apiUrl(
-          `/api/projects/${encodeURIComponent(
-            projectId
-          )}/eval/import-legacy?env=${activeEnv}&force=true`
-        ),
-        { method: "POST" }
-      );
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.detail || "Legacy import failed");
-      if (data.imported) {
-        setLegacyMessage(
-          `Imported ${data.cases_count} cases and ${data.results_count} results into SQLite DB.`
-        );
-        onSelectSuite(data.suite_id);
-        onRefresh();
-      } else {
-        setLegacyMessage(`No legacy scripts/uat files found (${data.reason}).`);
-      }
-    } catch (err) {
-      setLegacyMessage(err instanceof Error ? err.message : String(err));
-    } finally {
-      setImportingLegacy(false);
-    }
-  };
-
   const failCount = summary?.fail_count ?? 0;
   const partialCount = summary?.partial_count ?? 0;
   const passCount = summary?.pass_count ?? 0;
@@ -1211,41 +1172,6 @@ export function EvalDashboard({
   );
 
   const isCaseHeroActive = Boolean(selectedCaseId) && !activeDraft;
-
-  const completedRunsCount = useMemo(
-    () => (overview?.runs || []).filter((r) => r.status !== "running").length,
-    [overview?.runs]
-  );
-
-  const triageCasesSource = useMemo(() => {
-    if (isViewingLiveRun || selectedJobId) {
-      return displayCases;
-    }
-    const ovCases = overview?.cases;
-    if (ovCases && ovCases.length > 0) return ovCases;
-    return displayCases;
-  }, [isViewingLiveRun, selectedJobId, displayCases, overview?.cases]);
-
-  const needsAttentionCases = useMemo(() => {
-    const filtered = triageCasesSource.filter((c) => {
-      const st = (c.status || "PENDING").toUpperCase();
-      return st === "FAIL" || st === "PARTIAL";
-    });
-    return [...filtered].sort((a, b) => {
-      const rank = (st?: string) => {
-        const s = (st || "").toUpperCase();
-        if (s === "FAIL") return 0;
-        if (s === "PARTIAL") return 1;
-        return 2;
-      };
-      const rDiff = rank(a.status) - rank(b.status);
-      if (rDiff !== 0) return rDiff;
-      const sA = typeof a.score === "number" ? a.score : 1;
-      const sB = typeof b.score === "number" ? b.score : 1;
-      if (sA !== sB) return sA - sB;
-      return (a.sort_order ?? 0) - (b.sort_order ?? 0);
-    });
-  }, [triageCasesSource]);
 
   const activeIterations = useMemo(
     () => displayCaseDetail?.iterations ?? [],
@@ -3487,7 +3413,7 @@ export function EvalDashboard({
                     </span>
                   </div>
 
-                  {/* Test Set Switcher, Timing & Endpoint Metadata (single compact line) */}
+                  {/* Test Set Switcher & Timing (single compact line) */}
                   <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-bea-text-secondary">
                     <SuiteSwitcher
                       suites={overview?.suites || []}
@@ -3507,38 +3433,6 @@ export function EvalDashboard({
                             overview?.results_updated_at
                           )}`}
                     </span>
-                    {activeSuite?.endpoint ? (() => {
-                      const epInfo = detectEndpointTarget(activeSuite.endpoint);
-                      const suiteCfg = (overview?.config || {}) as Record<
-                        string,
-                        unknown
-                      >;
-                      const epDisplayName = String(
-                        suiteCfg.display_name || ""
-                      ).trim();
-                      const displayText = epDisplayName
-                        ? `${epInfo.label} · ${epDisplayName}`
-                        : epInfo.targetKind === "vertex_agent_engine" ||
-                            epInfo.targetKind === "gemini_enterprise"
-                          ? epInfo.label
-                          : activeSuite.endpoint;
-                      return (
-                        <span
-                          title={[
-                            epInfo.label,
-                            epDisplayName || undefined,
-                            activeSuite.endpoint,
-                          ]
-                            .filter(Boolean)
-                            .join(" · ")}
-                          className="min-w-0 truncate font-mono"
-                        >
-                          · {displayText}
-                        </span>
-                      );
-                    })() : (
-                      <span className="italic">· No endpoint configured</span>
-                    )}
                     {activeRepoPath && (
                       <span
                         title={activeRepoPath}
@@ -5241,9 +5135,6 @@ export function EvalDashboard({
                     ? `Test Set "${activeSuite?.name}" has no test cases yet`
                     : `No Test Sets configured for ${projectName} (${activeEnv.toUpperCase()})`}
                 </div>
-                <p className="text-muted text-xs">
-                  All Test Sets, Test Cases, Grading Rules, and Results are stored in SQLite DB (never polluting target repositories).
-                </p>
                 <div className="flex flex-wrap justify-center gap-2">
                   {resolvedSuiteId && (
                     <button
@@ -5267,34 +5158,17 @@ export function EvalDashboard({
                     <FileSpreadsheet className="size-3.5 shrink-0" aria-hidden="true" />
                     <span>Import .xlsx Workbook</span>
                   </button>
-                  <button
-                    type="button"
-                    onClick={onOpenCreateSuite}
-                    className="btn btn-sm btn-secondary"
-                  >
-                    <Plus className="size-3.5 shrink-0" aria-hidden="true" />
-                    <span>Create Empty Test Set</span>
-                  </button>
-                  <button
-                    type="button"
-                    disabled={importingLegacy}
-                    onClick={handleImportLegacy}
-                    className="btn btn-sm btn-secondary"
-                  >
-                    <Database className="size-3.5 shrink-0 text-bea-teal" aria-hidden="true" />
-                    <span>
-                      {importingLegacy
-                        ? "Scanning..."
-                        : "Scan Legacy scripts/uat/"}
-                    </span>
-                  </button>
+                  {!resolvedSuiteId && (
+                    <button
+                      type="button"
+                      onClick={onOpenCreateSuite}
+                      className="btn btn-sm btn-secondary"
+                    >
+                      <Plus className="size-3.5 shrink-0" aria-hidden="true" />
+                      <span>Create Empty Test Set</span>
+                    </button>
+                  )}
                 </div>
-                {legacyMessage && (
-                  <div className="alert alert-info text-left text-xs">
-                    <Info className="mt-0.5 size-4 shrink-0 text-bea-blue" />
-                    <span>{legacyMessage}</span>
-                  </div>
-                )}
               </div>
             </div>
           ) : activeDraft ? (
@@ -5348,629 +5222,14 @@ export function EvalDashboard({
             </>
           ) : !selectedCaseId ? (
             <div
-              className={`flex-1 overflow-y-auto p-6 pb-16 transition-[padding] duration-200 ease-out motion-reduce:transition-none ${
+              className={`flex flex-1 items-center justify-center p-6 transition-[padding] duration-200 ease-out motion-reduce:transition-none ${
                 sidebarCollapsed ? "pl-12" : ""
               }`}
             >
-              <div className="mx-auto max-w-4xl space-y-5">
-                {/* Triage Header & Quick Actions */}
-                <div className="flex flex-wrap items-start justify-between gap-4">
-                  <div className="min-w-0 flex-1 space-y-1">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <h2 className="text-section-title">
-                        {activeSuite?.name || "Test Set Overview"}
-                      </h2>
-                      <span className="tag tag-neutral py-0 font-mono text-[10px] font-normal uppercase">
-                        <span>{activeEnv}</span>
-                      </span>
-                      {isViewingLiveRun && (
-                        <span className="tag tag-neutral py-0 text-[10px] font-normal">
-                          <span className="size-1.5 animate-pulse rounded-full bg-bea-blue" />
-                          <span>Live Run</span>
-                        </span>
-                      )}
-                      {selectedJobId && !(isViewingLiveRun && liveSnapshot.status === "running") && (
-                        <span className="tag tag-neutral py-0 text-[10px] font-normal">
-                          <span>Run snapshot</span>
-                        </span>
-                      )}
-                    </div>
-                    <p className="text-muted text-xs">
-                      {activeSuite?.description
-                        ? activeSuite.description
-                        : `${totalCases} ${
-                            totalCases === 1 ? "test case" : "test cases"
-                          } in test set · ${evaluatedCases} tested · Last run ${formatRelativeTime(
-                            overview?.results_updated_at
-                          )}`}
-                    </p>
-                  </div>
-
-                  {/* Quick Actions */}
-                  <div className="flex flex-wrap items-center gap-2">
-                    {overview?.has_config &&
-                      (failingIds.length > 0 ? (
-                        <button
-                          type="button"
-                          disabled={Boolean(isStartingRun)}
-                          onClick={() => {
-                            onStartRun({
-                              suite_id: resolvedSuiteId,
-                              case_ids: failingIds.join(","),
-                              runs: suiteRunCount,
-                              triggered_by: actorName.trim() || undefined,
-                            });
-                          }}
-                          className="btn btn-sm btn-primary"
-                        >
-                          <RotateCcw
-                            className="size-3.5 shrink-0"
-                            aria-hidden="true"
-                          />
-                          <span>
-                            Rerun Failing ({failingIds.length})
-                            {suiteRunCount > 1 ? ` · ${suiteRunCount}x` : ""}
-                          </span>
-                        </button>
-                      ) : (
-                        <button
-                          type="button"
-                          disabled={Boolean(isStartingRun) || !overview?.has_questions}
-                          onClick={() => {
-                            onStartRun({
-                              suite_id: resolvedSuiteId,
-                              runs: suiteRunCount,
-                              triggered_by: actorName.trim() || undefined,
-                            });
-                          }}
-                          className="btn btn-sm btn-primary"
-                        >
-                          {evaluatedCases > 0 ? (
-                            <RotateCcw
-                              className="size-3.5 shrink-0"
-                              aria-hidden="true"
-                            />
-                          ) : (
-                            <Play
-                              className="size-3.5 shrink-0"
-                              aria-hidden="true"
-                            />
-                          )}
-                          <span>
-                            {evaluatedCases > 0 ? "Rerun All" : "Run All Tests"}
-                            {suiteRunCount > 1 ? ` (${suiteRunCount}x)` : ""}
-                          </span>
-                        </button>
-                      ))}
-
-                    <button
-                      type="button"
-                      disabled={!resolvedSuiteId}
-                      onClick={handleCreateDraftCase}
-                      className="btn btn-sm btn-secondary"
-                    >
-                      <Plus
-                        className="size-3.5 shrink-0 text-solar-red"
-                        aria-hidden="true"
-                      />
-                      <span>Add Test Case</span>
-                    </button>
-
-                    {completedRunsCount >= 2 && (
-                      <button
-                        type="button"
-                        onClick={() => openRunHistoryModal("compare")}
-                        className="btn btn-sm btn-secondary"
-                      >
-                        <GitCompare
-                          className="size-3.5 shrink-0 text-bea-text-secondary"
-                          aria-hidden="true"
-                        />
-                        <span>Compare Runs</span>
-                      </button>
-                    )}
-
-                    {resolvedSuiteId && (
-                      <button
-                        type="button"
-                        onClick={() =>
-                          onAskReference(`@suite:${resolvedSuiteId}`)
-                        }
-                        title={`Add @suite:${resolvedSuiteId} to AI Assistant chat`}
-                        aria-label={`Ask AI Assistant about test set ${activeSuite?.name || resolvedSuiteId}`}
-                        className="btn btn-sm btn-secondary"
-                      >
-                        <Sparkles
-                          className="size-3.5 shrink-0 text-solar-red"
-                          aria-hidden="true"
-                        />
-                        <span>AI Assistant</span>
-                      </button>
-                    )}
-                  </div>
-                </div>
-
-                {/* Outcome Distribution Card */}
-                <div className="card space-y-3 p-4">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="text-xs font-bold tracking-wide text-bea-text-strong uppercase">
-                      Outcome Distribution
-                    </div>
-                    <div className="font-mono text-xs text-bea-text-secondary tabular-nums">
-                      {evaluatedCases}/{totalCases} evaluated
-                      {evaluatedCases > 0 ? ` · ${scorePct}% overall` : ""}
-                    </div>
-                  </div>
-
-                  {/* Proportional Stacked Bar */}
-                  <div
-                    role="img"
-                    aria-label={`Pass ${passCount}, Partial ${partialCount}, Fail ${failCount}, Pending ${pendingCount} out of ${totalCases} cases`}
-                    className="flex h-3 w-full overflow-hidden rounded border border-bea-border/60 bg-bea-surface-subtle"
-                  >
-                    {totalCases > 0 ? (
-                      <>
-                        {passCount > 0 && (
-                          <div
-                            title={`PASS: ${passCount} (${Math.round(
-                              (passCount / totalCases) * 100
-                            )}%)`}
-                            className="h-full bg-bea-emerald transition-all"
-                            style={{
-                              width: `${(passCount / totalCases) * 100}%`,
-                            }}
-                          />
-                        )}
-                        {partialCount > 0 && (
-                          <div
-                            title={`PARTIAL: ${partialCount} (${Math.round(
-                              (partialCount / totalCases) * 100
-                            )}%)`}
-                            className="h-full bg-solar-orange transition-all"
-                            style={{
-                              width: `${(partialCount / totalCases) * 100}%`,
-                            }}
-                          />
-                        )}
-                        {failCount > 0 && (
-                          <div
-                            title={`FAIL: ${failCount} (${Math.round(
-                              (failCount / totalCases) * 100
-                            )}%)`}
-                            className="h-full bg-solar-red transition-all"
-                            style={{
-                              width: `${(failCount / totalCases) * 100}%`,
-                            }}
-                          />
-                        )}
-                        {pendingCount > 0 && (
-                          <div
-                            title={`PENDING: ${pendingCount} (${Math.round(
-                              (pendingCount / totalCases) * 100
-                            )}%)`}
-                            className="h-full bg-bea-border transition-all"
-                            style={{
-                              width: `${(pendingCount / totalCases) * 100}%`,
-                            }}
-                          />
-                        )}
-                      </>
-                    ) : null}
-                  </div>
-
-                  {/* Clickable Filter Legend */}
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex flex-wrap items-center gap-2">
-                      {(
-                        [
-                          ["PASS", "Pass", passCount, "text-bea-teal"],
-                          ["PARTIAL", "Partial", partialCount, "text-solar-orange"],
-                          ["FAIL", "Fail", failCount, "text-solar-red"],
-                          [
-                            "PENDING",
-                            "Pending",
-                            pendingCount,
-                            "text-bea-text-secondary",
-                          ],
-                        ] as const
-                      ).map(([st, label, count, toneClass]) => {
-                        const isOnlyActive =
-                          statusFilters.length === 1 && statusFilters[0] === st;
-                        const pct =
-                          totalCases > 0
-                            ? Math.round((count / totalCases) * 100)
-                            : 0;
-                        return (
-                          <button
-                            key={st}
-                            type="button"
-                            onClick={() =>
-                              setStatusFilters((prev) =>
-                                prev.length === 1 && prev[0] === st ? [] : [st]
-                              )
-                            }
-                            aria-pressed={isOnlyActive}
-                            title={
-                              isOnlyActive
-                                ? `Clear ${label} sidebar filter`
-                                : `Filter sidebar to ${label} cases (${count})`
-                            }
-                            className={`inline-flex items-center gap-1.5 rounded border px-2.5 py-1 text-xs transition ${
-                              isOnlyActive
-                                ? "border-solar-red bg-solar-red/5 font-semibold"
-                                : "border-bea-border bg-bea-surface-subtle hover:border-bea-border-strong"
-                            }`}
-                          >
-                            <span
-                              className={`size-2 shrink-0 rounded-full ${getStatusDotClass(
-                                st
-                              )}`}
-                            />
-                            <span className={`font-semibold ${toneClass}`}>
-                              {label}
-                            </span>
-                            <span className="font-mono font-bold text-bea-text-strong tabular-nums">
-                              {count}
-                            </span>
-                            <span className="font-mono text-[11px] text-bea-text-secondary tabular-nums">
-                              ({pct}%)
-                            </span>
-                          </button>
-                        );
-                      })}
-                    </div>
-
-                    {statusFilters.length > 0 && (
-                      <button
-                        type="button"
-                        onClick={() => setStatusFilters([])}
-                        className="btn btn-sm btn-ghost text-xs"
-                      >
-                        <span>Clear filter</span>
-                      </button>
-                    )}
-                  </div>
-                </div>
-
-                {/* Multi-Run Stability Stats (when N > 1 or per_run/pass@k available) */}
-                {(isMultiRunSummary ||
-                  typeof summary?.pass_at_k_pct === "number" ||
-                  (summary?.per_run?.length ?? 0) > 1) && (
-                  <div className="card space-y-3 p-4">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="flex items-center gap-2">
-                        <FlaskConical
-                          className="size-4 shrink-0 text-bea-teal"
-                          aria-hidden="true"
-                        />
-                        <span className="text-xs font-bold tracking-wide text-bea-text-strong uppercase">
-                          Multi-Run Stability
-                        </span>
-                      </div>
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <span className="tag tag-neutral py-0 font-mono text-[10px] font-normal">
-                          <span>{runsRequested}x runs</span>
-                        </span>
-                        {(summary?.flaky_count ?? 0) > 0 && (
-                          <span className="tag tag-neutral py-0 font-mono text-[10px] font-normal">
-                            <span>{summary?.flaky_count} flaky</span>
-                          </span>
-                        )}
-                      </div>
-                    </div>
-
-                    <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-                      <div className="rounded-lg border border-bea-border bg-bea-surface-subtle p-3">
-                        <div className="text-[11px] font-semibold text-bea-text-secondary uppercase">
-                          Mean Score
-                        </div>
-                        <div className="mt-1 font-mono text-lg font-extrabold text-bea-text-strong tabular-nums">
-                          {summary?.mean_score_pct ?? scorePct}%
-                        </div>
-                        <div className="mt-0.5 font-mono text-[11px] text-bea-text-secondary tabular-nums">
-                          {typeof summary?.stddev_score_pct === "number"
-                            ? `±${summary.stddev_score_pct}% stddev`
-                            : "across runs"}
-                        </div>
-                      </div>
-
-                      <div className="rounded-lg border border-bea-border bg-bea-surface-subtle p-3">
-                        <div className="text-[11px] font-semibold text-bea-text-secondary uppercase">
-                          pass@{runsRequested}
-                        </div>
-                        <div className="mt-1 font-mono text-lg font-extrabold text-bea-teal tabular-nums">
-                          {typeof summary?.pass_at_k_pct === "number"
-                            ? `${summary.pass_at_k_pct}%`
-                            : "—"}
-                        </div>
-                        <div className="mt-0.5 font-mono text-[11px] text-bea-text-secondary tabular-nums">
-                          {typeof summary?.pass_at_k_count === "number"
-                            ? `${summary.pass_at_k_count}/${evaluatedCases} any pass`
-                            : "at least 1 pass"}
-                        </div>
-                      </div>
-
-                      <div className="rounded-lg border border-bea-border bg-bea-surface-subtle p-3">
-                        <div className="text-[11px] font-semibold text-bea-text-secondary uppercase">
-                          pass^{runsRequested}
-                        </div>
-                        <div className="mt-1 font-mono text-lg font-extrabold text-bea-text-strong tabular-nums">
-                          {typeof summary?.pass_all_k_pct === "number"
-                            ? `${summary.pass_all_k_pct}%`
-                            : "—"}
-                        </div>
-                        <div className="mt-0.5 font-mono text-[11px] text-bea-text-secondary tabular-nums">
-                          {typeof summary?.pass_all_k_count === "number"
-                            ? `${summary.pass_all_k_count}/${evaluatedCases} all pass`
-                            : "consistent pass"}
-                        </div>
-                      </div>
-
-                      <div className="rounded-lg border border-bea-border bg-bea-surface-subtle p-3">
-                        <div className="text-[11px] font-semibold text-bea-text-secondary uppercase">
-                          Flaky Cases
-                        </div>
-                        <div
-                          className={`mt-1 font-mono text-lg font-extrabold tabular-nums ${
-                            (summary?.flaky_count ?? 0) > 0
-                              ? "text-solar-orange"
-                              : "text-bea-text-strong"
-                          }`}
-                        >
-                          {summary?.flaky_count ?? 0}
-                        </div>
-                        <div className="mt-0.5 text-[11px] text-bea-text-secondary">
-                          mixed run outcomes
-                        </div>
-                      </div>
-                    </div>
-
-                    {summary?.per_run && summary.per_run.length > 0 && (
-                      <div className="flex flex-wrap items-center gap-2 border-t border-bea-border/70 pt-2.5">
-                        <span className="text-[11px] font-semibold text-bea-text-secondary">
-                          Per Run:
-                        </span>
-                        {(showAllPerRun
-                          ? summary.per_run
-                          : summary.per_run.slice(0, 20)
-                        ).map((r) => (
-                          <span
-                            key={r.run_index}
-                            title={`Run #${r.run_index}: ${r.pass_count} PASS, ${r.partial_count} PARTIAL, ${r.fail_count} FAIL (${r.evaluated_cases} evaluated)`}
-                            className="inline-flex items-center gap-1.5 rounded border border-bea-border bg-bea-surface-subtle px-2 py-0.5 font-mono text-[11px] text-bea-text-strong tabular-nums"
-                          >
-                            <span className="font-bold">R{r.run_index}</span>
-                            <span
-                              className={getScoreToneClass(
-                                r.score_pct,
-                                r.evaluated_cases
-                              )}
-                            >
-                              {r.score_pct}%
-                            </span>
-                            <span className="text-[10px] text-bea-text-secondary">
-                              {r.pass_count}P/{r.partial_count}Pa/{r.fail_count}F
-                            </span>
-                          </span>
-                        ))}
-                        {summary.per_run.length > 20 && (
-                          <button
-                            type="button"
-                            onClick={() => setShowAllPerRun((prev) => !prev)}
-                            className="btn btn-sm btn-secondary h-6 min-h-0 px-2 font-mono text-[10px]"
-                          >
-                            {showAllPerRun
-                              ? "Collapse"
-                              : `+${summary.per_run.length - 20} more runs`}
-                          </button>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                )}
-
-                {/* Clickable Needs Attention List */}
-                <div className="card overflow-hidden p-0">
-                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-bea-border px-4 py-3">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="text-xs font-bold tracking-wide text-bea-text-strong uppercase">
-                        Needs Attention
-                      </span>
-                      <span
-                        className={`tag py-0 font-mono text-[10px] ${
-                          failCount > 0
-                            ? "tag-danger"
-                            : partialCount > 0
-                            ? "tag-warning"
-                            : "tag-success"
-                        }`}
-                      >
-                        <span>{failCount + partialCount}</span>
-                      </span>
-                      {failCount + partialCount > 0 && (
-                        <span className="font-mono text-[11px] text-bea-text-secondary tabular-nums">
-                          {failCount} FAIL · {partialCount} PARTIAL
-                        </span>
-                      )}
-                    </div>
-
-                    {needsAttentionCases.length > 0 &&
-                      !(
-                        statusFilters.length === 2 &&
-                        statusFilters.includes("FAIL") &&
-                        statusFilters.includes("PARTIAL")
-                      ) && (
-                        <button
-                          type="button"
-                          onClick={() => setStatusFilters(["FAIL", "PARTIAL"])}
-                          className="btn btn-sm btn-ghost text-xs"
-                        >
-                          <span>Filter Sidebar</span>
-                        </button>
-                      )}
-                  </div>
-
-                  {evaluatedCases === 0 && needsAttentionCases.length === 0 ? (
-                    <div className="space-y-3 p-6 text-center">
-                      <p className="text-muted text-xs">
-                        {isViewingLiveRun && liveSnapshot.status === "running"
-                          ? "Tests are running — waiting for live results..."
-                          : "No test results recorded yet for this test set. Run tests to view scores and identify failing cases."}
-                      </p>
-                      {overview?.has_config &&
-                        overview?.has_questions &&
-                        !(isViewingLiveRun && liveSnapshot.status === "running") && (
-                          <div className="flex justify-center">
-                            <button
-                              type="button"
-                              disabled={Boolean(isStartingRun)}
-                              onClick={() => {
-                                onStartRun({
-                                  suite_id: resolvedSuiteId,
-                                  runs: suiteRunCount,
-                                  triggered_by: actorName.trim() || undefined,
-                                });
-                              }}
-                              className="btn btn-sm btn-primary"
-                            >
-                              <Play
-                                className="size-3.5 shrink-0"
-                                aria-hidden="true"
-                              />
-                              <span>Run Tests</span>
-                            </button>
-                          </div>
-                        )}
-                    </div>
-                  ) : failCount + partialCount === 0 &&
-                    needsAttentionCases.length === 0 ? (
-                    <div className="flex items-center gap-3 p-5 text-xs">
-                      <CheckCircle2
-                        className="size-5 shrink-0 text-bea-emerald"
-                        aria-hidden="true"
-                      />
-                      <div>
-                        <div className="font-semibold text-bea-text-strong">
-                          All {evaluatedCases} tested cases are passing
-                        </div>
-                        <div className="text-bea-text-secondary">
-                          No failing or partial cases require attention. Select
-                          any case from the left sidebar to inspect its
-                          transcript.
-                        </div>
-                      </div>
-                    </div>
-                  ) : needsAttentionCases.length === 0 ? (
-                    <div className="p-5 text-center text-xs text-bea-text-secondary">
-                      {failCount + partialCount} failing or partial cases exist
-                      in this test set. Clear sidebar filters or use the sidebar
-                      filter menu to view them.
-                    </div>
-                  ) : (
-                    <>
-                      <div className="divide-y divide-bea-border">
-                        {needsAttentionCases.map((c) => {
-                          const st = (c.status || "PENDING").toUpperCase();
-                          const pct =
-                            typeof c.score === "number"
-                              ? Math.round(c.score * 100)
-                              : null;
-                          return (
-                            <button
-                              key={c.id}
-                              type="button"
-                              onClick={() => setSelectedCaseId(c.id)}
-                              className="flex w-full cursor-pointer items-center justify-between gap-4 px-4 py-3 text-left transition hover:bg-bea-surface-subtle"
-                            >
-                              <div className="min-w-0 flex-1 space-y-1">
-                                <div className="flex flex-wrap items-center gap-2">
-                                  <span
-                                    className={`size-2 shrink-0 rounded-full ${getStatusDotClass(
-                                      st
-                                    )}`}
-                                  />
-                                  <span className="font-mono text-xs font-bold text-bea-text-strong">
-                                    {c.id}
-                                  </span>
-                                  <span
-                                    className={`tag py-0 text-[10px] ${
-                                      st === "FAIL"
-                                        ? "tag-danger"
-                                        : "tag-warning"
-                                    }`}
-                                  >
-                                    <span>{st}</span>
-                                  </span>
-                                  {c.is_flaky && (
-                                    <span className="tag tag-neutral py-0 text-[10px] font-normal">
-                                      <span>Flaky</span>
-                                    </span>
-                                  )}
-                                  {(c.runs_count ?? 0) > 1 && (
-                                    <span className="font-mono text-[11px] text-bea-text-secondary tabular-nums">
-                                      {c.run_pass_count ?? 0}/{c.runs_count} pass
-                                    </span>
-                                  )}
-                                  <span className="text-[11px] text-bea-text-secondary">
-                                    {c.turn_count}{" "}
-                                    {c.turn_count === 1 ? "turn" : "turns"}
-                                  </span>
-                                  {!effectiveJobId && c.job_id && (
-                                    <span
-                                      className="font-mono text-[11px] text-bea-text-secondary"
-                                      title={
-                                        c.updated_at
-                                          ? formatRunDateTime(c.updated_at)
-                                          : undefined
-                                      }
-                                    >
-                                      · {c.job_id}
-                                      {c.updated_at
-                                        ? ` · ${formatRelativeTime(c.updated_at)}`
-                                        : ""}
-                                    </span>
-                                  )}
-                                </div>
-                                <div className="line-clamp-1 text-xs font-medium text-bea-text-strong">
-                                  {c.first_question || "(No question)"}
-                                </div>
-                                {c.notes && (
-                                  <div className="line-clamp-1 text-[11px] text-bea-text-secondary">
-                                    {c.notes}
-                                  </div>
-                                )}
-                              </div>
-
-                              <div className="flex shrink-0 items-center gap-2">
-                                <span
-                                  className={`font-mono text-sm font-extrabold tabular-nums ${getCaseScoreToneClass(
-                                    c.score,
-                                    c.status
-                                  )}`}
-                                >
-                                  {pct !== null ? `${pct}%` : "—"}
-                                </span>
-                                <ChevronRight
-                                  className="size-4 shrink-0 text-bea-text-secondary"
-                                  aria-hidden="true"
-                                />
-                              </div>
-                            </button>
-                          );
-                        })}
-                      </div>
-                      {failCount + partialCount > needsAttentionCases.length && (
-                        <div className="border-t border-bea-border bg-bea-surface-subtle px-4 py-2 text-[11px] text-bea-text-secondary">
-                          Showing {needsAttentionCases.length} of{" "}
-                          {failCount + partialCount} failing/partial cases
-                          loaded in overview. Use the sidebar search or status
-                          filter to inspect more.
-                        </div>
-                      )}
-                    </>
-                  )}
-                </div>
-              </div>
+              <p className="max-w-md text-center text-sm text-bea-text-secondary">
+                Browse test cases in the sidebar, start a new test case, or
+                rerun the whole test set from the toolbar above.
+              </p>
             </div>
           ) : detailLoading && !displayCaseDetail ? (
             <div className="flex flex-1 items-center justify-center p-5">

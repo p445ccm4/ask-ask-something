@@ -243,6 +243,17 @@ export function AgentEndpointField({
           placeholder={placeholder}
           className="input input-sm min-w-0 flex-1 font-mono"
         />
+        {value.trim() && (
+          <button
+            type="button"
+            onClick={() => onChangeValue("")}
+            title={`Clear ${label}`}
+            aria-label={`Clear ${label}`}
+            className="btn btn-sm btn-icon btn-ghost shrink-0"
+          >
+            <X className="size-3.5 shrink-0" aria-hidden="true" />
+          </button>
+        )}
         {value.trim() &&
           detected.supportsRemoteVerify &&
           (!isAlreadyVerified || Boolean(resolveError)) && (

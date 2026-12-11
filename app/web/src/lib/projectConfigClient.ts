@@ -162,6 +162,47 @@ export async function saveProjectAndSyncSuites(
   }
 
   const isEdit = payload.mode === "edit" && Boolean(payload.projectId);
+
+  // If editing and an environment is being unset while its suite endpoint was also cleared,
+  // clear that suite's endpoint before PATCH removes the env from project_environments.
+  if (isEdit && payload.projectId) {
+    for (const env of Object.keys(envSuiteConfigs) as EnvName[]) {
+      const repoVal = (payload.environments[env] || "").trim();
+      const envCfg = envSuiteConfigs[env];
+      if (repoVal || !envCfg?.suiteId || envCfg.endpoint.trim()) continue;
+      const clearedConfig = buildSuiteMetadataConfig(
+        envCfg.extraConfig || {},
+        { endpoint: "" },
+        {
+          authOverride: envCfg.authOverride,
+          requestOverride: envCfg.requestOverride,
+          responseOverride: envCfg.responseOverride,
+        }
+      );
+      await fetch(
+        apiUrl(
+          `/api/projects/${encodeURIComponent(
+            payload.projectId
+          )}/eval/suites/${encodeURIComponent(envCfg.suiteId)}`
+        ),
+        {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ config: clearedConfig }),
+        }
+      ).catch(() => {});
+    }
+  }
+
+  const requestEnvironments: Partial<Record<EnvName, string>> = isEdit
+    ? {
+        sbx: (payload.environments.sbx || "").trim(),
+        dev: (payload.environments.dev || "").trim(),
+        uat: (payload.environments.uat || "").trim(),
+        prod: (payload.environments.prod || "").trim(),
+      }
+    : payload.environments;
+
   const url = isEdit
     ? apiUrl(`/api/projects/${encodeURIComponent(payload.projectId!)}`)
     : apiUrl("/api/projects");
@@ -170,7 +211,7 @@ export async function saveProjectAndSyncSuites(
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
       name: payload.name,
-      environments: payload.environments,
+      environments: requestEnvironments,
       active_env: payload.active_env,
     }),
   });
@@ -202,17 +243,21 @@ export async function saveProjectAndSyncSuites(
         }
       );
 
+      const nextJudge: Record<string, unknown> = {
+        ...((existingExtra.judge as Record<string, unknown>) || {}),
+        model: sharedSuite.judgeModel,
+        location: sharedSuite.judgeLocation,
+      };
+      if (sharedSuite.judgeProjectId) {
+        nextJudge.project_id = sharedSuite.judgeProjectId;
+      } else {
+        delete nextJudge.project_id;
+      }
+
       const nextConfig: Record<string, unknown> = shouldApplyShared
         ? {
             ...baseWithEndpoint,
-            judge: {
-              ...((existingExtra.judge as Record<string, unknown>) || {}),
-              model: sharedSuite.judgeModel,
-              location: sharedSuite.judgeLocation,
-              ...(sharedSuite.judgeProjectId
-                ? { project_id: sharedSuite.judgeProjectId }
-                : {}),
-            },
+            judge: nextJudge,
           }
         : baseWithEndpoint;
 

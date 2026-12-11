@@ -5,12 +5,13 @@ import Link from "next/link";
 import {
   AlertTriangle,
   Check,
-  ChevronDown,
-  ChevronUp,
   FolderOpen,
   FolderPlus,
   Loader2,
+  Scale,
+  Server,
   Settings2,
+  SlidersHorizontal,
   Trash2,
   X,
 } from "lucide-react";
@@ -38,6 +39,8 @@ import {
   type EvalSuiteFull,
   type ProjectSummary,
 } from "@/lib/types";
+
+export type ProjectConfigSectionTab = "general" | "environments" | "judge";
 
 export interface ProjectConfigSavePayload {
   mode: "create" | "edit";
@@ -139,6 +142,9 @@ export function ProjectConfigForm({
   onSaveConfig,
   onDeleteProject,
 }: ProjectConfigFormProps) {
+  const [sectionTab, setSectionTab] = useState<ProjectConfigSectionTab>(
+    mode === "create" ? "environments" : "general"
+  );
   const [name, setName] = useState("");
   const [autoFilledName, setAutoFilledName] = useState("");
   const [defaultEnv, setDefaultEnv] = useState<EnvName>("dev");
@@ -150,7 +156,6 @@ export function ProjectConfigForm({
   const [judgeLocation, setJudgeLocation] = useState("global");
   const [judgeProjectId, setJudgeProjectId] = useState("");
   const [rubricMd, setRubricMd] = useState("");
-  const [showRubric, setShowRubric] = useState(false);
   const [applyToAllEnvs, setApplyToAllEnvs] = useState(true);
 
   const judgeModelOptions = useMemo(
@@ -183,8 +188,8 @@ export function ProjectConfigForm({
     if (!active) return;
     setError(null);
     setConfirmDelete(false);
+    setSectionTab(mode === "create" ? "environments" : "general");
     setBrowserOpen(mode === "create" && variant === "page");
-    setShowRubric(false);
 
     if (mode === "create" || !project) {
       setName("");
@@ -325,7 +330,6 @@ export function ProjectConfigForm({
         const rubric =
           primarySuite?.rubric_md || primaryOverview?.rubric_preview || "";
         setRubricMd(rubric);
-        if (rubric.trim()) setShowRubric(false);
       })
       .catch((err) => {
         if (mounted) {
@@ -401,8 +405,9 @@ export function ProjectConfigForm({
       if (val) cleanedEnvs[env] = val;
     }
     if (Object.keys(cleanedEnvs).length === 0) {
+      setSectionTab("environments");
       setError(
-        "Please configure at least one environment repository path in the tabs below."
+        "Please configure at least one environment repository path."
       );
       return;
     }
@@ -413,6 +418,7 @@ export function ProjectConfigForm({
       if (ep) {
         const det = detectEndpointTarget(ep);
         if (det.targetKind === "invalid" && det.error) {
+          setSectionTab("environments");
           setEnvTab(env);
           setError(`${env.toUpperCase()} endpoint: ${det.error}`);
           return;
@@ -427,7 +433,7 @@ export function ProjectConfigForm({
 
     const envSuiteConfigs: ProjectConfigSavePayload["envSuiteConfigs"] = {};
     for (const env of ENV_ORDER) {
-      if (!cleanedEnvs[env]) continue;
+      if (!cleanedEnvs[env] && !tabStates[env].suiteId) continue;
       envSuiteConfigs[env] = {
         suiteId: tabStates[env].suiteId,
         suiteName:
@@ -486,422 +492,558 @@ export function ProjectConfigForm({
 
   const isPage = variant === "page";
 
+  const sectionTabs: Array<{
+    id: ProjectConfigSectionTab;
+    label: string;
+    icon: React.ReactNode;
+    badge?: string;
+  }> = [
+    {
+      id: "general",
+      label: "General",
+      icon: <SlidersHorizontal className="size-4 shrink-0" aria-hidden="true" />,
+    },
+    {
+      id: "environments",
+      label: "Environments",
+      icon: <Server className="size-4 shrink-0" aria-hidden="true" />,
+      badge: `${configuredEnvs.length}/4`,
+    },
+    {
+      id: "judge",
+      label: "Judge & Grading",
+      icon: <Scale className="size-4 shrink-0" aria-hidden="true" />,
+    },
+  ];
+
   return (
     <form
+      role={isPage ? undefined : "dialog"}
+      aria-modal={isPage ? undefined : true}
+      aria-labelledby="project-config-title"
       onClick={(e) => e.stopPropagation()}
       onSubmit={handleSubmit}
       className={
         isPage
-          ? "card mx-auto flex w-full max-w-3xl flex-col gap-4 p-6"
-          : "modal-panel flex max-h-[92vh] max-w-3xl flex-col gap-4 overflow-y-auto p-6"
+          ? "mx-auto flex w-full max-w-3xl flex-col overflow-hidden rounded-2xl border border-bea-border bg-bea-card text-bea-text-primary shadow-sm"
+          : "flex h-[min(86vh,640px)] max-h-[88vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl border border-bea-border bg-bea-card text-bea-text-primary shadow-xl"
       }
     >
       {/* Header */}
-      <div className="flex items-start justify-between gap-3">
-        <div className="flex items-center gap-3">
-          <div className="white-on-solar flex size-10 shrink-0 items-center justify-center rounded-xl shadow-xs">
+      <div className="flex items-center justify-between gap-3 border-b border-bea-border px-5 py-4">
+        <div className="flex min-w-0 items-center gap-3">
+          <div className="white-on-solar flex size-9 shrink-0 items-center justify-center rounded-xl shadow-xs">
             {mode === "edit" ? (
-              <Settings2 className="size-5 shrink-0" aria-hidden="true" />
+              <Settings2 className="size-4 shrink-0" aria-hidden="true" />
             ) : (
-              <FolderPlus className="size-5 shrink-0" aria-hidden="true" />
+              <FolderPlus className="size-4 shrink-0" aria-hidden="true" />
             )}
           </div>
-          <div>
-            <h1 className={isPage ? "text-page-title" : "text-section-title"}>
+          <div className="min-w-0">
+            <h1
+              id="project-config-title"
+              className="truncate text-base font-bold text-bea-text-strong"
+            >
               {mode === "edit"
                 ? `Project & Eval Settings — ${project?.name || ""}`
                 : "Create New Project"}
             </h1>
-            <p className="hint-text mt-0.5">
-              Configure judge defaults and per-environment repository paths &amp; agent endpoints.
+            <p className="text-xs text-bea-text-secondary">
+              Configure project defaults, per-environment repo paths &amp; agent endpoints, and AI judge rules.
             </p>
           </div>
         </div>
 
-        {!isPage && onClose && (
-          <button
-            type="button"
-            onClick={onClose}
-            disabled={saving}
-            aria-label="Close modal"
-            className="btn btn-sm btn-icon btn-ghost shrink-0"
-          >
-            <X className="size-4 shrink-0" aria-hidden="true" />
-          </button>
-        )}
-      </div>
-
-      {error && (
-        <div className="alert alert-danger items-start gap-3 text-xs">
-          <AlertTriangle className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
-          <span className="min-w-0 flex-1">{error}</span>
-          <button
-            type="button"
-            onClick={() => setError(null)}
-            aria-label="Dismiss error"
-            title="Dismiss error"
-            className="btn btn-sm btn-icon btn-ghost shrink-0"
-          >
-            <X className="size-3.5 shrink-0" aria-hidden="true" />
-          </button>
-        </div>
-      )}
-
-      {/* TOP SECTION: Project-Level & Judge Config */}
-      <div className="space-y-3 rounded-xl border border-bea-border bg-bea-surface-subtle p-4">
-        <div className="flex items-center justify-between gap-2">
-          <span className="text-xs font-bold tracking-wide text-bea-text-strong uppercase">
-            Project &amp; Eval Judge Defaults
-          </span>
+        <div className="flex shrink-0 items-center gap-2">
           {loadingSuites && (
-            <span className="hint-text inline-flex items-center gap-1.5">
+            <span className="hint-text hidden items-center gap-1.5 sm:inline-flex">
               <Loader2
                 className="size-3.5 shrink-0 animate-spin text-solar-red"
                 aria-hidden="true"
               />
-              <span>Loading suite settings...</span>
+              <span>Loading...</span>
             </span>
           )}
-        </div>
-
-        <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-          <div className="sm:col-span-2">
-            <label className="mb-1 block text-xs font-semibold text-bea-text-strong">
-              Project Name *
-            </label>
-            <input
-              type="text"
-              required
-              value={name}
-              onChange={(e) => setName(e.target.value)}
-              placeholder="e.g. AskHR, AskLegal"
-              className="input input-sm"
-            />
-          </div>
-          <div>
-            <label className="mb-1 block text-xs font-semibold text-bea-text-strong">
-              Active Environment
-            </label>
-            <select
-              value={defaultEnv}
-              onChange={(e) => setDefaultEnv(e.target.value as EnvName)}
-              className="select select-sm font-semibold"
+          {!isPage && onClose && (
+            <button
+              type="button"
+              onClick={onClose}
+              disabled={saving}
+              aria-label="Close settings"
+              className="inline-flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-lg border border-bea-border bg-bea-card text-bea-text-secondary transition hover:bg-bea-surface-subtle hover:text-bea-text-strong disabled:opacity-50"
             >
-              {ENV_ORDER.map((env) => (
-                <option
-                  key={env}
-                  value={env}
-                  disabled={
-                    configuredEnvs.length > 0 && !tabStates[env].repoPath.trim()
-                  }
-                >
-                  {ENV_LABELS[env].toUpperCase() !== env.toUpperCase()
-                    ? `${env.toUpperCase()} (${ENV_LABELS[env]})`
-                    : env.toUpperCase()}
-                  {!tabStates[env].repoPath.trim() ? " — empty" : ""}
-                </option>
-              ))}
-            </select>
-          </div>
+              <X className="size-4 shrink-0" aria-hidden="true" />
+            </button>
+          )}
         </div>
-
-        <div className="grid grid-cols-1 gap-3 sm:grid-cols-4">
-          <div className="sm:col-span-2">
-            <label className="mb-1 block text-xs font-semibold text-bea-text-strong">
-              Test Set Name
-            </label>
-            <input
-              type="text"
-              value={suiteName}
-              onChange={(e) => setSuiteName(e.target.value)}
-              placeholder="Default Test Set"
-              className="input input-sm"
-            />
-          </div>
-          <div>
-            <label className="mb-1 block text-xs font-semibold text-bea-text-strong">
-              Judge Model
-            </label>
-            <select
-              value={judgeModel}
-              onChange={(e) => setJudgeModel(e.target.value)}
-              className="select select-sm font-mono"
-            >
-              {judgeModelOptions.map((m) => (
-                <option key={m.id} value={m.id}>
-                  {m.label}
-                </option>
-              ))}
-            </select>
-          </div>
-          <div>
-            <label className="mb-1 block text-xs font-semibold text-bea-text-strong">
-              Judge Location
-            </label>
-            <input
-              type="text"
-              value={judgeLocation}
-              onChange={(e) => setJudgeLocation(e.target.value)}
-              className="input input-sm font-mono"
-            />
-          </div>
-        </div>
-
-        <div>
-          <label className="mb-1 block text-xs font-semibold text-bea-text-strong">
-            Vertex Judge Project ID
-          </label>
-          <input
-            type="text"
-            value={judgeProjectId}
-            onChange={(e) => setJudgeProjectId(e.target.value)}
-            placeholder="Optional (defaults to active gcloud / GOOGLE_CLOUD_PROJECT)"
-            className="input input-sm font-mono"
-          />
-        </div>
-
-        <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
-          <button
-            type="button"
-            aria-expanded={showRubric}
-            onClick={() => setShowRubric((v) => !v)}
-            className="btn btn-sm btn-ghost px-2 text-xs text-bea-text-strong"
-          >
-            {showRubric ? (
-              <ChevronUp className="size-3.5 shrink-0" aria-hidden="true" />
-            ) : (
-              <ChevronDown className="size-3.5 shrink-0" aria-hidden="true" />
-            )}
-            <span>
-              Grading Rules (Markdown)
-              {rubricMd.trim() ? " · configured" : ""}
-            </span>
-          </button>
-
-          <label className="flex cursor-pointer items-center gap-2 text-xs font-medium text-bea-text-primary">
-            <input
-              type="checkbox"
-              checked={applyToAllEnvs}
-              onChange={(e) => setApplyToAllEnvs(e.target.checked)}
-              className="checkbox"
-            />
-            <span>Sync judge &amp; rubric across configured environments</span>
-          </label>
-        </div>
-
-        {showRubric && (
-          <textarea
-            rows={4}
-            value={rubricMd}
-            onChange={(e) => setRubricMd(e.target.value)}
-            placeholder="Domain-specific evaluation criteria for LLM-as-a-Judge..."
-            className="textarea font-mono text-xs"
-          />
-        )}
       </div>
 
-      {/* BOTTOM SECTION: Tabbed Environment Container (SBX / DEV / UAT / PROD) */}
-      <div className="overflow-hidden rounded-xl border border-bea-border bg-bea-card">
-        <div
-          className="tabs-list overflow-x-auto bg-bea-surface-subtle px-3"
-          role="tablist"
-          aria-label="Environment Configuration Tabs"
-        >
-          {ENV_ORDER.map((env) => {
-            const isSelected = envTab === env;
-            const hasRepo = Boolean(tabStates[env].repoPath.trim());
-            const hasEndpoint = Boolean(tabStates[env].endpoint.trim());
-            return (
-              <button
-                key={env}
-                type="button"
-                role="tab"
-                aria-selected={isSelected}
-                onClick={() => {
-                  setEnvTab(env);
-                  setBrowserOpen(false);
-                }}
-                className="tab-item whitespace-nowrap"
-              >
-                <span className="uppercase">{env}</span>
-                {ENV_LABELS[env].toUpperCase() !== env.toUpperCase() && (
-                  <span className="text-xs font-normal text-bea-text-secondary">
-                    ({ENV_LABELS[env]})
-                  </span>
-                )}
-                {hasRepo && (
-                  <span
-                    title={
-                      hasEndpoint
-                        ? "Repo path & endpoint configured"
-                        : "Repo path configured (no endpoint)"
-                    }
-                    className={`size-2 shrink-0 rounded-full ${
-                      hasEndpoint ? "bg-bea-emerald" : "bg-solar-orange"
-                    }`}
-                  />
-                )}
-              </button>
-            );
-          })}
-        </div>
-
-        <div className="space-y-3.5 p-4" role="tabpanel">
-          {/* Repo Path Input + On-Demand FolderBrowser Toggle */}
-          <div>
-            <div className="mb-1 flex items-center justify-between gap-2">
-              <label className="text-xs font-semibold text-bea-text-strong">
-                {envTab.toUpperCase()} Repository Path
-              </label>
-              <span
-                className={`inline-flex items-center gap-1.5 text-xs font-medium ${
-                  currentTab.repoPath.trim()
-                    ? "text-bea-teal"
-                    : "text-bea-text-secondary"
-                }`}
-              >
-                <span
-                  className={`size-1.5 rounded-full ${
-                    currentTab.repoPath.trim()
-                      ? "bg-bea-emerald"
-                      : "bg-bea-border-strong"
-                  }`}
-                />
-                <span>
-                  {currentTab.repoPath.trim() ? "Configured" : "Not set"}
-                </span>
-              </span>
-            </div>
-            <div className="flex items-center gap-2">
-              <input
-                type="text"
-                value={currentTab.repoPath}
-                onChange={(e) =>
-                  setTabStates((prev) => ({
-                    ...prev,
-                    [envTab]: { ...prev[envTab], repoPath: e.target.value },
-                  }))
-                }
-                placeholder={`/path/to/${envTab}/service`}
-                className="input input-sm min-w-0 flex-1 font-mono"
-              />
-              {currentTab.repoPath.trim() && (
-                <button
-                  type="button"
-                  onClick={() =>
-                    setTabStates((prev) => ({
-                      ...prev,
-                      [envTab]: { ...prev[envTab], repoPath: "" },
-                    }))
-                  }
-                  title={`Clear ${envTab.toUpperCase()} repo path`}
-                  aria-label={`Clear ${envTab.toUpperCase()} repo path`}
-                  className="btn btn-sm btn-icon btn-ghost"
-                >
-                  <X className="size-3.5 shrink-0" aria-hidden="true" />
-                </button>
-              )}
-              <button
-                type="button"
-                onClick={handleOpenBrowserForCurrentTab}
-                title={browserOpen ? "Hide folder browser" : "Browse folders"}
-                aria-label={
-                  browserOpen ? "Hide folder browser" : "Browse folders"
-                }
-                className={`btn btn-sm btn-icon shrink-0 ${
-                  browserOpen ? "btn-primary" : "btn-secondary"
-                }`}
-              >
-                <FolderOpen className="size-3.5 shrink-0" aria-hidden="true" />
-              </button>
-            </div>
+      {error && (
+        <div className="border-b border-bea-border px-5 py-3">
+          <div className="alert alert-danger items-start gap-3 py-2 text-xs">
+            <AlertTriangle className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
+            <span className="min-w-0 flex-1">{error}</span>
+            <button
+              type="button"
+              onClick={() => setError(null)}
+              aria-label="Dismiss error"
+              title="Dismiss error"
+              className="btn btn-sm btn-icon btn-ghost shrink-0"
+            >
+              <X className="size-3.5 shrink-0" aria-hidden="true" />
+            </button>
           </div>
+        </div>
+      )}
 
-          {browserOpen && (
-            <div className="rounded-lg border border-bea-border bg-bea-surface-subtle p-2.5">
-              <FolderBrowser
-                apiBase={API_ROOT}
-                browsePath={browseTargetPath}
-                browseTrigger={browseTrigger}
-                selectedPath={currentTab.repoPath}
-                highlightTone={
-                  envTab === "uat" || envTab === "prod" ? "teal" : "brand"
-                }
-                renderFolderBadges={renderFolderBadges}
-                useCurrentFolderLabel={`Use Current Folder (${envTab.toUpperCase()})`}
-                onSelectPath={handleSelectFolder}
-                maxHeightClass="max-h-48"
-              />
+      {/* Mobile Tabs */}
+      <div className="flex gap-1 border-b border-bea-border bg-bea-surface-subtle/60 px-4 py-2 sm:hidden">
+        {sectionTabs.map((tab) => (
+          <button
+            key={tab.id}
+            type="button"
+            onClick={() => setSectionTab(tab.id)}
+            className={`inline-flex flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-semibold transition ${
+              sectionTab === tab.id
+                ? "bg-bea-card text-bea-text-strong shadow-2xs ring-1 ring-bea-border"
+                : "text-bea-text-secondary hover:text-bea-text-strong"
+            }`}
+          >
+            {tab.icon}
+            <span className="truncate">{tab.label}</span>
+          </button>
+        ))}
+      </div>
+
+      {/* Body: Left Sidebar + Right Content */}
+      <div className="flex min-h-0 flex-1 overflow-hidden">
+        {/* Desktop Left Nav */}
+        <nav
+          aria-label="Project settings sections"
+          className="hidden w-52 shrink-0 flex-col gap-1 border-r border-bea-border bg-bea-surface-subtle/50 p-3 sm:flex"
+        >
+          {sectionTabs.map((tab) => (
+            <button
+              key={tab.id}
+              type="button"
+              onClick={() => setSectionTab(tab.id)}
+              className={`flex w-full cursor-pointer items-center gap-2.5 rounded-xl px-3 py-2 text-left text-sm font-medium transition ${
+                sectionTab === tab.id
+                  ? "bg-bea-card font-semibold text-bea-text-strong shadow-2xs ring-1 ring-bea-border"
+                  : "text-bea-text-secondary hover:bg-bea-card/60 hover:text-bea-text-strong"
+              }`}
+            >
+              {tab.icon}
+              <span className="flex-1 truncate">{tab.label}</span>
+              {tab.badge && (
+                <span className="font-mono text-[11px] font-semibold text-bea-text-secondary tabular-nums">
+                  {tab.badge}
+                </span>
+              )}
+            </button>
+          ))}
+        </nav>
+
+        {/* Right Content Panel */}
+        <div className="min-h-0 flex-1 overflow-y-auto p-5">
+          {sectionTab === "general" && (
+            <div className="space-y-5">
+              <section>
+                <h2 className="text-sm font-semibold text-bea-text-strong">
+                  Project Identity
+                </h2>
+                <p className="mt-0.5 text-xs text-bea-text-secondary">
+                  Name your project and pick which environment opens by default.
+                </p>
+
+                <div className="mt-3 space-y-3.5">
+                  <div>
+                    <label className="mb-1 block text-xs font-semibold text-bea-text-strong">
+                      Project Name *
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      value={name}
+                      onChange={(e) => setName(e.target.value)}
+                      placeholder="e.g. AskHR, AskLegal (auto-filled when selecting a folder)"
+                      className="input input-sm"
+                    />
+                  </div>
+
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                    <div>
+                      <label className="mb-1 block text-xs font-semibold text-bea-text-strong">
+                        Active Environment
+                      </label>
+                      <select
+                        value={
+                          configuredEnvs.length === 0 ||
+                          tabStates[defaultEnv].repoPath.trim()
+                            ? defaultEnv
+                            : configuredEnvs[0]
+                        }
+                        onChange={(e) =>
+                          setDefaultEnv(e.target.value as EnvName)
+                        }
+                        className="select select-sm font-semibold"
+                      >
+                        {ENV_ORDER.map((env) => (
+                          <option
+                            key={env}
+                            value={env}
+                            disabled={
+                              configuredEnvs.length > 0 &&
+                              !tabStates[env].repoPath.trim()
+                            }
+                          >
+                            {ENV_LABELS[env].toUpperCase() !== env.toUpperCase()
+                              ? `${env.toUpperCase()} (${ENV_LABELS[env]})`
+                              : env.toUpperCase()}
+                            {!tabStates[env].repoPath.trim() ? " — empty" : ""}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+
+                    <div>
+                      <label className="mb-1 block text-xs font-semibold text-bea-text-strong">
+                        Test Set Name
+                      </label>
+                      <input
+                        type="text"
+                        value={suiteName}
+                        onChange={(e) => setSuiteName(e.target.value)}
+                        placeholder="Default Test Set"
+                        className="input input-sm"
+                      />
+                    </div>
+                  </div>
+                </div>
+              </section>
             </div>
           )}
 
-          {/* Agent Endpoint (single human-readable field with auto-detection) */}
-          <AgentEndpointField
-            label={`${envTab.toUpperCase()} Agent Endpoint`}
-            value={currentTab.endpoint}
-            authOverride={currentTab.authOverride}
-            requestOverride={currentTab.requestOverride}
-            responseOverride={currentTab.responseOverride}
-            sourceTarget={currentTab.sourceTarget}
-            displayName={currentTab.displayName}
-            placeholder={
-              envTab === "dev"
-                ? "Cloud Run URL, Gemini Enterprise URL, Agent Engine ID, or localhost:8080/chat"
-                : `Paste ${envTab.toUpperCase()} Cloud Run URL, Gemini Enterprise URL, or Agent Engine ID`
-            }
-            onChangeValue={(nextValue) =>
-              setTabStates((prev) => {
-                const prevTab = prev[envTab];
-                const changed = nextValue.trim() !== prevTab.endpoint.trim();
-                return {
-                  ...prev,
-                  [envTab]: {
-                    ...prevTab,
-                    endpoint: nextValue,
-                    ...(changed
-                      ? {
-                          resolvedEndpoint: "",
-                          sourceTarget: "",
-                          displayName: "",
+          {sectionTab === "environments" && (
+            <div className="space-y-4">
+              <div>
+                <h2 className="text-sm font-semibold text-bea-text-strong">
+                  Environment Repositories &amp; Endpoints
+                </h2>
+                <p className="mt-0.5 text-xs text-bea-text-secondary">
+                  Configure at least one environment repository path and optional target agent endpoint.
+                </p>
+              </div>
+
+              <div className="overflow-hidden rounded-xl border border-bea-border bg-bea-card">
+                <div
+                  className="tabs-list overflow-x-auto bg-bea-surface-subtle px-3"
+                  role="tablist"
+                  aria-label="Environment Configuration Tabs"
+                >
+                  {ENV_ORDER.map((env) => {
+                    const isSelected = envTab === env;
+                    const hasRepo = Boolean(tabStates[env].repoPath.trim());
+                    const hasEndpoint = Boolean(tabStates[env].endpoint.trim());
+                    return (
+                      <button
+                        key={env}
+                        type="button"
+                        role="tab"
+                        aria-selected={isSelected}
+                        onClick={() => {
+                          setEnvTab(env);
+                          setBrowserOpen(false);
+                        }}
+                        className="tab-item whitespace-nowrap"
+                      >
+                        <span className="uppercase">{env}</span>
+                        {ENV_LABELS[env].toUpperCase() !== env.toUpperCase() && (
+                          <span className="text-xs font-normal text-bea-text-secondary">
+                            ({ENV_LABELS[env]})
+                          </span>
+                        )}
+                        {hasRepo && (
+                          <span
+                            title={
+                              hasEndpoint
+                                ? "Repo path & endpoint configured"
+                                : "Repo path configured (no endpoint)"
+                            }
+                            className={`size-2 shrink-0 rounded-full ${
+                              hasEndpoint ? "bg-bea-emerald" : "bg-solar-orange"
+                            }`}
+                          />
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <div className="space-y-4 p-4" role="tabpanel">
+                  {/* Repo Path Input + On-Demand FolderBrowser Toggle */}
+                  <div>
+                    <div className="mb-1 flex items-center justify-between gap-2">
+                      <label className="text-xs font-semibold text-bea-text-strong">
+                        {envTab.toUpperCase()} Repository Path
+                      </label>
+                      <span
+                        className={`inline-flex items-center gap-1.5 text-xs font-medium ${
+                          currentTab.repoPath.trim()
+                            ? "text-bea-teal"
+                            : "text-bea-text-secondary"
+                        }`}
+                      >
+                        <span
+                          className={`size-1.5 rounded-full ${
+                            currentTab.repoPath.trim()
+                              ? "bg-bea-emerald"
+                              : "bg-bea-border-strong"
+                          }`}
+                        />
+                        <span>
+                          {currentTab.repoPath.trim()
+                            ? "Configured"
+                            : "Not set"}
+                        </span>
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="text"
+                        value={currentTab.repoPath}
+                        onChange={(e) =>
+                          setTabStates((prev) => ({
+                            ...prev,
+                            [envTab]: {
+                              ...prev[envTab],
+                              repoPath: e.target.value,
+                            },
+                          }))
                         }
-                      : {}),
-                  },
-                };
-              })
-            }
-            onChangeOverrides={(next) =>
-              setTabStates((prev) => ({
-                ...prev,
-                [envTab]: {
-                  ...prev[envTab],
-                  authOverride: next.authOverride,
-                  requestOverride: next.requestOverride,
-                  responseOverride: next.responseOverride,
-                },
-              }))
-            }
-            onResolvedRemote={(resolved) =>
-              setTabStates((prev) => ({
-                ...prev,
-                [envTab]: {
-                  ...prev[envTab],
-                  resolvedEndpoint: resolved.normalized_endpoint,
-                  sourceTarget:
-                    resolved.raw_target &&
-                    resolved.raw_target.trim() !==
-                      resolved.normalized_endpoint.trim()
-                      ? resolved.raw_target
-                      : "",
-                  displayName: resolved.display_name || "",
-                },
-              }))
-            }
-          />
+                        placeholder={`/path/to/${envTab}/service`}
+                        className="input input-sm min-w-0 flex-1 font-mono"
+                      />
+                      {currentTab.repoPath.trim() && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setTabStates((prev) => ({
+                              ...prev,
+                              [envTab]: { ...prev[envTab], repoPath: "" },
+                            }))
+                          }
+                          title={`Clear ${envTab.toUpperCase()} repo path`}
+                          aria-label={`Clear ${envTab.toUpperCase()} repo path`}
+                          className="btn btn-sm btn-icon btn-ghost"
+                        >
+                          <X className="size-3.5 shrink-0" aria-hidden="true" />
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={handleOpenBrowserForCurrentTab}
+                        title={
+                          browserOpen ? "Hide folder browser" : "Browse folders"
+                        }
+                        aria-label={
+                          browserOpen ? "Hide folder browser" : "Browse folders"
+                        }
+                        className={`btn btn-sm btn-icon shrink-0 ${
+                          browserOpen ? "btn-primary" : "btn-secondary"
+                        }`}
+                      >
+                        <FolderOpen
+                          className="size-3.5 shrink-0"
+                          aria-hidden="true"
+                        />
+                      </button>
+                    </div>
+                  </div>
+
+                  {browserOpen && (
+                    <div className="rounded-lg border border-bea-border bg-bea-surface-subtle p-2.5">
+                      <FolderBrowser
+                        apiBase={API_ROOT}
+                        browsePath={browseTargetPath}
+                        browseTrigger={browseTrigger}
+                        selectedPath={currentTab.repoPath}
+                        highlightTone={
+                          envTab === "uat" || envTab === "prod"
+                            ? "teal"
+                            : "brand"
+                        }
+                        renderFolderBadges={renderFolderBadges}
+                        useCurrentFolderLabel={`Use Current Folder (${envTab.toUpperCase()})`}
+                        onSelectPath={handleSelectFolder}
+                        maxHeightClass="max-h-48"
+                      />
+                    </div>
+                  )}
+
+                  {/* Agent Endpoint (single human-readable field with auto-detection) */}
+                  <AgentEndpointField
+                    label={`${envTab.toUpperCase()} Agent Endpoint`}
+                    value={currentTab.endpoint}
+                    authOverride={currentTab.authOverride}
+                    requestOverride={currentTab.requestOverride}
+                    responseOverride={currentTab.responseOverride}
+                    sourceTarget={currentTab.sourceTarget}
+                    displayName={currentTab.displayName}
+                    placeholder={
+                      envTab === "dev"
+                        ? "Cloud Run URL, Gemini Enterprise URL, Agent Engine ID, or localhost:8080/chat"
+                        : `Paste ${envTab.toUpperCase()} Cloud Run URL, Gemini Enterprise URL, or Agent Engine ID`
+                    }
+                    onChangeValue={(nextValue) =>
+                      setTabStates((prev) => {
+                        const prevTab = prev[envTab];
+                        const changed =
+                          nextValue.trim() !== prevTab.endpoint.trim();
+                        return {
+                          ...prev,
+                          [envTab]: {
+                            ...prevTab,
+                            endpoint: nextValue,
+                            ...(changed
+                              ? {
+                                  resolvedEndpoint: "",
+                                  sourceTarget: "",
+                                  displayName: "",
+                                }
+                              : {}),
+                          },
+                        };
+                      })
+                    }
+                    onChangeOverrides={(next) =>
+                      setTabStates((prev) => ({
+                        ...prev,
+                        [envTab]: {
+                          ...prev[envTab],
+                          authOverride: next.authOverride,
+                          requestOverride: next.requestOverride,
+                          responseOverride: next.responseOverride,
+                        },
+                      }))
+                    }
+                    onResolvedRemote={(resolved) =>
+                      setTabStates((prev) => ({
+                        ...prev,
+                        [envTab]: {
+                          ...prev[envTab],
+                          resolvedEndpoint: resolved.normalized_endpoint,
+                          sourceTarget:
+                            resolved.raw_target &&
+                            resolved.raw_target.trim() !==
+                              resolved.normalized_endpoint.trim()
+                              ? resolved.raw_target
+                              : "",
+                          displayName: resolved.display_name || "",
+                        },
+                      }))
+                    }
+                  />
+                </div>
+              </div>
+            </div>
+          )}
+
+          {sectionTab === "judge" && (
+            <div className="space-y-5">
+              <section>
+                <h2 className="text-sm font-semibold text-bea-text-strong">
+                  AI Judge Defaults
+                </h2>
+                <p className="mt-0.5 text-xs text-bea-text-secondary">
+                  Model and Vertex AI location used by LLM-as-a-Judge evaluations.
+                </p>
+
+                <div className="mt-3 space-y-3.5">
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                    <div>
+                      <label className="mb-1 block text-xs font-semibold text-bea-text-strong">
+                        Judge Model
+                      </label>
+                      <select
+                        value={judgeModel}
+                        onChange={(e) => setJudgeModel(e.target.value)}
+                        className="select select-sm font-mono"
+                      >
+                        {judgeModelOptions.map((m) => (
+                          <option key={m.id} value={m.id}>
+                            {m.label}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-xs font-semibold text-bea-text-strong">
+                        Judge Location
+                      </label>
+                      <input
+                        type="text"
+                        value={judgeLocation}
+                        onChange={(e) => setJudgeLocation(e.target.value)}
+                        className="input input-sm font-mono"
+                      />
+                    </div>
+                  </div>
+
+                  <div>
+                    <label className="mb-1 block text-xs font-semibold text-bea-text-strong">
+                      Vertex Judge Project ID
+                    </label>
+                    <input
+                      type="text"
+                      value={judgeProjectId}
+                      onChange={(e) => setJudgeProjectId(e.target.value)}
+                      placeholder="Optional (defaults to active gcloud / GOOGLE_CLOUD_PROJECT)"
+                      className="input input-sm font-mono"
+                    />
+                  </div>
+                </div>
+              </section>
+
+              <section className="border-t border-bea-border pt-4">
+                <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h2 className="text-sm font-semibold text-bea-text-strong">
+                      Grading Rules (Markdown)
+                    </h2>
+                    <p className="mt-0.5 text-xs text-bea-text-secondary">
+                      Domain-specific evaluation criteria for LLM-as-a-Judge.
+                    </p>
+                  </div>
+                </div>
+
+                <textarea
+                  rows={5}
+                  value={rubricMd}
+                  onChange={(e) => setRubricMd(e.target.value)}
+                  placeholder="Domain-specific evaluation criteria for LLM-as-a-Judge..."
+                  className="textarea font-mono text-xs"
+                />
+
+                <label className="mt-3 flex cursor-pointer items-center gap-2 text-xs font-medium text-bea-text-primary">
+                  <input
+                    type="checkbox"
+                    checked={applyToAllEnvs}
+                    onChange={(e) => setApplyToAllEnvs(e.target.checked)}
+                    className="checkbox"
+                  />
+                  <span>
+                    Sync judge &amp; rubric across configured environments
+                  </span>
+                </label>
+              </section>
+            </div>
+          )}
         </div>
       </div>
 
       {/* Footer */}
-      <div className="flex flex-wrap items-center justify-between gap-2 border-t border-bea-border pt-3">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-t border-bea-border px-5 py-3.5">
         <div>
           {mode === "edit" &&
             project &&

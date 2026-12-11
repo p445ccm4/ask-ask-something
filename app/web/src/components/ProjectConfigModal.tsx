@@ -45,7 +45,15 @@ export function ProjectConfigModal({
   if (!open) return null;
 
   return (
-    <div onClick={onClose} className="modal-backdrop">
+    <div
+      role="presentation"
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget) {
+          onClose();
+        }
+      }}
+      className="modal-backdrop"
+    >
       <ProjectConfigForm
         variant="modal"
         active={open}
