@@ -31,6 +31,7 @@ import { HeaderBar } from "@/components/HeaderBar";
 import type { ProjectConfigSavePayload } from "@/components/ProjectConfigForm";
 import { useProjects } from "@/components/ProjectsProvider";
 import { apiUrl } from "@/lib/basePath";
+import { streamEvalJobWithReconnect } from "@/lib/evalJobStream";
 import { createEvalRunStore } from "@/lib/evalRunStore";
 import {
   EVAL_MENTION_PREFIXES,
@@ -65,7 +66,6 @@ import {
 import type {
   EnvName,
   EvalCaseSummary,
-  EvalJobSseEvent,
   EvalOverview,
   ProjectSummary,
   WorkspaceGitInfo,
@@ -399,8 +399,13 @@ export function ProjectWorkbenchView({
   }, [activeProject?.name]);
 
   const loadOverview = useCallback(
-    async (projId: string, env: EnvName, suiteId?: string, jobId?: string) => {
-      if (!projId) return;
+    async (
+      projId: string,
+      env: EnvName,
+      suiteId?: string,
+      jobId?: string
+    ): Promise<EvalOverview | null> => {
+      if (!projId) return null;
       try {
         const params = new URLSearchParams({ env });
         if (suiteId && suiteId.trim()) params.set("suite_id", suiteId.trim());
@@ -424,10 +429,12 @@ export function ProjectWorkbenchView({
             evalRunStore.seedFromMeta(matchedActiveJob);
           }
           setOverviewVersion((v) => v + 1);
+          return data;
         }
       } catch {
         // ignore transient overview fetch errors
       }
+      return null;
     },
     [evalRunStore]
   );
@@ -673,6 +680,11 @@ export function ProjectWorkbenchView({
     }
   };
 
+  const wbNotifyRef = useRef(wb.notify);
+  wbNotifyRef.current = wb.notify;
+  const activeProjectNameRef = useRef(activeProject?.name || "");
+  activeProjectNameRef.current = activeProject?.name || "";
+
   const attachToJobStream = useCallback(
     async (
       jobId: string,
@@ -691,57 +703,60 @@ export function ProjectWorkbenchView({
       setActiveJobId(jobId);
       setEvalRunning(true);
       try {
-        const streamRes = await fetch(
-          apiUrl(`/api/eval/jobs/${encodeURIComponent(jobId)}/stream`),
-          { signal: controller.signal }
-        );
-        if (!streamRes.body) return;
-        const reader = streamRes.body.getReader();
-        const decoder = new TextDecoder();
-        let buffer = "";
-
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          buffer += decoder.decode(value, { stream: true });
-          const frames = buffer.split("\n\n");
-          buffer = frames.pop() || "";
-
-          for (const frame of frames) {
-            const line = frame.trim();
-            if (!line.startsWith("data:")) continue;
-            try {
-              const ev = JSON.parse(line.slice(5).trim()) as EvalJobSseEvent;
-              evalRunStore.applyEvent(ev);
-              if (ev.type === "done") {
-                wb.notify({
-                  title:
-                    ev.exit_code === 0 ? "Test run passed" : "Test run finished",
-                  body: `${activeProject?.name || projId} (${env.toUpperCase()}) · ${ev.status} (exit=${ev.exit_code})`,
-                  tag: `eval:${projId}:${env}`,
-                });
-                const currentSelectedJob = selectedJobIdRef.current;
-                // Scenario B: stay on ?job=<jobId> when finished so the user inspects that run's results.
-                await loadOverview(
-                  projId,
-                  env,
-                  chosenSuiteId,
-                  currentSelectedJob || ""
+        await streamEvalJobWithReconnect({
+          url: apiUrl(`/api/eval/jobs/${encodeURIComponent(jobId)}/stream`),
+          signal: controller.signal,
+          onEvent: (ev) => {
+            evalRunStore.applyEvent(ev);
+          },
+          onDone: async (ev) => {
+            wbNotifyRef.current({
+              title:
+                ev.exit_code === 0 ? "Test run passed" : "Test run finished",
+              body: `${activeProjectNameRef.current || projId} (${env.toUpperCase()}) · ${ev.status} (exit=${ev.exit_code})`,
+              tag: `eval:${projId}:${env}`,
+            });
+            const currentSelectedJob = selectedJobIdRef.current;
+            // Scenario B: stay on ?job=<jobId> when finished so the user inspects that run's results.
+            await loadOverview(
+              projId,
+              env,
+              chosenSuiteId,
+              currentSelectedJob || ""
+            );
+            await reloadProjects();
+          },
+          onFlush: () => {
+            evalRunStore.flush();
+          },
+          onReconnectExhausted: async () => {
+            const currentSelectedJob = selectedJobIdRef.current;
+            const latestOverview = await loadOverview(
+              projId,
+              env,
+              chosenSuiteId,
+              currentSelectedJob || ""
+            );
+            await reloadProjects();
+            if (latestOverview && evalRunStore.getSnapshot().jobId === jobId) {
+              const stillRunning = (latestOverview.active_jobs || []).some(
+                (j) => j.job_id === jobId && j.status === "running"
+              );
+              if (!stillRunning) {
+                const matchedRun = (latestOverview.runs || []).find(
+                  (r) => r.job_id === jobId
                 );
-                await reloadProjects();
+                evalRunStore.applyEvent({
+                  type: "done",
+                  status: matchedRun?.status || "completed",
+                  exit_code: matchedRun?.exit_code ?? 0,
+                  suite_id: chosenSuiteId,
+                  summary: latestOverview.summary,
+                });
               }
-            } catch {
-              // ignore malformed frame
             }
-          }
-        }
-      } catch (err) {
-        if (
-          controller.signal.aborted ||
-          (err instanceof DOMException && err.name === "AbortError")
-        ) {
-          return;
-        }
+          },
+        });
       } finally {
         evalRunStore.flush();
         if (streamAbortRef.current === controller) {
@@ -754,13 +769,7 @@ export function ProjectWorkbenchView({
         }
       }
     },
-    [
-      activeProject?.name,
-      evalRunStore,
-      loadOverview,
-      reloadProjects,
-      wb,
-    ]
+    [evalRunStore, loadOverview, reloadProjects]
   );
 
   // URL-driven SSE attach & cleanup: join live stream only when ?job=<id> matches a running job in overview.active_jobs

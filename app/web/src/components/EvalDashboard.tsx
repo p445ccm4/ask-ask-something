@@ -119,6 +119,8 @@ import {
   turnsToChatMessages,
 } from "@/lib/evalTranscriptAdapter";
 import {
+  applySelectedCaseFallbackProgress,
+  deriveLiveProgressFromDetail,
   formatCaseProgressBadge,
   getLiveCaseActivityInfo,
   getLiveSummaryOrFallback,
@@ -1501,10 +1503,70 @@ export function EvalDashboard({
     (turnFilter !== "ALL" ? 1 : 0) +
     (sortBy !== "ORDER" ? 1 : 0);
 
-  const displayCases = useMemo(
-    () => mergeLiveCases(cases, liveSnapshot, isViewingLiveRun),
-    [cases, liveSnapshot, isViewingLiveRun]
+  const rawDisplayCaseDetail = useMemo(
+    () =>
+      selectedCaseId && caseDetail?.id === selectedCaseId ? caseDetail : null,
+    [selectedCaseId, caseDetail]
   );
+
+  const displayCaseDetail = useMemo(
+    () => mergeLiveCaseDetail(rawDisplayCaseDetail, liveSnapshot, isViewingLiveRun),
+    [rawDisplayCaseDetail, liveSnapshot, isViewingLiveRun]
+  );
+
+  const activeIterations = useMemo(
+    () => displayCaseDetail?.iterations ?? [],
+    [displayCaseDetail]
+  );
+
+  const activeIteration = useMemo(() => {
+    if (activeIterations.length === 0) return null;
+    if (selectedIterRun !== null) {
+      const found = activeIterations.find(
+        (it) => it.run_index === selectedIterRun
+      );
+      if (found) return found;
+    }
+    return activeIterations[0];
+  }, [activeIterations, selectedIterRun]);
+
+  const visibleTurns = useMemo(
+    () => activeIteration?.turns ?? displayCaseDetail?.turns ?? [],
+    [activeIteration, displayCaseDetail]
+  );
+
+  const selectedCaseFallbackProgress = useMemo(
+    () =>
+      isViewingLiveRun
+        ? deriveLiveProgressFromDetail(
+            displayCaseDetail,
+            selectedIterRun,
+            liveSnapshot.status,
+            summary?.total_cases || liveSnapshot.totalCases || cases.length,
+            liveSnapshot.runsRequested || 1
+          )
+        : null,
+    [
+      isViewingLiveRun,
+      displayCaseDetail,
+      selectedIterRun,
+      liveSnapshot.status,
+      liveSnapshot.totalCases,
+      liveSnapshot.runsRequested,
+      summary?.total_cases,
+      cases.length,
+    ]
+  );
+
+  const displayCases = useMemo(() => {
+    const merged = mergeLiveCases(cases, liveSnapshot, isViewingLiveRun);
+    return applySelectedCaseFallbackProgress(
+      merged,
+      selectedCaseId,
+      selectedCaseFallbackProgress,
+      isViewingLiveRun
+    );
+  }, [cases, liveSnapshot, isViewingLiveRun, selectedCaseId, selectedCaseFallbackProgress]);
 
   const visibleCaseIds = useMemo(
     () => displayCases.map((c) => c.id),
@@ -1723,39 +1785,12 @@ export function EvalDashboard({
     return null;
   }, [selectedCaseId, displayCases, isViewingLiveRun, selectedJobId, overview?.cases]);
 
-  const rawDisplayCaseDetail = useMemo(
-    () =>
-      selectedCaseId && caseDetail?.id === selectedCaseId ? caseDetail : null,
-    [selectedCaseId, caseDetail]
-  );
-
-  const displayCaseDetail = useMemo(
-    () => mergeLiveCaseDetail(rawDisplayCaseDetail, liveSnapshot, isViewingLiveRun),
-    [rawDisplayCaseDetail, liveSnapshot, isViewingLiveRun]
-  );
+  const effectiveActiveCaseProgress =
+    isViewingLiveRun
+      ? activeCaseSummary?.liveProgress ?? selectedCaseFallbackProgress ?? null
+      : null;
 
   const isCaseHeroActive = Boolean(selectedCaseId) && !activeDraft;
-
-  const activeIterations = useMemo(
-    () => displayCaseDetail?.iterations ?? [],
-    [displayCaseDetail]
-  );
-
-  const activeIteration = useMemo(() => {
-    if (activeIterations.length === 0) return null;
-    if (selectedIterRun !== null) {
-      const found = activeIterations.find(
-        (it) => it.run_index === selectedIterRun
-      );
-      if (found) return found;
-    }
-    return activeIterations[0];
-  }, [activeIterations, selectedIterRun]);
-
-  const visibleTurns = useMemo(
-    () => activeIteration?.turns ?? displayCaseDetail?.turns ?? [],
-    [activeIteration, displayCaseDetail]
-  );
 
   // Fork current saved/snapshot case into Playground Draft on the same page
   const handleOpenCaseInPlayground = useCallback(() => {
@@ -4465,16 +4500,14 @@ export function EvalDashboard({
                         <span>Archived</span>
                       </span>
                     )}
-                    {isViewingLiveRun && activeCaseSummary?.liveProgress && (
+                    {isViewingLiveRun && effectiveActiveCaseProgress && (
                       <span className="inline-flex items-center gap-1.5 font-mono text-[11px] leading-none font-semibold text-solar-orange">
                         <Loader2
                           aria-hidden="true"
                           className="size-3.5 shrink-0 animate-spin motion-reduce:animate-none"
                         />
                         <span>
-                          {formatCaseProgressBadge(
-                            activeCaseSummary.liveProgress
-                          )}
+                          {formatCaseProgressBadge(effectiveActiveCaseProgress)}
                         </span>
                       </span>
                     )}
@@ -5897,7 +5930,12 @@ export function EvalDashboard({
                         (c.status || "PENDING").toUpperCase() === "PENDING" &&
                         liveSnapshot.status === "running";
                       const activity = liveProg
-                        ? getLiveCaseActivityInfo(liveSnapshot, c.id, liveProg)
+                        ? getLiveCaseActivityInfo(
+                            liveSnapshot,
+                            c.id,
+                            liveProg,
+                            isSelected ? visibleTurns : undefined
+                          )
                         : null;
                       const isRecentlyCompleted =
                         isViewingLiveRun &&
@@ -6653,20 +6691,19 @@ export function EvalDashboard({
                   );
                 })()}
 
-              {isViewingLiveRun && activeCaseSummary?.liveProgress ? (
+              {isViewingLiveRun && effectiveActiveCaseProgress ? (
                 <LiveCaseStageStepper
-                  progress={activeCaseSummary.liveProgress}
+                  progress={effectiveActiveCaseProgress}
                   turns={visibleTurns}
                   totalTurns={
-                    activeCaseSummary.liveProgress.total_turns || caseTurnCount
+                    effectiveActiveCaseProgress.total_turns || caseTurnCount
                   }
                   sidebarCollapsed={sidebarCollapsed}
                 />
               ) : isViewingLiveRun &&
                 liveSnapshot.status === "running" &&
-                !activeCaseSummary?.liveProgress &&
-                (activeCaseSummary?.status || "PENDING").toUpperCase() ===
-                  "PENDING" ? (
+                !effectiveActiveCaseProgress &&
+                caseStatus === "PENDING" ? (
                 <div
                   role="status"
                   aria-live="polite"

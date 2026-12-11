@@ -611,6 +611,12 @@ class EvalService:
         cfg = self._effective_suite_config(proj.id, target_env, suite)
         has_template = (self._templates_dir / f"{suite['id']}.xlsx").is_file()
         active_jobs = self._active_jobs_for_suite(suite["id"])
+        live_job = self._jobs.get(selected_job) if selected_job else None
+        overview_cases = (
+            self._overlay_live_case_summaries(cases_page["cases"], live_job)
+            if live_job is not None and live_job.suite_id == suite["id"] and live_job.status == "running"
+            else cases_page["cases"]
+        )
 
         return {
             "project_id": proj.id,
@@ -644,7 +650,7 @@ class EvalService:
             "rubric_preview": suite.get("rubric_md") or "",
             "questions_count": summary_raw["total_cases"],
             "summary": summary_raw,
-            "cases": cases_page["cases"],
+            "cases": overview_cases,
             "cases_total": cases_page["total"],
             "cases_has_more": cases_page["has_more"],
             "runs": runs,
@@ -672,6 +678,7 @@ class EvalService:
         suite = self._resolve_suite(proj, target_env, suite_id=suite_id)
         if not suite:
             return {"cases": [], "total": 0, "limit": limit, "offset": offset, "has_more": False}
+        clean_job_id = job_id.strip() if job_id and job_id.strip() else None
         res = self._db.query_cases(
             suite["id"],
             status=status,
@@ -682,10 +689,62 @@ class EvalService:
             limit=limit,
             offset=offset,
             include_details=include_details,
-            job_id=job_id.strip() if job_id and job_id.strip() else None,
+            job_id=clean_job_id,
         )
+        live_job = self._jobs.get(clean_job_id) if clean_job_id else None
+        if live_job is not None and live_job.suite_id == suite["id"] and live_job.status == "running":
+            res["cases"] = self._overlay_live_case_summaries(res["cases"], live_job)
         res["suite_id"] = suite["id"]
         return res
+
+    @staticmethod
+    def _stage_priority(stage: str | None) -> int:
+        s = str(stage or "").lower()
+        if s == "running_turn":
+            return 4
+        if s == "inspecting_artifacts":
+            return 3
+        if s == "judging":
+            return 2
+        if s in ("creating_session", "started"):
+            return 1
+        return 0
+
+    @classmethod
+    def _overlay_live_case_summaries(
+        cls,
+        cases: list[dict[str, Any]],
+        job: EvalJob,
+    ) -> list[dict[str, Any]]:
+        if not job.active_cases or not cases:
+            return cases
+        by_case_lower: dict[str, dict[str, Any]] = {}
+        for prog in list(job.active_cases.values()):
+            cid_lower = str(prog.get("case_id") or "").lower()
+            if not cid_lower:
+                continue
+            existing = by_case_lower.get(cid_lower)
+            if existing is None:
+                by_case_lower[cid_lower] = dict(prog)
+                continue
+            next_pri = cls._stage_priority(prog.get("stage"))
+            cur_pri = cls._stage_priority(existing.get("stage"))
+            if next_pri > cur_pri or (
+                next_pri == cur_pri
+                and int(prog.get("run_index") or 1) < int(existing.get("run_index") or 1)
+            ):
+                by_case_lower[cid_lower] = dict(prog)
+        if not by_case_lower:
+            return cases
+        out: list[dict[str, Any]] = []
+        for item in cases:
+            cid_lower = str(item.get("id") or "").lower()
+            prog = by_case_lower.get(cid_lower)
+            if prog is not None:
+                out.append({**item, "live_progress": dict(prog)})
+            else:
+                out.append(item)
+        return out
 
     @staticmethod
     def _overlay_live_case_detail(detail: dict[str, Any], job: EvalJob) -> dict[str, Any]:
@@ -802,6 +861,7 @@ class EvalService:
                 "live_stage": active_info.get("stage") if active_info else None,
                 "current_turn": active_info.get("current_turn") if active_info else None,
                 "total_turns": active_info.get("total_turns") if active_info else len(merged_turns),
+                "started_at": active_info.get("started_at") if active_info else (existing.get("started_at") if existing else None),
             }
 
         sorted_iters = [iter_by_run[k] for k in sorted(iter_by_run.keys())]
@@ -1877,8 +1937,13 @@ class EvalService:
         def _on_progress(ev: dict[str, Any]) -> None:
             cid = str(ev.get("case_id") or "")
             r_idx = int(ev.get("run_index") or 1)
-            job.active_cases[(cid, r_idx)] = dict(ev)
-            job.publish({"type": "case_progress", **ev})
+            prev = job.active_cases.get((cid, r_idx)) or {}
+            next_ev = dict(ev)
+            if next_ev.get("started_at") is None:
+                prev_started = prev.get("started_at")
+                next_ev["started_at"] = prev_started if prev_started is not None else time.time()
+            job.active_cases[(cid, r_idx)] = next_ev
+            job.publish({"type": "case_progress", **next_ev})
 
         def _on_turn_event(ev: dict[str, Any]) -> None:
             ev_type = str(ev.get("type") or "")

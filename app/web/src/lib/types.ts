@@ -384,6 +384,7 @@ export interface EvalCaseSummary {
   mean_score?: number | null;
   stddev_score?: number;
   is_flaky?: boolean;
+  live_progress?: EvalCaseProgress | null;
 }
 
 export interface EvalCaseIteration {
@@ -397,6 +398,7 @@ export interface EvalCaseIteration {
   live_stage?: string | null;
   current_turn?: number | null;
   total_turns?: number | null;
+  started_at?: number | null;
 }
 
 export interface EvalCaseDetail {
