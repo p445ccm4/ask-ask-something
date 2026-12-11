@@ -3,6 +3,8 @@ import test from "node:test";
 import { createEvalRunStore } from "./evalRunStore.ts";
 import {
   formatCaseProgressBadge,
+  getLiveCaseActivityInfo,
+  getLiveCaseProgressPct,
   getLiveSummaryOrFallback,
   mergeLiveCaseDetail,
   mergeLiveCases,
@@ -16,11 +18,37 @@ test("formatCaseProgressBadge formats single-run and multi-run badges", () => {
       total_runs: 1,
       case_index: 1,
       total_cases: 5,
+      stage: "creating_session",
+      current_turn: 0,
+      total_turns: 4,
+    }),
+    "Setup"
+  );
+  assert.equal(
+    formatCaseProgressBadge({
+      case_id: "TC_1",
+      run_index: 1,
+      total_runs: 1,
+      case_index: 1,
+      total_cases: 5,
       stage: "running_turn",
       current_turn: 2,
       total_turns: 4,
     }),
     "T2/4"
+  );
+  assert.equal(
+    formatCaseProgressBadge({
+      case_id: "TC_1",
+      run_index: 1,
+      total_runs: 1,
+      case_index: 1,
+      total_cases: 5,
+      stage: "inspecting_artifacts",
+      current_turn: 4,
+      total_turns: 4,
+    }),
+    "Inspect"
   );
   assert.equal(
     formatCaseProgressBadge({
@@ -215,3 +243,184 @@ test("mergeLiveCaseDetail synthesizes dynamic multi-run iterations and streaming
   assert.equal(zeroSummary?.pass_count, 0);
   store.dispose();
 });
+
+test("getLiveCaseActivityInfo and mergeLiveCaseDetail track tool calls, snippets, and per-turn reviewing state", () => {
+  const store = createEvalRunStore({ flushMs: 0 });
+  store.setStarting({
+    jobId: "eval_act",
+    suiteId: "suite_1",
+    runsRequested: 1,
+    totalCases: 1,
+  });
+  store.applyEvent({
+    type: "case_progress",
+    case_id: "TC_ACT",
+    run_index: 1,
+    total_runs: 1,
+    case_index: 1,
+    total_cases: 1,
+    stage: "started",
+    current_turn: 0,
+    total_turns: 2,
+    started_at: 1200,
+  });
+  store.applyEvent({
+    type: "case_progress",
+    case_id: "TC_ACT",
+    run_index: 1,
+    total_runs: 1,
+    case_index: 1,
+    total_cases: 1,
+    stage: "running_turn",
+    current_turn: 1,
+    total_turns: 2,
+  });
+  store.applyEvent({
+    type: "turn_started",
+    case_id: "TC_ACT",
+    run_index: 1,
+    turn: 1,
+    total_turns: 2,
+    question: "Generate deck",
+  });
+  store.applyEvent({
+    type: "turn_tool_event",
+    case_id: "TC_ACT",
+    run_index: 1,
+    turn: 1,
+    event: { type: "tool_call", name: "export_pptx", status: "running" },
+  });
+
+  const prog1 = store.getSnapshot().caseProgressByCase["TC_ACT"];
+  assert.equal(getLiveCaseProgressPct(prog1), 47);
+  const act1 = getLiveCaseActivityInfo(store.getSnapshot(), "TC_ACT", prog1);
+  assert.equal(act1.subtitle, "Running tool: export_pptx");
+  assert.equal(act1.startedAt, 1200);
+
+  // Turn 1 finishes & starts background review while Turn 2 streams text
+  store.applyEvent({
+    type: "turn_completed",
+    case_id: "TC_ACT",
+    run_index: 1,
+    turn: 1,
+    text: "Draft outline ready.",
+    sources: [],
+    tool_events: [],
+    eval_review: { status: "PENDING_REVIEW", score: 0, notes: "" },
+    reviewing: true,
+  });
+  store.applyEvent({
+    type: "case_progress",
+    case_id: "TC_ACT",
+    run_index: 1,
+    total_runs: 1,
+    case_index: 1,
+    total_cases: 1,
+    stage: "running_turn",
+    current_turn: 2,
+    total_turns: 2,
+  });
+  store.applyEvent({
+    type: "turn_started",
+    case_id: "TC_ACT",
+    run_index: 1,
+    turn: 2,
+    total_turns: 2,
+    question: "Polish slide 2",
+  });
+  store.applyEvent({
+    type: "turn_delta",
+    case_id: "TC_ACT",
+    run_index: 1,
+    turn: 2,
+    delta: "First line\nUpdated visual hierarchy on slide 2",
+    offset: 0,
+  });
+
+  const prog2 = store.getSnapshot().caseProgressByCase["TC_ACT"];
+  const act2 = getLiveCaseActivityInfo(store.getSnapshot(), "TC_ACT", prog2);
+  assert.equal(act2.pct, 78);
+  assert.equal(act2.subtitle, "Updated visual hierarchy on slide 2");
+  assert.equal(act2.reviewingTurnsCount, 1);
+
+  const detail = mergeLiveCaseDetail(
+    {
+      id: "TC_ACT",
+      suite_id: "suite_1",
+      sort_order: 1,
+      turn_count: 2,
+      tags: [],
+      eval_review: { status: "PENDING", score: 0, notes: "" },
+      turns: [
+        {
+          turn: 1,
+          question: "Generate deck",
+          expected: "Outline",
+          eval_review: { status: "FAIL", score: 0, notes: "Old job fail" },
+        },
+        { turn: 2, question: "Polish slide 2", expected: "Polish" },
+      ],
+      job_id: "eval_old",
+      updated_at: null,
+      iterations: [],
+    },
+    store.getSnapshot(),
+    true
+  );
+  assert.equal(detail?.turns[0].reviewing, true);
+  assert.equal(detail?.turns[1].reviewing, false);
+  assert.equal(detail?.turns[1].streaming, true);
+  store.dispose();
+});
+
+test("mergeLiveCaseDetail strips stale prior-job answers when inspecting a Queued case during an active run", () => {
+  const store = createEvalRunStore({ flushMs: 0 });
+  store.setStarting({
+    jobId: "eval_new",
+    suiteId: "suite_1",
+    runsRequested: 1,
+    totalCases: 2,
+  });
+
+  const queuedDetail = mergeLiveCaseDetail(
+    {
+      id: "TC_QUEUED",
+      suite_id: "suite_1",
+      sort_order: 2,
+      turn_count: 1,
+      tags: [],
+      eval_review: { status: "PASS", score: 1, notes: "Old pass" },
+      turns: [
+        {
+          turn: 1,
+          question: "Explain solar",
+          expected: "Covers solar",
+          raw_response: { text: "Old response", sources: [] },
+          eval_review: { status: "PASS", score: 1, notes: "Old pass" },
+        },
+      ],
+      job_id: "eval_old",
+      updated_at: 1000,
+      iterations: [
+        {
+          run_index: 1,
+          status: "PASS",
+          score: 1,
+          notes: "Old pass",
+          turns: [],
+        },
+      ],
+    },
+    store.getSnapshot(),
+    true
+  );
+
+  assert.equal(queuedDetail?.job_id, "eval_new");
+  assert.equal(queuedDetail?.eval_review.status, "PENDING");
+  assert.equal(queuedDetail?.turns[0].raw_response, undefined);
+  assert.equal(queuedDetail?.turns[0].eval_review, undefined);
+  assert.equal(queuedDetail?.iterations?.length, 0);
+  store.dispose();
+});
+
+

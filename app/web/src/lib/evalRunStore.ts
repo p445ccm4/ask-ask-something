@@ -93,9 +93,10 @@ export function normalizeRunStatus(status?: string | null): EvalLiveJobStatus {
 
 function stagePriority(stage?: string | null): number {
   const s = (stage || "").toLowerCase();
-  if (s === "running_turn") return 3;
+  if (s === "running_turn") return 4;
+  if (s === "inspecting_artifacts") return 3;
   if (s === "judging") return 2;
-  if (s === "started") return 1;
+  if (s === "creating_session" || s === "started") return 1;
   return 0;
 }
 
@@ -180,6 +181,7 @@ function defaultLiveTurn(
     error: null,
     eval_review: null,
     streaming: true,
+    reviewing: false,
   };
 }
 
@@ -321,6 +323,7 @@ export function createEvalRunStore(
               ? [...lt.tool_events]
               : [],
             streaming: Boolean(lt.streaming),
+            reviewing: Boolean(lt.reviewing),
           };
           nextLiveTurns[key] = map;
         }
@@ -374,6 +377,7 @@ export function createEvalRunStore(
 
       case "case_progress": {
         const key = caseRunKey(ev.case_id, ev.run_index);
+        const prevProg = state.caseProgressByKey[key];
         const prog: EvalCaseProgress = {
           case_id: ev.case_id,
           run_index: ev.run_index,
@@ -383,7 +387,7 @@ export function createEvalRunStore(
           stage: ev.stage,
           current_turn: ev.current_turn ?? null,
           total_turns: ev.total_turns ?? null,
-          started_at: ev.started_at ?? null,
+          started_at: ev.started_at ?? prevProg?.started_at ?? null,
         };
         const nextByKey = {
           ...state.caseProgressByKey,
@@ -420,6 +424,7 @@ export function createEvalRunStore(
           error: null,
           eval_review: null,
           streaming: true,
+          reviewing: false,
         };
         state = {
           ...state,
@@ -454,6 +459,7 @@ export function createEvalRunStore(
                 tool_events: [],
                 error: null,
                 streaming: true,
+                reviewing: false,
               },
             },
           },
@@ -575,11 +581,64 @@ export function createEvalRunStore(
                 error: ev.error ?? null,
                 eval_review: ev.eval_review ?? existing.eval_review,
                 streaming: false,
+                reviewing:
+                  typeof ev.reviewing === "boolean"
+                    ? ev.reviewing
+                    : Boolean(existing.reviewing),
               },
             },
           },
         };
         schedulePublish(false);
+        return;
+      }
+
+      case "turn_review_started": {
+        const key = caseRunKey(ev.case_id, ev.run_index);
+        const prevMap = state.liveTurnsByKey[key] || {};
+        const existing =
+          prevMap[ev.turn] ||
+          defaultLiveTurn(ev.case_id, ev.run_index, ev.turn);
+        state = {
+          ...state,
+          liveTurnsByKey: {
+            ...state.liveTurnsByKey,
+            [key]: {
+              ...prevMap,
+              [ev.turn]: {
+                ...existing,
+                streaming: false,
+                reviewing: true,
+              },
+            },
+          },
+        };
+        schedulePublish(false);
+        return;
+      }
+
+      case "turn_reviewed": {
+        const key = caseRunKey(ev.case_id, ev.run_index);
+        const prevMap = state.liveTurnsByKey[key] || {};
+        const existing =
+          prevMap[ev.turn] ||
+          defaultLiveTurn(ev.case_id, ev.run_index, ev.turn);
+        state = {
+          ...state,
+          liveTurnsByKey: {
+            ...state.liveTurnsByKey,
+            [key]: {
+              ...prevMap,
+              [ev.turn]: {
+                ...existing,
+                eval_review: ev.eval_review ?? existing.eval_review,
+                streaming: false,
+                reviewing: false,
+              },
+            },
+          },
+        };
+        schedulePublish(true);
         return;
       }
 
