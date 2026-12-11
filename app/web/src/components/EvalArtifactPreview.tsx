@@ -85,16 +85,13 @@ function ArtifactDownloadRow({ artifact }: { artifact: EvalOutputArtifact }) {
   const webUrl = resolveArtifactWebUrl(artifact.url);
   const downloadUrl = appendDownloadQuery(webUrl);
   const kind = (artifact.kind || "file").toLowerCase();
-  const pptxInfo = artifact.pptx_inspection;
-  const htmlInfo = artifact.html_inspection;
-  const warnings = pptxInfo?.qa_warnings || [];
   const sizeLabel = formatBytes(artifact.size_bytes);
   const showOpen = Boolean(webUrl && !artifact.error && canOpenInBrowser(kind));
 
   return (
     <div className="overflow-hidden rounded-lg border border-bea-border bg-bea-surface-subtle">
       <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-xs">
-        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
+        <div className="flex min-w-0 flex-1 items-center gap-2">
           {renderKindIcon(kind)}
           <span
             title={artifact.filename}
@@ -102,46 +99,8 @@ function ArtifactDownloadRow({ artifact }: { artifact: EvalOutputArtifact }) {
           >
             {artifact.filename}
           </span>
-          <span className="tag tag-neutral font-mono text-[10px] uppercase">
-            <span>{kind}</span>
-          </span>
-
-          {htmlInfo && htmlInfo.options.length > 0 && (
-            <span className="tag tag-neutral font-mono text-[10px]">
-              <span>
-                {htmlInfo.options.length} option
-                {htmlInfo.options.length === 1 ? "" : "s"}
-              </span>
-            </span>
-          )}
-
-          {pptxInfo && (
-            <>
-              <span className="tag tag-neutral font-mono text-[10px]">
-                <span>{pptxInfo.slide_count} slides</span>
-              </span>
-              {pptxInfo.aspect_ratio && pptxInfo.aspect_ratio !== "unknown" && (
-                <span className="tag tag-neutral font-mono text-[10px]">
-                  <span>{pptxInfo.aspect_ratio}</span>
-                </span>
-              )}
-              {warnings.length > 0 && (
-                <span
-                  title={warnings.join("\n")}
-                  className="tag tag-warning text-[10px]"
-                >
-                  <AlertTriangle className="size-3.5 shrink-0" aria-hidden="true" />
-                  <span>
-                    {warnings.length} QA warning
-                    {warnings.length === 1 ? "" : "s"}
-                  </span>
-                </span>
-              )}
-            </>
-          )}
-
           {sizeLabel && (
-            <span className="font-mono text-[11px] text-bea-text-secondary">
+            <span className="shrink-0 font-mono text-[11px] text-bea-text-secondary">
               {sizeLabel}
             </span>
           )}
@@ -164,11 +123,11 @@ function ArtifactDownloadRow({ artifact }: { artifact: EvalOutputArtifact }) {
             <a
               href={downloadUrl}
               download={artifact.filename}
+              aria-label={`Download ${artifact.filename}`}
               title={`Download ${artifact.filename}`}
-              className="btn btn-sm btn-secondary"
+              className="btn btn-sm btn-icon btn-secondary"
             >
               <Download className="size-3.5 shrink-0" aria-hidden="true" />
-              <span>Download</span>
             </a>
           </div>
         )}
