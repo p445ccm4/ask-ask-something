@@ -90,20 +90,22 @@ function ArtifactDownloadRow({ artifact }: { artifact: EvalOutputArtifact }) {
 
   return (
     <div className="overflow-hidden rounded-lg border border-bea-border bg-bea-surface-subtle">
-      <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-xs">
-        <div className="flex min-w-0 flex-1 items-center gap-2">
+      <div className="flex items-center justify-between gap-2 px-3 py-2 text-xs">
+        <div className="flex min-w-0 flex-1 items-center gap-2.5">
           {renderKindIcon(kind)}
-          <span
-            title={artifact.filename}
-            className="min-w-0 truncate font-mono font-semibold text-bea-text-strong"
-          >
-            {artifact.filename}
-          </span>
-          {sizeLabel && (
-            <span className="shrink-0 font-mono text-[11px] text-bea-text-secondary">
-              {sizeLabel}
-            </span>
-          )}
+          <div className="min-w-0 flex-1">
+            <div
+              title={artifact.filename}
+              className="truncate font-mono text-xs leading-snug font-semibold text-bea-text-strong"
+            >
+              {artifact.filename}
+            </div>
+            {sizeLabel && (
+              <div className="mt-0.5 font-mono text-[11px] leading-tight text-bea-text-secondary tabular-nums">
+                {sizeLabel}
+              </div>
+            )}
+          </div>
         </div>
 
         {!artifact.error && webUrl && (
