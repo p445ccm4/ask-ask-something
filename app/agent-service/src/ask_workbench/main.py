@@ -252,7 +252,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     app = FastAPI(
         title="AskAsk* Workbench API",
-        version="1.20.1",
+        version="1.20.2",
         lifespan=_lifespan,
     )
 
