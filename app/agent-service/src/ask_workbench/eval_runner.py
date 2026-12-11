@@ -42,7 +42,11 @@ from .ask_workbench_db import (
 )
 from .config import get_settings
 from .endpoint_resolver import detect_endpoint_target, resolve_endpoint_target_async
-from .pptx_inspector import extract_html_embedded_images, inspect_pptx_file
+from .pptx_inspector import (
+    extract_html_embedded_images,
+    extract_html_preview_metadata,
+    inspect_pptx_file,
+)
 
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(line_buffering=True)
@@ -1556,6 +1560,7 @@ async def _download_and_inspect_artifacts(
                     target_path,
                     output_images_dir=slides_dir,
                     file_prefix=f"{target_path.stem}_slide",
+                    allow_wireframe_fallback=False,
                 )
                 for img_meta in pptx_info.get("rendered_images") or []:
                     if isinstance(img_meta, dict) and img_meta.get("filename"):
@@ -1571,12 +1576,19 @@ async def _download_and_inspect_artifacts(
                     extract_html_embedded_images,
                     raw_bytes,
                     imgs_dir,
+                    max_images=64,
                 )
                 for img_meta in slide_imgs:
                     if isinstance(img_meta, dict) and img_meta.get("filename"):
                         img_meta["url"] = f"{web_prefix}/{imgs_subdir_name}/{img_meta['filename']}"
                 if slide_imgs:
                     entry["slide_images"] = slide_imgs
+                html_meta = await asyncio.to_thread(
+                    extract_html_preview_metadata,
+                    raw_bytes,
+                )
+                if isinstance(html_meta, dict) and html_meta.get("options"):
+                    entry["html_inspection"] = html_meta
             except Exception as exc:
                 entry["inspection_error"] = str(exc)
 
@@ -1968,7 +1980,7 @@ def _aggregate_conversation_review(
         return {
             "status": "PASS",
             "score": avg_score,
-            "notes": f"All {total_evaluated}/{total_evaluated} turns passed.",
+            "notes": "",
         }
 
     for target_status in ("FAIL", "PARTIAL"):
@@ -2022,7 +2034,7 @@ async def evaluate_turn_result(
             rag_summary.append(
                 {
                     "title": rc.get("title", ""),
-                    "text_snippet": (rc.get("text") or "")[:600],
+                    "text_snippet": (rc.get("text") or "")[:1200],
                 }
             )
 
@@ -2065,7 +2077,7 @@ async def evaluate_turn_result(
     if tool_calls or authors:
         tc_payload = {
             "authors": authors,
-            "tool_calls": _truncate_nested(tool_calls, max_str=800, max_items=20),
+            "tool_calls": _truncate_nested(tool_calls, max_str=8000, max_items=40),
         }
         extra_sections.append(
             "### Tool Calls\n```json\n"
@@ -2077,7 +2089,7 @@ async def evaluate_turn_result(
     if sess_summary:
         extra_sections.append(
             "### Session State Logs\n```json\n"
-            + json.dumps(_truncate_nested(sess_summary, max_str=800, max_items=20), ensure_ascii=False, indent=2)
+            + json.dumps(_truncate_nested(sess_summary, max_str=4000, max_items=30), ensure_ascii=False, indent=2)
             + "\n```"
         )
 
@@ -2099,43 +2111,75 @@ async def evaluate_turn_result(
             if art.get("slide_images"):
                 line += f" — extracted {len(art['slide_images'])} visual slide image(s)"
             art_lines.append(line)
+
+            hinsp = art.get("html_inspection")
+            if isinstance(hinsp, dict) and hinsp.get("options"):
+                art_lines.append("  - **HTML Preview Design Options**:")
+                for opt in hinsp["options"]:
+                    if not isinstance(opt, dict):
+                        continue
+                    opt_id = str(opt.get("option_id") or "")
+                    opt_label = str(opt.get("label") or opt_id)
+                    opt_summary = str(opt.get("summary") or "").strip()
+                    art_lines.append(
+                        f"    - `{opt_id}` ({opt_label})"
+                        + (f": {opt_summary}" if opt_summary else "")
+                    )
+                    for sl in opt.get("slides") or []:
+                        if not isinstance(sl, dict):
+                            continue
+                        badges_str = ", ".join(str(b) for b in (sl.get("badges") or []) if b)
+                        detail_str = str(sl.get("layout_detail") or "").strip()
+                        meta_parts = [p for p in (badges_str, detail_str) if p]
+                        meta_suffix = f" [{' | '.join(meta_parts)}]" if meta_parts else ""
+                        art_lines.append(
+                            f"      - Slide {sl.get('slide')}: {sl.get('title') or '(untitled)'}{meta_suffix}"
+                        )
+                        custom_code = sl.get("custom_code")
+                        if isinstance(custom_code, str) and custom_code.strip():
+                            code_body = custom_code.strip()
+                            if len(code_body) > 24000:
+                                code_body = code_body[:24000] + "\n# ... [truncated]"
+                            art_lines.append(f"```python\n{code_body}\n```")
+
             pinsp = art.get("pptx_inspection")
             if isinstance(pinsp, dict):
                 if pinsp.get("qa_warnings"):
                     art_lines.append(
-                        "  - **PPTX QA Warnings**: " + "; ".join(str(w) for w in pinsp["qa_warnings"][:10])
+                        "  - **PPTX QA Warnings**: " + "; ".join(str(w) for w in pinsp["qa_warnings"][:50])
                     )
                 if pinsp.get("python_repr"):
-                    art_lines.append(f"```python\n{pinsp['python_repr'][:6000]}\n```")
+                    art_lines.append(f"```python\n{pinsp['python_repr'][:60000]}\n```")
         if art_lines:
             extra_sections.append(
-                "### Output Artifacts & Programmatic PPTX Inspection\n" + "\n".join(art_lines)
+                "### Output Artifacts & Programmatic Inspection\n" + "\n".join(art_lines)
             )
 
     extra_context_block = ("\n\n" + "\n\n".join(extra_sections)) if extra_sections else ""
 
-    # Collect visual image Parts (input images, HTML slide WebPs, PPTX slide PNGs, direct image outputs)
-    image_parts: list[Any] = []
-    max_judge_images = 12
+    # Collect visual image Parts with interleaved descriptive labels (input images, HTML slide WebPs, real PPTX slide PNGs, direct image outputs)
+    visual_items: list[tuple[str, Any]] = []
+    max_judge_images = int(judge_cfg.get("max_images") or 64)
     max_single_image_bytes = 8 * 1024 * 1024
 
-    def _append_image_bytes(raw_bytes: bytes | None, mime: str) -> None:
-        if len(image_parts) >= max_judge_images or not raw_bytes:
+    def _append_image_bytes(raw_bytes: bytes | None, mime: str, label: str) -> None:
+        if len(visual_items) >= max_judge_images or not raw_bytes:
             return
         if len(raw_bytes) > max_single_image_bytes:
             return
         norm_mime = mime.split(";", 1)[0].strip().lower()
         if not norm_mime.startswith("image/"):
             return
-        image_parts.append(types.Part.from_bytes(data=raw_bytes, mime_type=norm_mime))
+        idx_label = f"Image {len(visual_items) + 1} — {label}"
+        visual_items.append((idx_label, types.Part.from_bytes(data=raw_bytes, mime_type=norm_mime)))
 
-    def _append_image_path(path_str: Any, mime: str) -> None:
-        if len(image_parts) >= max_judge_images or not path_str:
+    def _append_image_path(path_str: Any, mime: str, label: str) -> None:
+        if len(visual_items) >= max_judge_images or not path_str:
             return
         p = Path(str(path_str))
         if p.is_file():
             try:
-                _append_image_bytes(p.read_bytes(), mime)
+                _append_image_bytes(p.read_bytes(), mime, label)
             except Exception:
                 pass
 
@@ -2145,7 +2189,11 @@ async def evaluate_turn_result(
         mime = str(att.get("mime_type") or "")
         if mime.startswith("image/") and isinstance(att.get("data_b64"), str) and att["data_b64"]:
             try:
-                _append_image_bytes(base64.b64decode(att["data_b64"]), mime)
+                _append_image_bytes(
+                    base64.b64decode(att["data_b64"]),
+                    mime,
+                    f"Input attachment: {att.get('name') or 'image'}",
+                )
             except Exception:
                 pass
 
@@ -2153,21 +2201,42 @@ async def evaluate_turn_result(
         if not isinstance(art, dict) or art.get("error"):
             continue
         if art.get("kind") == "image":
-            _append_image_path(art.get("local_path"), str(art.get("mime_type") or "image/png"))
+            _append_image_path(
+                art.get("local_path"),
+                str(art.get("mime_type") or "image/png"),
+                f"Output image: {art.get('filename') or 'image'}",
+            )
         for simg in art.get("slide_images") or []:
             if isinstance(simg, dict):
-                _append_image_path(simg.get("path"), str(simg.get("mime_type") or "image/webp"))
+                opt_lbl = simg.get("option") or "preview"
+                sl_num = simg.get("slide")
+                sl_part = f", Slide {sl_num}" if sl_num is not None else ""
+                _append_image_path(
+                    simg.get("path"),
+                    str(simg.get("mime_type") or "image/webp"),
+                    f"HTML Preview ({opt_lbl}{sl_part}): {simg.get('filename') or ''}".rstrip(": "),
+                )
         pinsp = art.get("pptx_inspection")
         if isinstance(pinsp, dict):
             for rimg in pinsp.get("rendered_images") or []:
-                if isinstance(rimg, dict):
-                    _append_image_path(rimg.get("path"), str(rimg.get("mime_type") or "image/png"))
+                if not isinstance(rimg, dict):
+                    continue
+                if str(rimg.get("renderer") or "").lower() == "pillow":
+                    continue
+                sl_num = rimg.get("slide")
+                sl_part = f", Slide {sl_num}" if sl_num is not None else ""
+                _append_image_path(
+                    rimg.get("path"),
+                    str(rimg.get("mime_type") or "image/png"),
+                    f"Exported PPTX ({art.get('filename') or 'deck.pptx'}{sl_part})",
+                )
 
     multimodal_note = ""
-    if image_parts:
+    if visual_items:
+        manifest = "; ".join(lbl for lbl, _ in visual_items)
         multimodal_note = (
-            f"\n- **Visual Attachments Included**: {len(image_parts)} image(s) attached to this evaluation request "
-            "(inspect visual layout, typography, colors, overlap, and alignment carefully)."
+            f"\n- **Visual Attachments Included**: {len(visual_items)} labeled image(s) attached in this request "
+            f"({manifest}). Inspect visual layout, typography, colors, overlap, contrast, and alignment carefully."
         )
 
     eval_prompt = f"""You are a strict Eval QA Evaluator for {agent_name}.
@@ -2184,17 +2253,20 @@ Evaluate the following Eval conversation turn by comparing `actual_answer` (and 
 - **Retrieved Sources / Grounding Info**: {grounding_info}{multimodal_note}{extra_context_block}
 
 ### Core Evaluation Guidelines
-Evaluate both **behavioral compliance** and **answer quality**:
+Evaluate **every individual requirement point** in `expectation` (including point-form items) and any `Domain-Specific Evaluation Rules`:
 1. **Behavioral Compliance**:
    - Verify `actual_answer` obeys all positive behavioral requirements and negative constraints stated in `expectation` (language/tone, multi-turn context retention, citation formatting, tool invocation, refusal/scope rules, and no hallucinated or fabricated facts).
-2. **Answer Quality**:
-   - Verify `actual_answer` (and any generated HTML/PPTX/image artifacts) conveys the core factual/functional substance required by `expectation`.
+2. **Answer & Artifact Quality**:
+   - Verify `actual_answer` (and any generated HTML/PPTX/image artifacts and inspected OOXML/Python code) satisfies each factual, structural, and visual requirement in `expectation`.
 3. **Status (`status`)**:
-   - `"PASS"`: Behavioral compliance passes AND answer quality fully satisfies `expectation`.
-   - `"PARTIAL"`: Behavioral compliance passes AND answer quality has only a minor non-hallucinatory omission.
-   - `"FAIL"`: Either behavioral compliance fails OR answer quality fails.
+   - `"PASS"`: Every requirement point in `expectation` passes AND behavioral compliance passes.
+   - `"PARTIAL"`: Behavioral compliance passes AND only minor/non-hallucinatory requirement points are partially met or omitted.
+   - `"FAIL"`: Behavioral compliance fails, hallucinated/fabricated content occurs, OR major requirement points fail.
+4. **Exception-Only Notes (`notes`)**:
+   - When `status` is `"PASS"`: return an **empty string** `""` for `notes` (zero remarks, summaries, or praise for passing expectations).
+   - When `status` is `"PARTIAL"` or `"FAIL"`: output **ONLY** the failed or incomplete requirement points as concise Markdown bullet points (`- <Requirement>: <concrete failure/gap observed>`). Omit every passing point. Keep each bullet crisp, specific, and factual.
 {domain_block}
-Return a JSON object with keys: `status` ("PASS", "PARTIAL", or "FAIL") and `notes` (a concise explanation covering behavioral compliance, answer/artifact quality, and any gaps or failures).
+Return a JSON object with keys: `status` ("PASS", "PARTIAL", or "FAIL") and `notes` (`""` when `"PASS"`; otherwise concise Markdown bullet points listing only failed/incomplete items).
 """
 
     response_schema = {
@@ -2206,7 +2278,14 @@ Return a JSON object with keys: `status` ("PASS", "PARTIAL", or "FAIL") and `not
         "required": ["status", "notes"],
     }
 
-    contents_payload: Any = [eval_prompt, *image_parts] if image_parts else eval_prompt
+    contents_payload: Any
+    if visual_items:
+        contents_payload = [eval_prompt]
+        for img_label, img_part in visual_items:
+            contents_payload.append(img_label)
+            contents_payload.append(img_part)
+    else:
+        contents_payload = eval_prompt
     last_err = ""
 
     async def _call_judge() -> dict[str, Any]:
@@ -2224,10 +2303,11 @@ Return a JSON object with keys: `status` ("PASS", "PARTIAL", or "FAIL") and `not
         parsed = json.loads(resp.text or "{}")
         raw_status = str(parsed.get("status", "FAIL")).strip().upper()
         status = raw_status if raw_status in _EVALUATED_STATUSES else "FAIL"
+        notes = "" if status == "PASS" else str(parsed.get("notes", "")).strip()
         return {
             "status": status,
             "score": score_from_status(status),
-            "notes": str(parsed.get("notes", "")).strip(),
+            "notes": notes,
         }
 
     for attempt in range(max_retries):

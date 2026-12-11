@@ -183,6 +183,7 @@ export interface EvalSlideImage {
 export interface EvalPptxShape {
   name: string;
   type: string;
+  geom?: string;
   placeholder?: string;
   left_in: number;
   top_in: number;
@@ -229,6 +230,25 @@ export interface EvalPptxInspection {
   python_repr?: string;
 }
 
+export interface EvalHtmlSlideMeta {
+  slide: number;
+  title: string;
+  badges: string[];
+  layout_detail?: string;
+  custom_code?: string;
+}
+
+export interface EvalHtmlOptionMeta {
+  option_id: string;
+  label: string;
+  summary: string;
+  slides: EvalHtmlSlideMeta[];
+}
+
+export interface EvalHtmlInspection {
+  options: EvalHtmlOptionMeta[];
+}
+
 export interface EvalOutputArtifact {
   kind: "pptx" | "html" | "image" | "pdf" | "docx" | "xlsx" | string;
   filename: string;
@@ -240,6 +260,7 @@ export interface EvalOutputArtifact {
   error?: string;
   inspection_error?: string;
   pptx_inspection?: EvalPptxInspection;
+  html_inspection?: EvalHtmlInspection;
   slide_images?: EvalSlideImage[];
 }
 

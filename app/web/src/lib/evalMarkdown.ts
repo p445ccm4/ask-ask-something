@@ -628,14 +628,20 @@ function formatTurnNoteListItem(segment: string): string {
   if (!m) return `- ${segment.trim()}`;
   const body = m[2].trim();
   if (!body) return `- **${m[1]}**`;
-  const inlineItems = !body.includes("\n")
-    ? splitSequentialInlineListLine(body)
-    : null;
+  if (body.includes("\n")) {
+    const indented = body
+      .split("\n")
+      .map((line) => (line.trim() ? `  ${line}` : ""))
+      .join("\n");
+    return `- **${m[1]}**\n\n${indented}`;
+  }
+  const inlineItems = splitSequentialInlineListLine(body);
   if (inlineItems) {
     const indented = inlineItems.map((item) => `  ${item}`).join("\n");
     return `- **${m[1]}**\n\n${indented}`;
   }
-  return `- **${m[1]}** ${body}`;
+  const cleanSingle = body.startsWith("- ") ? body.slice(2).trim() : body;
+  return `- **${m[1]}** ${cleanSingle}`;
 }
 
 /**

@@ -388,9 +388,7 @@ function renderAssistantSourcesAndArtifactsFooter(
 ) {
   const sources = rawResp?.sources;
   const hasSources = Boolean(sources && sources.length > 0);
-  const hasMultimodalPreview = Boolean(
-    rawResp?.artifacts?.length || rawResp?.verification_receipt
-  );
+  const hasMultimodalPreview = Boolean(rawResp?.artifacts?.length);
   if (!hasSources && !hasMultimodalPreview) return null;
   return (
     <div className="space-y-2">
