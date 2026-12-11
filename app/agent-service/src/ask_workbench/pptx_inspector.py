@@ -10,6 +10,7 @@ HTML mockup previews (e.g. `design_options_preview.html`).
 from __future__ import annotations
 
 import base64
+import html as html_lib
 from io import BytesIO
 from pathlib import Path, PurePosixPath
 import re
@@ -38,10 +39,29 @@ _HTML_SECTION_RE = re.compile(
     r'<section[^>]+id=["\']panel-([^"\']+)["\'][^>]*>(.*?)</section>',
     re.IGNORECASE | re.DOTALL,
 )
+_HTML_IMG_TAG_RE = re.compile(r"<img\b[^>]*>", re.IGNORECASE | re.DOTALL)
+_HTML_DATA_SRC_RE = re.compile(
+    r'\bsrc=["\']data:(image/[a-zA-Z0-9.+-]+);base64,([A-Za-z0-9+/=\s]+)["\']',
+    re.IGNORECASE | re.DOTALL,
+)
+_HTML_CLASS_ATTR_RE = re.compile(r'\bclass=["\']([^"\']*)["\']', re.IGNORECASE)
 _HTML_DATA_IMG_RE = re.compile(
     r'<img[^>]+src=["\']data:(image/[a-zA-Z0-9.+-]+);base64,([A-Za-z0-9+/=\s]+)["\']',
     re.IGNORECASE | re.DOTALL,
 )
+_HTML_BANNER_TITLE_RE = re.compile(
+    r'<div[^>]+class=["\'][^"\']*opt-summary-banner[^"\']*["\'][^>]*>.*?<h2[^>]*>(.*?)</h2>(?:\s*<p[^>]*>(.*?)</p>)?',
+    re.IGNORECASE | re.DOTALL,
+)
+_HTML_SLIDE_CARD_RE = re.compile(
+    r'<article[^>]+data-slide-num=["\'](\d+)["\'][^>]*>(.*?)</article>',
+    re.IGNORECASE | re.DOTALL,
+)
+_HTML_CODE_DRAWER_RE = re.compile(
+    r'<details[^>]+class=["\'][^"\']*code-drawer[^"\']*["\'][^>]*>.*?<pre[^>]*>(.*?)</pre>.*?</details>',
+    re.IGNORECASE | re.DOTALL,
+)
+_HTML_TAG_STRIP_RE = re.compile(r"<[^>]+>")
 
 
 def _open_zip(source: Path | bytes | BytesIO) -> zipfile.ZipFile:
@@ -446,14 +466,20 @@ def _build_python_repr(info: dict[str, Any]) -> str:
                 "type": sh["type"],
                 "pos": (sh["left_in"], sh["top_in"], sh["width_in"], sh["height_in"]),
             }
+            if sh.get("geom"):
+                entry["geom"] = sh["geom"]
             if sh.get("placeholder"):
                 entry["ph"] = sh["placeholder"]
+            if sh.get("fill_hex"):
+                entry["fill"] = sh["fill_hex"]
             if sh.get("fonts"):
                 entry["fonts"] = sh["fonts"]
             if sh.get("font_sizes_pt"):
                 entry["sizes_pt"] = sh["font_sizes_pt"]
+            if sh.get("text_colors"):
+                entry["text_colors"] = sh["text_colors"]
             if sh.get("text"):
-                entry["text"] = sh["text"][:220]
+                entry["text"] = sh["text"][:1500]
             if sh.get("media_path"):
                 entry["media"] = sh["media_path"]
             if sh.get("table"):
@@ -461,12 +487,15 @@ def _build_python_repr(info: dict[str, Any]) -> str:
             if sh.get("chart"):
                 entry["chart"] = sh["chart"]
             shape_summaries.append(entry)
-        slide_dict = {
+        slide_dict: dict[str, Any] = {
             "title": s.get("title", ""),
-            "notes": s.get("notes", "")[:180] if s.get("notes") else "",
-            "shapes": shape_summaries,
-            "qa_warnings": s.get("qa_warnings", []),
         }
+        if s.get("background_hex"):
+            slide_dict["background"] = s["background_hex"]
+        if s.get("notes"):
+            slide_dict["notes"] = s["notes"][:600]
+        slide_dict["shapes"] = shape_summaries
+        slide_dict["qa_warnings"] = s.get("qa_warnings", [])
         lines.append(f"slide_{s['slide']} = {repr(slide_dict)}")
     return "\n".join(lines)
 
@@ -476,8 +505,9 @@ def inspect_pptx_file(
     *,
     output_images_dir: Path | None = None,
     file_prefix: str = "slide",
+    allow_wireframe_fallback: bool = False,
 ) -> dict[str, Any]:
-    """Parse an OOXML `.pptx` presentation structurally and optionally render visual slide PNGs."""
+    """Parse an OOXML `.pptx` presentation structurally and optionally rasterize slides (LibreOffice only by default)."""
     libre_images: list[dict[str, Any]] = []
     if isinstance(pptx_source, Path) and output_images_dir is not None:
         libre_images = _try_libreoffice_rasterize(pptx_source, output_images_dir, file_prefix)
@@ -546,6 +576,8 @@ def inspect_pptx_file(
                     sp_pr = el.find("p:spPr", _NS)
                     left, top, width, height = _parse_xfrm(sp_pr.find("a:xfrm", _NS) if sp_pr is not None else None)
                     fill_hex = _extract_srgb(sp_pr.find("a:solidFill", _NS) if sp_pr is not None else None)
+                    prst_geom_el = sp_pr.find("a:prstGeom", _NS) if sp_pr is not None else None
+                    prst_geom = prst_geom_el.attrib.get("prst", "") if prst_geom_el is not None else ""
 
                     paras: list[str] = []
                     sp_fonts: set[str] = set()
@@ -588,6 +620,7 @@ def inspect_pptx_file(
                         {
                             "name": name,
                             "type": "textbox" if txt_joined or ph_type else "shape",
+                            "geom": prst_geom,
                             "placeholder": ph_type,
                             "left_in": left,
                             "top_in": top,
@@ -731,7 +764,7 @@ def inspect_pptx_file(
             }
             slides_out.append(slide_rec)
 
-            if output_images_dir is not None and not libre_images:
+            if output_images_dir is not None and not libre_images and allow_wireframe_fallback:
                 png_path = output_images_dir / f"{file_prefix}_{idx}.png"
                 rendered_images.append(
                     _render_slide_thumbnail_pillow(
@@ -764,14 +797,31 @@ def inspect_pptx_file(
     return summary_obj
 
 
+def _extract_data_images_from_html_chunk(chunk_html: str) -> list[tuple[str, str]]:
+    """Extract (mime, base64) pairs, preferring slide-wysiwyg-img over embedded asset thumbs."""
+    img_tags = _HTML_IMG_TAG_RE.findall(chunk_html)
+    wysiwyg_pairs: list[tuple[str, str]] = []
+    all_pairs: list[tuple[str, str]] = []
+    for tag in img_tags:
+        src_m = _HTML_DATA_SRC_RE.search(tag)
+        if not src_m:
+            continue
+        pair = (src_m.group(1), src_m.group(2))
+        all_pairs.append(pair)
+        cls_m = _HTML_CLASS_ATTR_RE.search(tag)
+        if cls_m and "slide-wysiwyg-img" in cls_m.group(1).split():
+            wysiwyg_pairs.append(pair)
+    return wysiwyg_pairs if wysiwyg_pairs else all_pairs
+
+
 def extract_html_embedded_images(
     html_content: bytes | str,
     output_dir: Path,
     *,
-    max_images: int = 16,
+    max_images: int = 64,
     min_bytes: int = 32,
 ) -> list[dict[str, Any]]:
-    """Extract embedded data:image/*;base64 snapshots from HTML preview files (e.g. design_options_preview.html)."""
+    """Extract embedded data:image/*;base64 slide snapshots from HTML preview files (excluding compare-all duplicates)."""
     text = (
         html_content.decode("utf-8", errors="replace")
         if isinstance(html_content, (bytes, bytearray))
@@ -813,7 +863,9 @@ def extract_html_embedded_images(
     sections = _HTML_SECTION_RE.findall(text)
     if sections:
         for opt_id, sec_html in sections:
-            imgs = _HTML_DATA_IMG_RE.findall(sec_html)
+            if opt_id.strip().lower() == "compare-all":
+                continue
+            imgs = _extract_data_images_from_html_chunk(sec_html)
             for idx, (mime, b64_raw) in enumerate(imgs, 1):
                 _add_match(opt_id, idx, mime, b64_raw)
                 if len(extracted) >= max_images:
@@ -821,9 +873,69 @@ def extract_html_embedded_images(
             if len(extracted) >= max_images:
                 break
     else:
-        for idx, (mime, b64_raw) in enumerate(_HTML_DATA_IMG_RE.findall(text), 1):
+        for idx, (mime, b64_raw) in enumerate(_extract_data_images_from_html_chunk(text), 1):
             _add_match("preview", idx, mime, b64_raw)
             if len(extracted) >= max_images:
                 break
 
     return extracted
+
+
+def _clean_html_text(raw_html: str) -> str:
+    return re.sub(r"\s+", " ", html_lib.unescape(_HTML_TAG_STRIP_RE.sub(" ", raw_html))).strip()
+
+
+def extract_html_preview_metadata(html_content: bytes | str) -> dict[str, Any]:
+    """Extract lightweight option summaries, slide metadata, and Mode 2 Python code from HTML previews without base64 bloat."""
+    text = (
+        html_content.decode("utf-8", errors="replace")
+        if isinstance(html_content, (bytes, bytearray))
+        else str(html_content)
+    )
+    options: list[dict[str, Any]] = []
+    for opt_id, sec_html in _HTML_SECTION_RE.findall(text):
+        if opt_id.strip().lower() == "compare-all":
+            continue
+        banner_m = _HTML_BANNER_TITLE_RE.search(sec_html)
+        label = _clean_html_text(banner_m.group(1)) if banner_m else opt_id
+        summary = _clean_html_text(banner_m.group(2) or "") if banner_m else ""
+        slides: list[dict[str, Any]] = []
+        for snum_str, card_html in _HTML_SLIDE_CARD_RE.findall(sec_html):
+            title_m = re.search(
+                r'class=["\'][^"\']*slide-title-lbl[^"\']*["\'][^>]*>(.*?)</span>',
+                card_html,
+                re.IGNORECASE | re.DOTALL,
+            )
+            badge_matches = re.findall(
+                r'class=["\'][^"\']*mode-badge[^"\']*["\'][^>]*>(.*?)</span>',
+                card_html,
+                re.IGNORECASE | re.DOTALL,
+            )
+            detail_m = re.search(
+                r'class=["\'][^"\']*layout-detail-lbl[^"\']*["\'][^>]*>(.*?)</span>',
+                card_html,
+                re.IGNORECASE | re.DOTALL,
+            )
+            code_m = _HTML_CODE_DRAWER_RE.search(card_html)
+            slide_entry: dict[str, Any] = {
+                "slide": int(snum_str),
+                "title": _clean_html_text(title_m.group(1)) if title_m else "",
+                "badges": [_clean_html_text(b) for b in badge_matches if _clean_html_text(b)],
+            }
+            if detail_m:
+                detail_txt = _clean_html_text(detail_m.group(1))
+                if detail_txt:
+                    slide_entry["layout_detail"] = detail_txt
+            if code_m:
+                slide_entry["custom_code"] = html_lib.unescape(code_m.group(1)).strip()
+            slides.append(slide_entry)
+        options.append(
+            {
+                "option_id": opt_id,
+                "label": label,
+                "summary": summary,
+                "slides": slides,
+            }
+        )
+    return {"options": options}
+

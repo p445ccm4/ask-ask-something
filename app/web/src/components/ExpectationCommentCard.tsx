@@ -100,7 +100,7 @@ export const ExpectationCommentCard = React.memo(function ExpectationCommentCard
   saving = false,
   saveError = null,
   review,
-  placeholder = "Optional: describe what a good answer should include...",
+  placeholder = "Optional: list point-form expectations (e.g. - Covers Q3 metrics)...",
 }: ExpectationCommentCardProps) {
   const [editing, setEditing] = useState(false);
   const saveInFlightRef = useRef(false);

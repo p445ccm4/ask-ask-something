@@ -135,4 +135,24 @@ test("prepareCaseReviewMarkdown formats aggregated multi-turn AI Review notes as
     prepareCaseReviewMarkdown("Expected A | B without turn prefix"),
     "Expected A | B without turn prefix"
   );
+
+  const bulletAggInput =
+    "Passed 1/2 turns. Turn 2: - Chart title: missing Q3 label\n- Footer: missing date";
+  assert.equal(
+    prepareCaseReviewMarkdown(bulletAggInput),
+    [
+      "Passed 1/2 turns.",
+      "",
+      "- **Turn 2:**",
+      "",
+      "  - Chart title: missing Q3 label",
+      "  - Footer: missing date",
+    ].join("\n")
+  );
+
+  const singleBulletAgg = "Passed 1/2 turns. Turn 2: - Missing citation";
+  assert.equal(
+    prepareCaseReviewMarkdown(singleBulletAgg),
+    ["Passed 1/2 turns.", "", "- **Turn 2:** Missing citation"].join("\n")
+  );
 });

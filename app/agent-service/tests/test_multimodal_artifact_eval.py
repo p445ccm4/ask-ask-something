@@ -269,12 +269,17 @@ def test_build_request_body_adk_multimodal_inline_data(tmp_path: Path) -> None:
 
 
 def test_pptx_inspector_python_and_image_rendering(tmp_path: Path) -> None:
-    from ask_workbench.pptx_inspector import extract_html_embedded_images, inspect_pptx_file
+    from ask_workbench.pptx_inspector import (
+        extract_html_embedded_images,
+        extract_html_preview_metadata,
+        inspect_pptx_file,
+    )
 
     pptx_path = tmp_path / "out.pptx"
     pptx_path.write_bytes(_make_sample_pptx_bytes(include_overlap=True))
     out_img_dir = tmp_path / "slides"
 
+    # Default inspect_pptx_file does not emit misleading Pillow wireframes
     info = inspect_pptx_file(pptx_path, output_images_dir=out_img_dir, file_prefix="deck_slide")
     assert info["slide_count"] == 2
     assert info["aspect_ratio"] == "16:9"
@@ -288,26 +293,77 @@ def test_pptx_inspector_python_and_image_rendering(tmp_path: Path) -> None:
     assert info["slides"][1]["charts"][0]["title"] == "Monthly Spend"
     assert info["slides"][1]["tables"][0]["rows"] == 2
     assert "BEA Q3 Cloud FinOps" in info["python_repr"]
-    assert len(info["rendered_images"]) == 2
-    for img_meta in info["rendered_images"]:
+    assert "'geom': 'rect'" in info["python_repr"]
+    assert "'text_colors': ['#ED171F']" in info["python_repr"]
+    assert "'background': '#F8F9FA'" in info["python_repr"]
+    assert info["rendered_images"] == []
+
+    # Explicit opt-in still supports Pillow fallback if requested
+    info_with_wf = inspect_pptx_file(
+        pptx_path,
+        output_images_dir=out_img_dir,
+        file_prefix="wf_slide",
+        allow_wireframe_fallback=True,
+    )
+    assert len(info_with_wf["rendered_images"]) == 2
+    for img_meta in info_with_wf["rendered_images"]:
         p = Path(img_meta["path"])
         assert p.is_file() and p.stat().st_size > 200
 
-    # HTML preview embedded WebP extractor
-    b64_1 = _make_webp_b64()
-    b64_2 = _make_webp_b64(color=(237, 23, 31))
+    # HTML preview embedded WebP extractor: >16 images, prefers slide-wysiwyg-img, skips compare-all & thumbs
+    sections_html: list[str] = []
+    for opt_idx in range(1, 5):
+        imgs_html = []
+        for sl_idx in range(1, 6):
+            color = (opt_idx * 40, sl_idx * 35, 90)
+            b64_slide = _make_webp_b64(color=color)
+            b64_thumb = _make_webp_b64(width=40, height=40, color=(opt_idx * 20, sl_idx * 20, 200))
+            code_block = (
+                "<details class='code-drawer'><summary>Python Code</summary>"
+                f"<pre>slide_{sl_idx}.shapes.add_shape(opt={opt_idx})</pre></details>"
+                if sl_idx == 1
+                else ""
+            )
+            imgs_html.append(
+                f"""
+                <article data-slide-num="{sl_idx}">
+                  <span class="slide-title-lbl">Opt {opt_idx} Slide {sl_idx}</span>
+                  <span class="mode-badge">{'Mode 2 · Custom Python' if sl_idx == 1 else 'Mode 1 · Template'}</span>
+                  <img class="slide-wysiwyg-img" src="data:image/webp;base64,{b64_slide}" />
+                  <img class="embedded-img-thumb" src="data:image/webp;base64,{b64_thumb}" />
+                  {code_block}
+                </article>
+                """
+            )
+        sections_html.append(
+            f"""
+            <section id="panel-option_{opt_idx}">
+              <div class="opt-summary-banner"><h2>Option {opt_idx}: Solar Theme</h2><p>Summary {opt_idx}</p></div>
+              {''.join(imgs_html)}
+            </section>
+            """
+        )
+    compare_b64 = _make_webp_b64(color=(12, 34, 56))
     html_sample = f"""
     <html><body>
-      <section id="panel-option_1">
-        <img class="slide-wysiwyg-img" src="data:image/webp;base64,{b64_1}" />
-        <img class="slide-wysiwyg-img" src="data:image/webp;base64,{b64_2}" />
+      {''.join(sections_html)}
+      <section id="panel-compare-all">
+        <img class="slide-wysiwyg-img" src="data:image/webp;base64,{compare_b64}" />
       </section>
     </body></html>
     """
     extracted = extract_html_embedded_images(html_sample, tmp_path / "html_imgs")
-    assert len(extracted) == 2
+    assert len(extracted) == 20  # 4 options * 5 slides (>16 cap lifted, thumbs & compare-all excluded)
     assert extracted[0]["option"] == "option_1"
     assert (tmp_path / "html_imgs" / extracted[0]["filename"]).is_file()
+
+    meta = extract_html_preview_metadata(html_sample)
+    assert len(meta["options"]) == 4
+    assert meta["options"][0]["option_id"] == "option_1"
+    assert meta["options"][0]["label"] == "Option 1: Solar Theme"
+    assert meta["options"][0]["summary"] == "Summary 1"
+    assert meta["options"][0]["slides"][0]["custom_code"] == "slide_1.shapes.add_shape(opt=1)"
+    assert "data:image" not in json.dumps(meta)
 
 
 @pytest.mark.asyncio
@@ -317,7 +373,15 @@ async def test_run_eval_batch_captures_tools_session_html_and_pptx_for_judge(
     """Full simulated PPT Generator flow: fixture input -> tool calls -> HTML mockup -> PPTX -> session state -> multimodal Judge."""
     b64_slide = _make_webp_b64()
     html_bytes = f"""<!doctype html><html><body>
-      <section id="panel-option_1"><img src="data:image/webp;base64,{b64_slide}" /></section>
+      <section id="panel-option_1">
+        <div class="opt-summary-banner"><h2>Option 1: Executive Grid</h2><p>Solar accents</p></div>
+        <article data-slide-num="1">
+          <span class="slide-title-lbl">FinOps Cover</span>
+          <span class="mode-badge">Mode 2 · Custom Python</span>
+          <img class="slide-wysiwyg-img" src="data:image/webp;base64,{b64_slide}" />
+          <details class="code-drawer"><summary>Code</summary><pre>prs.slides[0].background.fill.solid()</pre></details>
+        </article>
+      </section>
     </body></html>""".encode("utf-8")
     pptx_bytes = _make_sample_pptx_bytes(include_overlap=False)
 
@@ -551,13 +615,13 @@ async def test_run_eval_batch_captures_tools_session_html_and_pptx_for_judge(
                             "attachments": [
                                 {"name": "brand.png", "mime_type": "image/png", "fixture_id": "fx_logo"}
                             ],
-                            "expected_answer": "HTML design options preview",
-                            "expected_behavior": "Inspect image and invoke DesignOptionsAgent",
+                            "expected_answer": "- HTML design options preview",
+                            "expected_behavior": "- Inspect image and invoke DesignOptionsAgent",
                         },
                         {
                             "question": "Pick Option 1 and export PPTX",
-                            "expected_answer": "Final downloadable PPTX deck",
-                            "expected_behavior": "Export 2-slide PPTX without overlaps",
+                            "expected_answer": "- Final downloadable PPTX deck",
+                            "expected_behavior": "- Export 2-slide PPTX without overlaps",
                         },
                     ],
                 }
@@ -577,8 +641,11 @@ async def test_run_eval_batch_captures_tools_session_html_and_pptx_for_judge(
 
         assert len(results) == 1
         rec = results[0]
+        # Approach A: PASS conversations and turns emit empty notes
         assert rec["eval_review"]["status"] == "PASS"
         assert rec["eval_review"]["score"] == 1.0
+        assert rec["eval_review"]["notes"] == ""
+        assert rec["turns"][0]["eval_review"]["notes"] == ""
         assert set(rec["turns"][0]["eval_review"].keys()) == {"status", "score", "notes"}
 
         assert len(captured_judge_configs) == 2
@@ -590,26 +657,120 @@ async def test_run_eval_batch_captures_tools_session_html_and_pptx_for_judge(
         t1 = rec["turns"][0]["raw_response"]
         t2 = rec["turns"][1]["raw_response"]
         assert t1["tool_calls"][0]["name"] == "DesignOptionsAgent"
-        assert any(a["kind"] == "html" and len(a.get("slide_images") or []) == 1 for a in t1["artifacts"])
+        html_art = next(a for a in t1["artifacts"] if a["kind"] == "html")
+        assert len(html_art.get("slide_images") or []) == 1
+        assert html_art["html_inspection"]["options"][0]["slides"][0]["custom_code"] == "prs.slides[0].background.fill.solid()"
 
         assert t2["tool_calls"][0]["name"] == "export_final_pptx"
         pptx_art = next(a for a in t2["artifacts"] if a["kind"] == "pptx")
         assert pptx_art["pptx_inspection"]["slide_count"] == 2
-        assert len(pptx_art["pptx_inspection"]["rendered_images"]) == 2
+        assert pptx_art["pptx_inspection"]["rendered_images"] == []
         assert t2["session_state_summary"]["visual_critique_history"][0]["verdict"] == "PASS"
 
-        # Verify Judge received multimodal list (prompt text + image Part(s))!
+        # Verify Judge received interleaved labeled multimodal list (prompt text + "Image N — ..." + Part)!
         assert len(captured_judge_contents) == 2
-        for content in captured_judge_contents:
-            assert isinstance(content, list)
-            prompt_str = str(content[0])
-            assert "Tool Calls" in prompt_str
-            assert "Deterministic Assertions" not in prompt_str
-            assert len(content) >= 2  # at least 1 visual Part attached
-        # Turn 2 prompt must include Python PPTX representation!
-        assert "BEA Q3 Cloud FinOps" in str(captured_judge_contents[1][0])
+        t1_content = captured_judge_contents[0]
+        assert isinstance(t1_content, list)
+        assert "prs.slides[0].background.fill.solid()" in str(t1_content[0])
+        assert any(isinstance(item, str) and item.startswith("Image 1 — Input attachment: brand.png") for item in t1_content[1:])
+        assert any(isinstance(item, str) and "HTML Preview (option_1, Slide 1)" in item for item in t1_content[1:])
+
+        t2_content = captured_judge_contents[1]
+        t2_prompt = str(t2_content[0]) if isinstance(t2_content, list) else str(t2_content)
+        assert "Tool Calls" in t2_prompt
+        assert "Deterministic Assertions" not in t2_prompt
+        assert "BEA Q3 Cloud FinOps" in t2_prompt
+        assert "'geom': 'rect'" in t2_prompt
+        assert "'text_colors': ['#ED171F']" in t2_prompt
     finally:
         srv.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_evaluate_turn_result_point_form_exception_only_notes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PASS returns empty notes; FAIL/PARTIAL preserve bullet notes and filter Pillow wireframes."""
+    real_png = tmp_path / "real_slide.png"
+    wf_png = tmp_path / "wf_slide.png"
+    real_png.write_bytes(_make_png_bytes(100, 80, (10, 20, 30)))
+    wf_png.write_bytes(_make_png_bytes(100, 80, (255, 255, 255)))
+
+    judge_responses = iter(
+        [
+            {"status": "PASS", "notes": "Everything passed cleanly!"},
+            {"status": "PARTIAL", "notes": "- Chart title: missing Q3 label\n- Footer: missing date"},
+        ]
+    )
+    captured_contents: list[Any] = []
+
+    class FakeModels:
+        async def generate_content(self, *, model: str, contents: Any, config: Any) -> Any:
+            captured_contents.append(contents)
+
+            class Resp:
+                text = json.dumps(next(judge_responses))
+
+            return Resp()
+
+    class FakeAio:
+        models = FakeModels()
+
+    class FakeClient:
+        aio = FakeAio()
+
+    async def fake_client(_cfg: Any) -> Any:
+        return FakeClient()
+
+    monkeypatch.setattr(eval_runner, "_get_judge_client_async", fake_client)
+
+    base_record = {
+        "id": "CASE-EX",
+        "turn": 1,
+        "question": "Generate slides",
+        "expected": "- Use solar red palette\n- Include Q3 chart title\n- Include footer date",
+        "raw_response": {
+            "text": "Done",
+            "artifacts": [
+                {
+                    "kind": "pptx",
+                    "filename": "deck.pptx",
+                    "pptx_inspection": {
+                        "rendered_images": [
+                            {"slide": 1, "path": str(wf_png), "mime_type": "image/png", "renderer": "pillow"},
+                            {"slide": 2, "path": str(real_png), "mime_type": "image/png", "renderer": "libreoffice"},
+                        ]
+                    },
+                }
+            ],
+        },
+    }
+
+    r_pass = await eval_runner.evaluate_turn_result(
+        base_record, None, "PPT Agent", {"backend": "api-key", "model": "gemini-4-argon"}
+    )
+    assert r_pass == {"status": "PASS", "score": 1.0, "notes": ""}
+
+    # Verify Pillow wireframe was excluded and only LibreOffice PNG was attached with label
+    assert len(captured_contents) == 1
+    labels = [x for x in captured_contents[0][1:] if isinstance(x, str)]
+    assert labels == ["Image 1 — Exported PPTX (deck.pptx, Slide 2)"]
+
+    r_partial = await eval_runner.evaluate_turn_result(
+        base_record, None, "PPT Agent", {"backend": "api-key", "model": "gemini-4-argon"}
+    )
+    assert r_partial["status"] == "PARTIAL"
+    assert r_partial["score"] == 0.5
+    assert r_partial["notes"] == "- Chart title: missing Q3 label\n- Footer: missing date"
+
+    agg = eval_runner._aggregate_conversation_review(
+        [
+            {"turn": 1, "eval_review": r_pass},
+            {"turn": 2, "eval_review": r_partial},
+        ]
+    )
+    assert agg["status"] == "PARTIAL"
+    assert agg["notes"] == "Passed 1/2 turns. Turn 2: - Chart title: missing Q3 label\n- Footer: missing date"
 
 
 def test_fastapi_fixture_and_artifact_routes_and_traversal_guard(tmp_path: Path) -> None:

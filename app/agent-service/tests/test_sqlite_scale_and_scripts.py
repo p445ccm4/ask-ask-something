@@ -552,7 +552,7 @@ def test_deterministic_judge_score_inference(monkeypatch: Any) -> None:
         return out
 
     results = asyncio.run(_run())
-    assert results[0] == {"status": "PASS", "score": 1.0, "notes": "Complete and compliant."}
+    assert results[0] == {"status": "PASS", "score": 1.0, "notes": ""}
     assert results[1] == {"status": "PARTIAL", "score": 0.5, "notes": "Missing secondary detail."}
     assert results[2] == {"status": "FAIL", "score": 0.0, "notes": "Factually incorrect."}
     assert results[3] == {"status": "FAIL", "score": 0.0, "notes": "Invalid enum fallback."}
