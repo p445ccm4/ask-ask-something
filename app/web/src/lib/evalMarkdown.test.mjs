@@ -3,6 +3,7 @@ import test from "node:test";
 import {
   prepareCaseReviewMarkdown,
   prepareEvalMarkdown,
+  prepareEvalReviewMarkdown,
 } from "./evalMarkdown.ts";
 
 test("prepareEvalMarkdown isolates bare URLs inside CJK punctuation and trailing prose", () => {
@@ -77,6 +78,26 @@ test("prepareEvalMarkdown promotes standalone $$...$$ lines to paragraph-separat
   );
 });
 
+test("prepareEvalReviewMarkdown escapes currency $, identifier globs/underscores, and splits inline numbered lists", () => {
+  const expectation =
+    "確保 Slide 1 使用封面版型（cov_*）、最終頁使用結尾頁版型（ty_*）、選用 dc_*/cg_09，並檢查 `$HK28.5B` 與 'HK$28.5B' 及 'HK$28'，保留 **重要** 與 *強調*。";
+  const escapedExp = prepareEvalReviewMarkdown(expectation);
+  assert.match(escapedExp, /（cov_\\\*）、最終頁使用結尾頁版型（ty_\\\*）、選用 dc_\\\*\/cg_09/);
+  assert.match(escapedExp, /`\$HK28\.5B` 與 'HK\\\$28\.5B' 及 'HK\\\$28'/);
+  assert.match(escapedExp, /\*\*重要\*\* 與 \*強調\*/);
+
+  const inlineReview =
+    "1. 違反結尾頁版型（ty_）。2. 嚴重出現占位符「Point 03」。3. 「HK285億（$HK28.5B）」被拆成「HK285億（$HK28」。";
+  assert.equal(
+    prepareEvalReviewMarkdown(inlineReview),
+    [
+      "1. 違反結尾頁版型（ty\\_）。",
+      "2. 嚴重出現占位符「Point 03」。",
+      "3. 「HK285億（\\$HK28.5B）」被拆成「HK285億（\\$HK28」。",
+    ].join("\n")
+  );
+});
+
 test("prepareCaseReviewMarkdown formats aggregated multi-turn AI Review notes as bullet points", () => {
   const input =
     "Passed 1/3 turns. Turn 2: Missing `search_hr` call（詳見http://example.com/hr）。 | Turn 3: Cited wrong fee.";
@@ -87,6 +108,21 @@ test("prepareCaseReviewMarkdown formats aggregated multi-turn AI Review notes as
       "",
       "- **Turn 2:** Missing `search_hr` call（詳見<http://example.com/hr>）。",
       "- **Turn 3:** Cited wrong fee.",
+    ].join("\n")
+  );
+
+  const nestedListInput =
+    "Passed 0/3 turns. Turn 2: 1. 第一項（ty_）。2. 「HK$28.5B」與「HK$28」。 | Turn 3: Failed export.";
+  assert.equal(
+    prepareCaseReviewMarkdown(nestedListInput),
+    [
+      "Passed 0/3 turns.",
+      "",
+      "- **Turn 2:**",
+      "",
+      "  1. 第一項（ty\\_）。",
+      "  2. 「HK\\$28.5B」與「HK\\$28」。",
+      "- **Turn 3:** Failed export.",
     ].join("\n")
   );
 

@@ -850,9 +850,7 @@
 }
 
 .eval-markdown-clamped {
-  display: -webkit-box;
-  -webkit-box-orient: vertical;
-  -webkit-line-clamp: 2;
+  max-height: 2.5rem;
   overflow: hidden;
 }
 .eval-markdown-clamped > div > * + * {

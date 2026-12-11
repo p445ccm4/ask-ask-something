@@ -6179,7 +6179,13 @@ export function EvalDashboard({
                           activeDraft.review.status,
                           "mt-0.5 size-3.5"
                         )}
-                        <div className="min-w-0 flex-1">
+                        <div
+                          className={`min-w-0 flex-1 ${
+                            judgeSummaryExpanded
+                              ? "max-h-60 overflow-y-auto pr-1"
+                              : ""
+                          }`}
+                        >
                           {draftNotes ? (
                             <EvalMarkdown
                               content={draftNotes}
@@ -6420,7 +6426,13 @@ export function EvalDashboard({
                             aria-hidden="true"
                           />
                         </span>
-                        <div className="min-w-0 flex-1 space-y-1.5">
+                        <div
+                          className={`min-w-0 flex-1 space-y-1.5 ${
+                            judgeSummaryExpanded
+                              ? "max-h-60 overflow-y-auto pr-1"
+                              : ""
+                          }`}
+                        >
                           {showRunNotes && activeIteration && (
                             <div className="space-y-0.5">
                               <div className="flex flex-wrap items-center gap-1.5 font-mono text-[11px] font-semibold text-bea-text-strong">

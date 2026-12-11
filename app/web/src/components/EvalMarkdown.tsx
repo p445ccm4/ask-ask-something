@@ -3,7 +3,7 @@
 import React, { Suspense, useMemo } from "react";
 import {
   prepareCaseReviewMarkdown,
-  prepareEvalMarkdown,
+  prepareEvalReviewMarkdown,
 } from "@/lib/evalMarkdown";
 
 const MarkdownContent = React.lazy(() =>
@@ -31,7 +31,7 @@ export const EvalMarkdown = React.memo(function EvalMarkdown({
     if (!content) return "";
     return caseNotes
       ? prepareCaseReviewMarkdown(content)
-      : prepareEvalMarkdown(content);
+      : prepareEvalReviewMarkdown(content);
   }, [content, caseNotes]);
 
   if (!prepared) return null;

@@ -305,14 +305,261 @@ function isolateUrlsInPlainText(text: string): string {
   return out.join("");
 }
 
+function isEscapedAt(text: string, idx: number): boolean {
+  let backslashes = 0;
+  for (let p = idx - 1; p >= 0 && text[p] === "\\"; p -= 1) {
+    backslashes += 1;
+  }
+  return backslashes % 2 === 1;
+}
+
+function escapeReviewSyntaxInPlainText(
+  text: string,
+  {
+    escapeSingleDollar,
+    escapeWildcardEmphasis,
+  }: { escapeSingleDollar: boolean; escapeWildcardEmphasis: boolean }
+): string {
+  if (!escapeSingleDollar && !escapeWildcardEmphasis) return text;
+  if (
+    (!escapeSingleDollar || !text.includes("$")) &&
+    (!escapeWildcardEmphasis || (!text.includes("*") && !text.includes("_")))
+  ) {
+    return text;
+  }
+
+  const out: string[] = [];
+  let i = 0;
+
+  while (i < text.length) {
+    const ch = text[i];
+
+    // 1. Preserve inline code spans (`...`, ``...``, etc.)
+    if (ch === "`" && !isEscapedAt(text, i)) {
+      let tickLen = 1;
+      while (i + tickLen < text.length && text[i + tickLen] === "`") {
+        tickLen += 1;
+      }
+      const needle = "`".repeat(tickLen);
+      let closeIdx = text.indexOf(needle, i + tickLen);
+      while (
+        closeIdx !== -1 &&
+        (text[closeIdx - 1] === "`" || text[closeIdx + tickLen] === "`")
+      ) {
+        closeIdx = text.indexOf(needle, closeIdx + tickLen);
+      }
+      if (closeIdx !== -1) {
+        out.push(text.slice(i, closeIdx + tickLen));
+        i = closeIdx + tickLen;
+        continue;
+      }
+      out.push(needle);
+      i += tickLen;
+      continue;
+    }
+
+    // 2. Preserve explicit display math ($$...$$) and LaTeX \(...\) / \[...\]
+    if (ch === "$" && text[i + 1] === "$" && !isEscapedAt(text, i)) {
+      let closeIdx = text.indexOf("$$", i + 2);
+      while (closeIdx !== -1 && isEscapedAt(text, closeIdx)) {
+        closeIdx = text.indexOf("$$", closeIdx + 2);
+      }
+      if (closeIdx !== -1) {
+        out.push(text.slice(i, closeIdx + 2));
+        i = closeIdx + 2;
+        continue;
+      }
+    }
+    if (ch === "\\" && (text[i + 1] === "(" || text[i + 1] === "[") && !isEscapedAt(text, i)) {
+      const closeDelim = text[i + 1] === "(" ? "\\)" : "\\]";
+      const closeIdx = text.indexOf(closeDelim, i + 2);
+      if (closeIdx !== -1) {
+        out.push(text.slice(i, closeIdx + 2));
+        i = closeIdx + 2;
+        continue;
+      }
+    }
+
+    // 3. Preserve autolinks <http...> and link/image URL destinations ](url)
+    if (ch === "<" && /^https?:\/\//i.test(text.slice(i + 1))) {
+      const closeAngle = text.indexOf(">", i + 1);
+      if (closeAngle !== -1 && !text.slice(i + 1, closeAngle).includes("\n")) {
+        out.push(text.slice(i, closeAngle + 1));
+        i = closeAngle + 1;
+        continue;
+      }
+    }
+    if (ch === "]" && text[i + 1] === "(" && !isEscapedAt(text, i)) {
+      let depth = 1;
+      let p = i + 2;
+      while (p < text.length && depth > 0 && text[p] !== "\n") {
+        if (text[p] === "\\" && p + 1 < text.length) {
+          p += 2;
+          continue;
+        }
+        if (text[p] === "(") depth += 1;
+        else if (text[p] === ")") depth -= 1;
+        p += 1;
+      }
+      if (depth === 0) {
+        out.push(text.slice(i, p));
+        i = p;
+        continue;
+      }
+    }
+
+    // 4. Escape single currency/literal `$` so remark-math does not garble prose
+    if (
+      escapeSingleDollar &&
+      ch === "$" &&
+      text[i + 1] !== "$" &&
+      !isEscapedAt(text, i)
+    ) {
+      out.push("\\$");
+      i += 1;
+      continue;
+    }
+
+    // 5. Escape identifier glob wildcards (e.g. cov_*, ty_*, dc_*, *.pptx) and trailing identifier underscores (cov_), (ty_)
+    if (escapeWildcardEmphasis && !isEscapedAt(text, i)) {
+      if (ch === "*" && text[i - 1] !== "*" && text[i + 1] !== "*") {
+        const prev = i > 0 ? text[i - 1] : "";
+        const next = i + 1 < text.length ? text[i + 1] : "";
+        const adjacentToUnderscore = prev === "_" || next === "_";
+        const extGlob =
+          (!prev || !/[*\w]/.test(prev)) &&
+          /^\.[A-Za-z0-9]{1,10}(?=$|[^A-Za-z0-9_])/.test(text.slice(i + 1));
+        if (adjacentToUnderscore || extGlob) {
+          out.push("\\*");
+          i += 1;
+          continue;
+        }
+      }
+
+      if (ch === "_") {
+        const prev = i > 0 ? text[i - 1] : "";
+        const next = i + 1 < text.length ? text[i + 1] : "";
+        if (
+          /[A-Za-z0-9]/.test(prev) &&
+          /[)）\]】」』,，.。;；:：!?/]/.test(next)
+        ) {
+          out.push("\\_");
+          i += 1;
+          continue;
+        }
+      }
+    }
+
+    out.push(ch);
+    i += 1;
+  }
+
+  return out.join("");
+}
+
+/**
+ * Splits single-line sequential numbered lists (e.g. `1. Foo。2. Bar。3. Baz`)
+ * into proper Markdown list lines when a line starts with `1. ` and sequential
+ * markers `2. `, `3. `, ... appear outside inline code after sentence punctuation.
+ */
+function splitSequentialInlineListLine(line: string): string[] | null {
+  const trimmed = line.trim();
+  if (!/^1\.\s+/.test(trimmed)) return null;
+
+  const splitPoints: number[] = [];
+  let expected = 2;
+  let i = 0;
+
+  while (i < trimmed.length) {
+    const ch = trimmed[i];
+    if (ch === "`" && !isEscapedAt(trimmed, i)) {
+      let tickLen = 1;
+      while (i + tickLen < trimmed.length && trimmed[i + tickLen] === "`") {
+        tickLen += 1;
+      }
+      const needle = "`".repeat(tickLen);
+      let closeIdx = trimmed.indexOf(needle, i + tickLen);
+      while (
+        closeIdx !== -1 &&
+        (trimmed[closeIdx - 1] === "`" || trimmed[closeIdx + tickLen] === "`")
+      ) {
+        closeIdx = trimmed.indexOf(needle, closeIdx + tickLen);
+      }
+      i = closeIdx !== -1 ? closeIdx + tickLen : i + tickLen;
+      continue;
+    }
+
+    if (i > 0) {
+      const prefix = `${expected}. `;
+      if (trimmed.startsWith(prefix, i)) {
+        // Require sentence-ending punctuation (immediately before CJK/fullwidth or + whitespace for ASCII)
+        const beforeSlice = trimmed.slice(Math.max(0, i - 6), i);
+        const matchesBoundary =
+          /[。；！？）」』】]\s*$/.test(beforeSlice) ||
+          /[.;!?)"':]\s+$/.test(beforeSlice);
+        if (matchesBoundary) {
+          splitPoints.push(i);
+          expected += 1;
+          i += prefix.length;
+          continue;
+        }
+      }
+    }
+
+    i += 1;
+  }
+
+  if (splitPoints.length === 0) return null;
+
+  const items: string[] = [];
+  let start = 0;
+  for (const pt of splitPoints) {
+    const part = trimmed.slice(start, pt).trimEnd();
+    if (part) items.push(part);
+    start = pt;
+  }
+  const tail = trimmed.slice(start).trimEnd();
+  if (tail) items.push(tail);
+  return items.length > 1 ? items : null;
+}
+
+function splitInlineNumberedListsInPlainSegment(segment: string): string {
+  const lines = segment.split("\n");
+  const out: string[] = [];
+  for (const line of lines) {
+    const items = splitSequentialInlineListLine(line);
+    if (items) {
+      out.push(...items);
+    } else {
+      out.push(line);
+    }
+  }
+  return out.join("\n");
+}
+
+export interface PrepareEvalMarkdownOptions {
+  escapeSingleDollar?: boolean;
+  escapeWildcardEmphasis?: boolean;
+  splitInlineNumberedLists?: boolean;
+}
+
 /**
  * Prepares Eval assistant markdown text for rendering:
  * - Normalizes standalone `$$...$$` display-math blocks outside fenced code blocks
  * - Wraps bare URLs in `<...>` outside code/math/existing links so CJK prose
  *   cannot be absorbed by GFM autolink literals.
  */
-export function prepareEvalMarkdown(markdown: string): string {
+export function prepareEvalMarkdown(
+  markdown: string,
+  options: PrepareEvalMarkdownOptions = {}
+): string {
   if (!markdown) return markdown;
+
+  const {
+    escapeSingleDollar = false,
+    escapeWildcardEmphasis = false,
+    splitInlineNumberedLists = false,
+  } = options;
 
   const lines = markdown.split("\n");
   const chunks: string[] = [];
@@ -325,7 +572,14 @@ export function prepareEvalMarkdown(markdown: string): string {
     plainLines = [];
     const withMath = normalizeDisplayMathSegment(raw);
     const withUrls = isolateUrlsInPlainText(withMath);
-    chunks.push(withUrls);
+    const withLists = splitInlineNumberedLists
+      ? splitInlineNumberedListsInPlainSegment(withUrls)
+      : withUrls;
+    const escaped = escapeReviewSyntaxInPlainText(withLists, {
+      escapeSingleDollar,
+      escapeWildcardEmphasis,
+    });
+    chunks.push(escaped);
   };
 
   for (const line of lines) {
@@ -350,6 +604,20 @@ export function prepareEvalMarkdown(markdown: string): string {
   return chunks.join("\n");
 }
 
+const REVIEW_MARKDOWN_OPTIONS: PrepareEvalMarkdownOptions = {
+  escapeSingleDollar: true,
+  escapeWildcardEmphasis: true,
+  splitInlineNumberedLists: true,
+};
+
+/**
+ * Prepares turn-level AI Review notes and Expected Answers for Markdown rendering:
+ * escapes currency `$` and identifier globs (`cov_*`, `ty_*`) and splits inline numbered lists.
+ */
+export function prepareEvalReviewMarkdown(markdown: string): string {
+  return prepareEvalMarkdown(markdown, REVIEW_MARKDOWN_OPTIONS);
+}
+
 const AGGREGATED_CASE_NOTES_RE =
   /^(Passed\s+\d+\/\d+\s+turns\.)\s+(Turn\s+\d+:[\s\S]*)$/;
 const TURN_NOTE_SPLIT_RE = /\s*\|\s*(?=Turn\s+\d+:)/;
@@ -359,12 +627,20 @@ function formatTurnNoteListItem(segment: string): string {
   const m = segment.trim().match(TURN_NOTE_PREFIX_RE);
   if (!m) return `- ${segment.trim()}`;
   const body = m[2].trim();
-  return body ? `- **${m[1]}** ${body}` : `- **${m[1]}**`;
+  if (!body) return `- **${m[1]}**`;
+  const inlineItems = !body.includes("\n")
+    ? splitSequentialInlineListLine(body)
+    : null;
+  if (inlineItems) {
+    const indented = inlineItems.map((item) => `  ${item}`).join("\n");
+    return `- **${m[1]}**\n\n${indented}`;
+  }
+  return `- **${m[1]}** ${body}`;
 }
 
 /**
  * Formats aggregated case-level AI Review notes (`Passed X/Y turns. Turn 1: ... | Turn 2: ...`)
- * into structured Markdown before applying `prepareEvalMarkdown` URL/math normalization.
+ * into structured Markdown before applying review-safe URL/currency/glob normalization.
  */
 export function prepareCaseReviewMarkdown(notes: string): string {
   if (!notes) return notes;
@@ -378,7 +654,10 @@ export function prepareCaseReviewMarkdown(notes: string): string {
       .map((part) => part.trim())
       .filter(Boolean)
       .map(formatTurnNoteListItem);
-    return prepareEvalMarkdown(`${summary}\n\n${items.join("\n")}`);
+    return prepareEvalMarkdown(
+      `${summary}\n\n${items.join("\n")}`,
+      REVIEW_MARKDOWN_OPTIONS
+    );
   }
 
   if (TURN_NOTE_SPLIT_RE.test(trimmed)) {
@@ -387,8 +666,8 @@ export function prepareCaseReviewMarkdown(notes: string): string {
       .map((part) => part.trim())
       .filter(Boolean)
       .map(formatTurnNoteListItem);
-    return prepareEvalMarkdown(items.join("\n"));
+    return prepareEvalMarkdown(items.join("\n"), REVIEW_MARKDOWN_OPTIONS);
   }
 
-  return prepareEvalMarkdown(notes);
+  return prepareEvalMarkdown(notes, REVIEW_MARKDOWN_OPTIONS);
 }
