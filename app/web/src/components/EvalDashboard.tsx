@@ -460,6 +460,7 @@ export function EvalDashboard({
   // Dropdown & popover open states
   const [exportMenuOpen, setExportMenuOpen] = useState(false);
   const [runMenuOpen, setRunMenuOpen] = useState(false);
+  const [batchRunMenuOpen, setBatchRunMenuOpen] = useState(false);
   const [sidebarFilterOpen, setSidebarFilterOpen] = useState(false);
   const [detailRunMenuOpen, setDetailRunMenuOpen] = useState(false);
   const [detailExportMenuOpen, setDetailExportMenuOpen] = useState(false);
@@ -500,6 +501,7 @@ export function EvalDashboard({
 
   const exportMenuRef = useRef<HTMLDivElement | null>(null);
   const runMenuRef = useRef<HTMLDivElement | null>(null);
+  const batchRunMenuRef = useRef<HTMLDivElement | null>(null);
   const sidebarFilterRef = useRef<HTMLDivElement | null>(null);
   const detailRunMenuRef = useRef<HTMLDivElement | null>(null);
   const detailExportMenuRef = useRef<HTMLDivElement | null>(null);
@@ -741,6 +743,7 @@ export function EvalDashboard({
     setDetailRunMenuOpen(false);
     setDetailExportMenuOpen(false);
     setDraftActionMenuOpen(false);
+    setBatchRunMenuOpen(false);
   }, []);
 
   // Outside-click & Escape dismissal for all dropdowns/popovers
@@ -751,7 +754,8 @@ export function EvalDashboard({
       sidebarFilterOpen ||
       detailRunMenuOpen ||
       detailExportMenuOpen ||
-      draftActionMenuOpen;
+      draftActionMenuOpen ||
+      batchRunMenuOpen;
     if (!anyOpen) return;
 
     const refs = [
@@ -761,6 +765,7 @@ export function EvalDashboard({
       detailRunMenuRef,
       detailExportMenuRef,
       draftActionMenuRef,
+      batchRunMenuRef,
     ];
 
     const onDocMouseDown = (e: MouseEvent) => {
@@ -784,6 +789,7 @@ export function EvalDashboard({
     detailRunMenuOpen,
     detailExportMenuOpen,
     draftActionMenuOpen,
+    batchRunMenuOpen,
     closeAllMenus,
   ]);
 
@@ -996,7 +1002,14 @@ export function EvalDashboard({
     setCheckedCaseIds(new Set());
     setArchiveConfirmIds(null);
     setArchiveError(null);
+    setBatchRunMenuOpen(false);
   }, [caseViewMode, effectiveJobId]);
+
+  useEffect(() => {
+    if (checkedCaseIds.size === 0) {
+      setBatchRunMenuOpen(false);
+    }
+  }, [checkedCaseIds.size]);
 
   // Abort all in-flight draft streams on unmount
   useEffect(() => {
@@ -1474,6 +1487,18 @@ export function EvalDashboard({
     () => orderSelectedCaseIds(checkedCaseIds, displayCases),
     [checkedCaseIds, displayCases]
   );
+
+  const selectedHasEvaluated = useMemo(() => {
+    if (selectedOrderedIds.length === 0) return false;
+    const selectedSet = new Set(selectedOrderedIds);
+    return displayCases.some(
+      (c) =>
+        selectedSet.has(c.id) &&
+        ((c.status || "PENDING").toUpperCase() !== "PENDING" ||
+          (c.runs_count || 0) > 0 ||
+          typeof c.score === "number")
+    );
+  }, [selectedOrderedIds, displayCases]);
 
   useEffect(() => {
     const el = selectAllCheckboxRef.current;
@@ -5402,30 +5427,31 @@ export function EvalDashboard({
                 </div>
               </div>
 
-              {/* Select All & Contextual Batch Action Bar */}
-              {!effectiveJobId && !isViewingLiveRun && displayCases.length > 0 && (
-                <div className="border-b border-bea-border bg-bea-card/75 px-3 py-2">
-                  <div className="flex items-center justify-between gap-2">
-                    <label className="inline-flex cursor-pointer items-center gap-2 text-xs font-medium text-bea-text-primary select-none">
-                      <input
-                        ref={selectAllCheckboxRef}
-                        type="checkbox"
-                        checked={selectionState.allVisibleSelected}
-                        onChange={() =>
-                          setCheckedCaseIds((prev) =>
-                            toggleSelectAllVisible(visibleCaseIds, prev)
-                          )
-                        }
-                        aria-label="Select all visible test cases"
-                        className="checkbox"
-                      />
-                      <span>
-                        {checkedCaseIds.size > 0
-                          ? `${checkedCaseIds.size} selected`
-                          : `Select all (${displayCases.length})`}
-                      </span>
-                    </label>
-                    {checkedCaseIds.size > 0 && (
+              {/* Select All & Contextual Batch Action Bar (visible once >=1 case is checked) */}
+              {!effectiveJobId &&
+                !isViewingLiveRun &&
+                displayCases.length > 0 &&
+                checkedCaseIds.size > 0 && (
+                  <div className="border-b border-bea-border bg-bea-card/75 px-3 py-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <label className="inline-flex cursor-pointer items-center gap-2 text-xs font-medium text-bea-text-primary select-none">
+                        <input
+                          ref={selectAllCheckboxRef}
+                          type="checkbox"
+                          checked={selectionState.allVisibleSelected}
+                          onChange={() =>
+                            setCheckedCaseIds((prev) =>
+                              toggleSelectAllVisible(visibleCaseIds, prev)
+                            )
+                          }
+                          aria-label="Select all visible test cases"
+                          className="checkbox"
+                        />
+                        <span>
+                          Select all ({checkedCaseIds.size}/
+                          {displayCases.length})
+                        </span>
+                      </label>
                       <button
                         type="button"
                         onClick={() => setCheckedCaseIds(new Set())}
@@ -5433,79 +5459,185 @@ export function EvalDashboard({
                       >
                         <span>Clear</span>
                       </button>
-                    )}
-                  </div>
+                    </div>
 
-                  {checkedCaseIds.size > 0 && (
                     <div className="mt-2 flex flex-wrap items-center gap-1.5">
                       {caseViewMode === "active" ? (
                         <>
-                          <select
-                            aria-label="Repeat runs for selected cases"
-                            value={suiteRunCount}
-                            onChange={(e) =>
-                              setSuiteRunCount(
-                                clampRunCount(parseInt(e.target.value, 10) || 1)
-                              )
-                            }
-                            className="input input-sm h-7 w-16 px-1.5 py-0 font-mono text-[11px]"
+                          {/* Consolidated Batch Run / Rerun Dropdown */}
+                          <div
+                            className="relative min-w-0 flex-1"
+                            ref={batchRunMenuRef}
                           >
-                            {!RUN_PRESETS.includes(
-                              suiteRunCount as (typeof RUN_PRESETS)[number]
-                            ) && (
-                              <option value={suiteRunCount}>
-                                {suiteRunCount}x
-                              </option>
-                            )}
-                            {RUN_PRESETS.map((n) => (
-                              <option key={n} value={n}>
-                                {n}x
-                              </option>
-                            ))}
-                          </select>
-                          <button
-                            type="button"
-                            disabled={
-                              Boolean(isStartingRun) ||
-                              !overview?.has_config ||
-                              selectedOrderedIds.length === 0
-                            }
-                            onClick={() =>
-                              requestStartRun(
-                                {
-                                  suite_id: resolvedSuiteId,
-                                  case_ids: formatCaseIdsParam(selectedOrderedIds),
-                                  runs: suiteRunCount,
-                                },
-                                `${selectedOrderedIds.length} selected ${
-                                  selectedOrderedIds.length === 1
-                                    ? "case"
-                                    : "cases"
-                                }${
-                                  suiteRunCount > 1
-                                    ? ` · ${suiteRunCount}x`
-                                    : ""
-                                }`
-                              )
-                            }
-                            className="btn btn-sm btn-primary min-w-0 flex-1"
-                          >
-                            {isStartingRun ? (
-                              <Loader2
-                                className="size-3.5 shrink-0 animate-spin"
+                            <button
+                              type="button"
+                              disabled={
+                                Boolean(isStartingRun) ||
+                                !overview?.has_config ||
+                                selectedOrderedIds.length === 0
+                              }
+                              aria-haspopup="menu"
+                              aria-expanded={batchRunMenuOpen}
+                              onClick={() => {
+                                const next = !batchRunMenuOpen;
+                                closeAllMenus();
+                                setBatchRunMenuOpen(next);
+                              }}
+                              title={
+                                isStartingRun
+                                  ? "Starting test run..."
+                                  : selectedHasEvaluated
+                                    ? "Rerun selected cases (1x, 5x, 10x, or custom N)"
+                                    : "Run selected cases (1x, 5x, 10x, or custom N)"
+                              }
+                              aria-label={
+                                selectedHasEvaluated
+                                  ? `Rerun ${selectedOrderedIds.length} selected cases`
+                                  : `Run ${selectedOrderedIds.length} selected cases`
+                              }
+                              className="btn btn-sm btn-primary w-full"
+                            >
+                              {isStartingRun ? (
+                                <Loader2
+                                  className="size-3.5 shrink-0 animate-spin"
+                                  aria-hidden="true"
+                                />
+                              ) : selectedHasEvaluated ? (
+                                <RotateCcw
+                                  className="size-3.5 shrink-0"
+                                  aria-hidden="true"
+                                />
+                              ) : (
+                                <Play
+                                  className="size-3.5 shrink-0"
+                                  aria-hidden="true"
+                                />
+                              )}
+                              <span className="truncate">
+                                {selectedHasEvaluated ? "Rerun" : "Run"} (
+                                {selectedOrderedIds.length})
+                              </span>
+                              <ChevronDown
+                                className={`size-3.5 shrink-0 transition-transform ${
+                                  batchRunMenuOpen ? "rotate-180" : ""
+                                }`}
                                 aria-hidden="true"
                               />
-                            ) : (
-                              <Play
-                                className="size-3.5 shrink-0"
-                                aria-hidden="true"
-                              />
+                            </button>
+
+                            {batchRunMenuOpen && (
+                              <div
+                                onClick={(e) => e.stopPropagation()}
+                                className="dropdown-menu absolute left-0 z-30 mt-1.5 w-72 p-2"
+                              >
+                                {/* Arbitrary N-Run Selector */}
+                                <div className="mb-2 space-y-1.5 rounded-lg border border-bea-border bg-bea-surface-subtle p-2">
+                                  <div className="flex items-center justify-between text-[11px] font-semibold text-bea-text-secondary">
+                                    <span className="inline-flex items-center gap-1.5">
+                                      <FlaskConical
+                                        className="size-3.5 shrink-0 text-bea-teal"
+                                        aria-hidden="true"
+                                      />
+                                      <span>Repeat Runs (N)</span>
+                                    </span>
+                                    <span className="font-mono text-bea-text-strong">
+                                      {suiteRunCount}x
+                                    </span>
+                                  </div>
+                                  <div className="flex items-center gap-1">
+                                    {RUN_PRESETS.map((n) => (
+                                      <button
+                                        key={n}
+                                        type="button"
+                                        onClick={() => setSuiteRunCount(n)}
+                                        className={`btn btn-sm flex-1 px-1.5 font-mono ${
+                                          suiteRunCount === n
+                                            ? "btn-primary"
+                                            : "btn-secondary"
+                                        }`}
+                                      >
+                                        <span>{n}x</span>
+                                      </button>
+                                    ))}
+                                    <input
+                                      type="number"
+                                      min={1}
+                                      max={1000}
+                                      value={suiteRunCount}
+                                      aria-label="Custom batch run count"
+                                      onChange={(e) => {
+                                        const v = parseInt(e.target.value, 10);
+                                        setSuiteRunCount(
+                                          Number.isNaN(v)
+                                            ? 1
+                                            : clampRunCount(v)
+                                        );
+                                      }}
+                                      className="input input-sm w-16 px-1.5 py-0.5 text-center font-mono text-[11px]"
+                                    />
+                                  </div>
+                                </div>
+
+                                <button
+                                  type="button"
+                                  disabled={
+                                    Boolean(isStartingRun) ||
+                                    !overview?.has_config ||
+                                    selectedOrderedIds.length === 0
+                                  }
+                                  onClick={() => {
+                                    setBatchRunMenuOpen(false);
+                                    requestStartRun(
+                                      {
+                                        suite_id: resolvedSuiteId,
+                                        case_ids:
+                                          formatCaseIdsParam(
+                                            selectedOrderedIds
+                                          ),
+                                        runs: suiteRunCount,
+                                      },
+                                      `${selectedOrderedIds.length} selected ${
+                                        selectedOrderedIds.length === 1
+                                          ? "case"
+                                          : "cases"
+                                      }${
+                                        suiteRunCount > 1
+                                          ? ` · ${suiteRunCount}x`
+                                          : ""
+                                      }`
+                                    );
+                                  }}
+                                  className="dropdown-item text-xs disabled:cursor-not-allowed disabled:opacity-45"
+                                >
+                                  <span className="inline-flex items-center gap-2">
+                                    {selectedHasEvaluated ? (
+                                      <RotateCcw
+                                        className="size-3.5 shrink-0 text-solar-red"
+                                        aria-hidden="true"
+                                      />
+                                    ) : (
+                                      <Play
+                                        className="size-3.5 shrink-0 text-solar-red"
+                                        aria-hidden="true"
+                                      />
+                                    )}
+                                    <span>
+                                      {selectedHasEvaluated
+                                        ? "Rerun Selected Cases"
+                                        : "Run Selected Cases"}
+                                      {suiteRunCount > 1
+                                        ? ` (${suiteRunCount}x)`
+                                        : ""}
+                                    </span>
+                                  </span>
+                                  <span className="font-mono text-[11px] text-bea-text-secondary tabular-nums">
+                                    {selectedOrderedIds.length * suiteRunCount}
+                                  </span>
+                                </button>
+                              </div>
                             )}
-                            <span className="truncate">
-                              Run ({selectedOrderedIds.length}
-                              {suiteRunCount > 1 ? ` · ${suiteRunCount}x` : ""})
-                            </span>
-                          </button>
+                          </div>
+
                           <button
                             type="button"
                             disabled={
@@ -5549,9 +5681,8 @@ export function EvalDashboard({
                         </button>
                       )}
                     </div>
-                  )}
-                </div>
-              )}
+                  </div>
+                )}
 
               {/* Scrollable Case List (Unsaved Drafts at top in Working view, then Saved SQLite Cases) */}
               <div className="flex-1 space-y-2 overflow-y-auto p-3">
@@ -5626,21 +5757,23 @@ export function EvalDashboard({
                           >
                             <div className="flex items-center justify-between gap-2">
                               <div className="flex min-w-0 items-center gap-1.5">
-                                <span
-                                  aria-hidden="true"
-                                  title={
-                                    d.streaming
-                                      ? "Streaming response"
-                                      : d.judging
-                                      ? "Running AI Review"
-                                      : `Status: ${d.review?.status || "PENDING"}`
-                                  }
-                                  className={`size-2 shrink-0 rounded-full ${
-                                    d.streaming || d.judging
-                                      ? "animate-pulse bg-solar-orange"
-                                      : getStatusDotClass(d.review?.status)
-                                  }`}
-                                />
+                                <div className="flex size-4 shrink-0 items-center justify-center">
+                                  <span
+                                    aria-hidden="true"
+                                    title={
+                                      d.streaming
+                                        ? "Streaming response"
+                                        : d.judging
+                                          ? "Running AI Review"
+                                          : `Status: ${d.review?.status || "PENDING"}`
+                                    }
+                                    className={`size-2 shrink-0 rounded-full ${
+                                      d.streaming || d.judging
+                                        ? "animate-pulse bg-solar-orange"
+                                        : getStatusDotClass(d.review?.status)
+                                    }`}
+                                  />
+                                </div>
                                 <span className="truncate font-mono text-xs leading-none font-bold text-bea-text-strong">
                                   {d.draftId}
                                 </span>
@@ -5682,8 +5815,8 @@ export function EvalDashboard({
                                 {d.streaming
                                   ? "Streaming..."
                                   : d.judging
-                                  ? "AI Reviewing..."
-                                  : d.review?.notes || "Playground draft"}
+                                    ? "AI Reviewing..."
+                                    : d.review?.notes || "Playground draft"}
                               </span>
                             </div>
                           </button>
@@ -5742,37 +5875,49 @@ export function EvalDashboard({
                         >
                           <div className="flex items-center justify-between gap-2">
                             <div className="flex min-w-0 items-center gap-1.5">
-                              {showCheckboxAndActions && (
-                                <label
-                                  onClick={(e) => e.stopPropagation()}
-                                  className="inline-flex shrink-0 cursor-pointer items-center"
-                                >
-                                  <input
-                                    type="checkbox"
-                                    checked={isChecked}
-                                    onChange={() =>
-                                      setCheckedCaseIds((prev) =>
-                                        toggleCaseSelection(prev, c.id)
-                                      )
-                                    }
-                                    aria-label={`Select ${c.id}`}
-                                    className="checkbox"
-                                  />
-                                </label>
-                              )}
-                              <span
-                                aria-hidden="true"
-                                title={
-                                  liveProg
-                                    ? `Running: ${liveBadge}`
-                                    : `Status: ${c.status || "PENDING"}`
-                                }
-                                className={`size-2 shrink-0 rounded-full ${
-                                  liveProg
-                                    ? "animate-pulse bg-solar-orange"
-                                    : getStatusDotClass(c.status)
-                                }`}
-                              />
+                              <div className="relative flex size-4 shrink-0 items-center justify-center">
+                                <span
+                                  aria-hidden="true"
+                                  title={
+                                    liveProg
+                                      ? `Running: ${liveBadge}`
+                                      : `Status: ${c.status || "PENDING"}`
+                                  }
+                                  className={`size-2 shrink-0 rounded-full transition-opacity ${
+                                    liveProg
+                                      ? "animate-pulse bg-solar-orange"
+                                      : getStatusDotClass(c.status)
+                                  } ${
+                                    showCheckboxAndActions
+                                      ? isChecked
+                                        ? "opacity-0"
+                                        : "opacity-100 group-hover/case-card:opacity-0 group-focus-visible/case-card:opacity-0 group-focus-within/case-card:opacity-0 [@media(hover:none)]:opacity-0"
+                                      : "opacity-100"
+                                  }`}
+                                />
+                                {showCheckboxAndActions && (
+                                  <label
+                                    onClick={(e) => e.stopPropagation()}
+                                    className="absolute inset-0 flex cursor-pointer items-center justify-center"
+                                  >
+                                    <input
+                                      type="checkbox"
+                                      checked={isChecked}
+                                      onChange={() =>
+                                        setCheckedCaseIds((prev) =>
+                                          toggleCaseSelection(prev, c.id)
+                                        )
+                                      }
+                                      aria-label={`Select ${c.id}`}
+                                      className={`checkbox transition-opacity ${
+                                        isChecked
+                                          ? "opacity-100"
+                                          : "opacity-0 group-hover/case-card:opacity-100 group-focus-visible/case-card:opacity-100 group-focus-within/case-card:opacity-100 focus-visible:opacity-100 [@media(hover:none)]:opacity-100"
+                                      }`}
+                                    />
+                                  </label>
+                                )}
+                              </div>
                               <span className="truncate font-mono text-xs font-bold text-bea-text-strong">
                                 {c.id}
                               </span>
