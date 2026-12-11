@@ -3016,27 +3016,47 @@ async def run_eval_batch(
                     if target_turn is not None
                     else len(turns)
                 )
-                if on_progress is not None:
-                    await _invoke_hook(
-                        on_progress,
-                        {
-                            "case_id": q_id,
-                            "run_index": run_idx,
-                            "total_runs": total_runs,
-                            "case_index": case_idx,
-                            "total_cases": total_cases,
-                            "stage": "started",
-                            "current_turn": 0,
-                            "total_turns": planned_turns,
-                            "started_at": time.time(),
-                        },
-                    )
+
+                async def _emit_progress(
+                    stage: str,
+                    current_turn: int,
+                    *,
+                    started_at: float | None = None,
+                ) -> None:
+                    if on_progress is None:
+                        return
+                    ev: dict[str, Any] = {
+                        "case_id": q_id,
+                        "run_index": run_idx,
+                        "total_runs": total_runs,
+                        "case_index": case_idx,
+                        "total_cases": total_cases,
+                        "stage": stage,
+                        "current_turn": current_turn,
+                        "total_turns": planned_turns,
+                    }
+                    if started_at is not None:
+                        ev["started_at"] = started_at
+                    await _invoke_hook(on_progress, ev)
+
+                await _emit_progress("started", 0, started_at=time.time())
 
                 history_turns: list[dict[str, str]] = []
                 turn_records: list[dict[str, Any]] = []
                 runtime_atts_by_turn: list[list[dict[str, Any]]] = []
                 replayed_turn_indices: set[int] = set()
                 cached_map = cached_turns_by_id.get(q_id, {})
+
+                has_any_expected = any(
+                    bool(
+                        merge_expected_fields(
+                            cached_map[t_i]
+                            if (target_turn is not None and t_i < target_turn and t_i in cached_map)
+                            else t_item
+                        )
+                    )
+                    for t_i, t_item in enumerate(turns[:planned_turns], 1)
+                )
 
                 default_adk_user = (
                     f"ask-eval-{job_id}-{q_id}-r{run_idx}"
@@ -3051,11 +3071,8 @@ async def run_eval_batch(
                 saw_tools_or_deltas = False
                 saw_artifact_urls = False
 
-                eff_suite_id = suite_id or "adhoc"
-                run_tag = f"{job_id or 'batch'}_r{run_idx}_{_safe_path_segment(q_id)}"
-                gcloud_acct = (config.get("auth") or {}).get("gcloud_account")
-
                 if use_adk_session:
+                    await _emit_progress("creating_session", 0)
                     try:
                         adk_session_id = await _create_adk_session(
                             http_client,
@@ -3068,19 +3085,236 @@ async def run_eval_batch(
                     except Exception as exc:
                         session_error = f"ADK create_session failed: {exc}"
 
-                try:
-                    for t_idx, turn in enumerate(turns, 1):
-                        if target_turn is not None and t_idx > target_turn:
-                            break
+                eff_suite_id = suite_id or "adhoc"
+                run_tag = f"{job_id or 'batch'}_r{run_idx}_{_safe_path_segment(q_id)}"
+                gcloud_acct = (config.get("auth") or {}).get("gcloud_account")
 
-                        question = turn["question"]
-                        if target_turn is not None and t_idx < target_turn and t_idx in cached_map:
-                            cached_tr = cached_map[t_idx]
-                            cached_text = (cached_tr.get("raw_response") or {}).get("text", "")
-                            history_turns.append({"question": question, "answer": cached_text})
-                            turn_records.append(cached_tr)
-                            runtime_atts_by_turn.append([])
-                            replayed_turn_indices.add(len(turn_records) - 1)
+                judge_tasks: dict[int, asyncio.Task[dict[str, Any] | None]] = {}
+
+                async def _judge_single_turn(
+                    idx_tr: int,
+                    tr_ref: dict[str, Any],
+                    history_snapshot: list[dict[str, Any]],
+                    runtime_atts_snap: list[dict[str, Any]],
+                    *,
+                    emit_start: bool,
+                ) -> dict[str, Any] | None:
+                    t_num = int(tr_ref["turn"])
+                    if emit_start and on_turn_event is not None:
+                        await _invoke_hook(
+                            on_turn_event,
+                            {
+                                "type": "turn_review_started",
+                                "case_id": q_id,
+                                "run_index": run_idx,
+                                "turn": t_num,
+                                "total_turns": planned_turns,
+                            },
+                        )
+                    eval_input = dict(tr_ref)
+                    eval_input["id"] = f"{q_id} (Turn {t_num})"
+                    if runtime_atts_snap:
+                        eval_input["_runtime_attachments"] = runtime_atts_snap
+                    review = await evaluate_turn_result(
+                        record=eval_input,
+                        history=history_snapshot,
+                        agent_name=agent_name,
+                        judge_cfg=judge_cfg,
+                        domain_rubric=domain_rubric,
+                        judge_semaphore=judge_semaphore,
+                        judge_rate_limiter=judge_limiter,
+                    )
+                    tr_ref["eval_review"] = review
+                    if on_turn_event is not None:
+                        await _invoke_hook(
+                            on_turn_event,
+                            {
+                                "type": "turn_reviewed",
+                                "case_id": q_id,
+                                "run_index": run_idx,
+                                "turn": t_num,
+                                "total_turns": planned_turns,
+                                "eval_review": review,
+                            },
+                        )
+                    return review
+
+                judge_finished = False
+                try:
+                    try:
+                        for t_idx, turn in enumerate(turns, 1):
+                            if target_turn is not None and t_idx > target_turn:
+                                break
+
+                            question = turn["question"]
+                            if target_turn is not None and t_idx < target_turn and t_idx in cached_map:
+                                cached_tr = cached_map[t_idx]
+                                cached_text = (cached_tr.get("raw_response") or {}).get("text", "")
+                                history_turns.append({"question": question, "answer": cached_text})
+                                turn_records.append(cached_tr)
+                                runtime_atts_by_turn.append([])
+                                replayed_turn_indices.add(len(turn_records) - 1)
+                                if on_turn_event is not None:
+                                    await _invoke_hook(
+                                        on_turn_event,
+                                        {
+                                            "type": "turn_completed",
+                                            "case_id": q_id,
+                                            "run_index": run_idx,
+                                            "turn": t_idx,
+                                            "total_turns": planned_turns,
+                                            "turn_record": cached_tr,
+                                            "reviewing": False,
+                                        },
+                                    )
+                                continue
+
+                            persisted_atts, runtime_atts = await asyncio.to_thread(
+                                _resolve_turn_attachments,
+                                turn.get("attachments"),
+                                eff_fixtures_dir,
+                                max_bytes=max_att_bytes,
+                            )
+
+                            await _emit_progress("running_turn", t_idx)
+                            if on_turn_event is not None:
+                                await _invoke_hook(
+                                    on_turn_event,
+                                    {
+                                        "type": "turn_started",
+                                        "case_id": q_id,
+                                        "run_index": run_idx,
+                                        "turn": t_idx,
+                                        "total_turns": planned_turns,
+                                        "question": question,
+                                        "expected": turn["expected"],
+                                        "expected_answer": turn["expected_answer"],
+                                        "expected_behavior": turn["expected_behavior"],
+                                        "attachments": persisted_atts,
+                                    },
+                                )
+
+                            if session_error:
+                                raw_response: dict[str, Any] = {
+                                    "text": "",
+                                    "sources": [],
+                                    "error": session_error,
+                                }
+                            else:
+                                async def _handle_stream_event(ev: dict[str, Any]) -> None:
+                                    if on_turn_event is None:
+                                        return
+                                    ev_type = str(ev.get("type") or "")
+                                    mapped_type = {
+                                        "delta": "turn_delta",
+                                        "tool_event": "turn_tool_event",
+                                        "sources": "turn_sources",
+                                        "reset": "turn_reset",
+                                    }.get(ev_type)
+                                    if not mapped_type:
+                                        return
+                                    payload_ev = {
+                                        **ev,
+                                        "type": mapped_type,
+                                        "case_id": q_id,
+                                        "run_index": run_idx,
+                                        "turn": t_idx,
+                                        "total_turns": planned_turns,
+                                    }
+                                    await _invoke_hook(on_turn_event, payload_ev)
+
+                                exec_data = await execute_turn(
+                                    history_turns=list(history_turns),
+                                    question=question,
+                                    client=http_client,
+                                    config=config,
+                                    explicit_token=explicit_token,
+                                    adapter=adapter,
+                                    rate_limiter=agent_limiter,
+                                    session_id=adk_session_id,
+                                    user_id=adk_user_id if req_format == "adk-reasoning-engine" else None,
+                                    attachments=runtime_atts or None,
+                                    on_stream_event=_handle_stream_event if on_turn_event is not None else None,
+                                )
+                                raw_response = exec_data["raw_response"]
+
+                            if (
+                                raw_response.get("tool_calls")
+                                or raw_response.get("state_deltas")
+                                or raw_response.get("artifact_deltas")
+                            ):
+                                saw_tools_or_deltas = True
+
+                            turn_candidates = _extract_artifact_candidates(
+                                {
+                                    "text": raw_response.get("text", ""),
+                                    "tool_calls": raw_response.get("tool_calls") or [],
+                                    "state_deltas": raw_response.get("state_deltas") or [],
+                                }
+                            )
+                            new_candidates = [
+                                c
+                                for c in turn_candidates
+                                if _canonical_artifact_key(c["url"]) not in downloaded_urls_in_conv
+                            ]
+                            if new_candidates:
+                                saw_artifact_urls = True
+                                if should_download_artifacts:
+                                    downloaded = await _download_and_inspect_artifacts(
+                                        http_client,
+                                        new_candidates,
+                                        artifacts_dir=eff_artifacts_dir,
+                                        suite_id=eff_suite_id,
+                                        run_tag=run_tag,
+                                        turn_num=t_idx,
+                                        explicit_token=explicit_token,
+                                        gcloud_account=gcloud_acct,
+                                    )
+                                    for c in new_candidates:
+                                        downloaded_urls_in_conv.add(_canonical_artifact_key(c["url"]))
+                                    if downloaded:
+                                        raw_response["artifacts"] = downloaded
+
+                            history_turns.append(
+                                {"question": question, "answer": raw_response.get("text", "")}
+                            )
+
+                            default_rev = {
+                                "status": "PENDING_REVIEW",
+                                "score": 0.0,
+                                "notes": "",
+                            }
+                            turn_record: dict[str, Any] = {
+                                "turn": t_idx,
+                                "question": question,
+                                "raw_response": raw_response,
+                                "expected": turn["expected"],
+                                "expected_answer": turn["expected_answer"],
+                                "expected_behavior": turn["expected_behavior"],
+                                "eval_review": dict(default_rev),
+                            }
+                            if persisted_atts:
+                                turn_record["attachments"] = persisted_atts
+
+                            turn_records.append(turn_record)
+                            runtime_atts_by_turn.append(runtime_atts)
+                            idx_tr = len(turn_records) - 1
+
+                            should_skip_turn_eval = evaluate and (
+                                has_any_expected and not merge_expected_fields(turn_record)
+                            )
+                            if should_skip_turn_eval:
+                                turn_record["eval_review"] = None
+
+                            needs_final_session_fetch = (
+                                use_adk_session and bool(adk_session_id) and not session_error
+                            )
+                            can_review_immediately = (
+                                evaluate
+                                and not should_skip_turn_eval
+                                and (t_idx < planned_turns or not needs_final_session_fetch)
+                            )
+
                             if on_turn_event is not None:
                                 await _invoke_hook(
                                     on_turn_event,
@@ -3090,279 +3324,143 @@ async def run_eval_batch(
                                         "run_index": run_idx,
                                         "turn": t_idx,
                                         "total_turns": planned_turns,
-                                        "turn_record": cached_tr,
+                                        "turn_record": turn_record,
+                                        "reviewing": can_review_immediately,
                                     },
                                 )
-                            continue
 
-                        persisted_atts, runtime_atts = await asyncio.to_thread(
-                            _resolve_turn_attachments,
-                            turn.get("attachments"),
-                            eff_fixtures_dir,
-                            max_bytes=max_att_bytes,
-                        )
-
-                        if on_progress is not None:
-                            await _invoke_hook(
-                                on_progress,
-                                {
-                                    "case_id": q_id,
-                                    "run_index": run_idx,
-                                    "total_runs": total_runs,
-                                    "case_index": case_idx,
-                                    "total_cases": total_cases,
-                                    "stage": "running_turn",
-                                    "current_turn": t_idx,
-                                    "total_turns": planned_turns,
-                                },
-                            )
-                        if on_turn_event is not None:
-                            await _invoke_hook(
-                                on_turn_event,
-                                {
-                                    "type": "turn_started",
-                                    "case_id": q_id,
-                                    "run_index": run_idx,
-                                    "turn": t_idx,
-                                    "total_turns": planned_turns,
-                                    "question": question,
-                                    "expected": turn["expected"],
-                                    "expected_answer": turn["expected_answer"],
-                                    "expected_behavior": turn["expected_behavior"],
-                                    "attachments": persisted_atts,
-                                },
-                            )
-
-                        if session_error:
-                            raw_response: dict[str, Any] = {
-                                "text": "",
-                                "sources": [],
-                                "error": session_error,
-                            }
-                        else:
-                            async def _handle_stream_event(ev: dict[str, Any]) -> None:
-                                if on_turn_event is None:
-                                    return
-                                ev_type = str(ev.get("type") or "")
-                                mapped_type = {
-                                    "delta": "turn_delta",
-                                    "tool_event": "turn_tool_event",
-                                    "sources": "turn_sources",
-                                    "reset": "turn_reset",
-                                }.get(ev_type)
-                                if not mapped_type:
-                                    return
-                                payload_ev = {
-                                    **ev,
-                                    "type": mapped_type,
-                                    "case_id": q_id,
-                                    "run_index": run_idx,
-                                    "turn": t_idx,
-                                    "total_turns": planned_turns,
-                                }
-                                await _invoke_hook(on_turn_event, payload_ev)
-
-                            exec_data = await execute_turn(
-                                history_turns=list(history_turns),
-                                question=question,
-                                client=http_client,
-                                config=config,
-                                explicit_token=explicit_token,
-                                adapter=adapter,
-                                rate_limiter=agent_limiter,
-                                session_id=adk_session_id,
-                                user_id=adk_user_id if req_format == "adk-reasoning-engine" else None,
-                                attachments=runtime_atts or None,
-                                on_stream_event=_handle_stream_event if on_turn_event is not None else None,
-                            )
-                            raw_response = exec_data["raw_response"]
-
-                        if (
-                            raw_response.get("tool_calls")
-                            or raw_response.get("state_deltas")
-                            or raw_response.get("artifact_deltas")
-                        ):
-                            saw_tools_or_deltas = True
-
-                        turn_candidates = _extract_artifact_candidates(
-                            {
-                                "text": raw_response.get("text", ""),
-                                "tool_calls": raw_response.get("tool_calls") or [],
-                                "state_deltas": raw_response.get("state_deltas") or [],
-                            }
-                        )
-                        new_candidates = [
-                            c
-                            for c in turn_candidates
-                            if _canonical_artifact_key(c["url"]) not in downloaded_urls_in_conv
-                        ]
-                        if new_candidates:
-                            saw_artifact_urls = True
-                            if should_download_artifacts:
-                                downloaded = await _download_and_inspect_artifacts(
-                                    http_client,
-                                    new_candidates,
-                                    artifacts_dir=eff_artifacts_dir,
-                                    suite_id=eff_suite_id,
-                                    run_tag=run_tag,
-                                    turn_num=t_idx,
-                                    explicit_token=explicit_token,
-                                    gcloud_account=gcloud_acct,
-                                )
-                                for c in new_candidates:
-                                    downloaded_urls_in_conv.add(_canonical_artifact_key(c["url"]))
-                                if downloaded:
-                                    raw_response["artifacts"] = downloaded
-
-                        history_turns.append(
-                            {"question": question, "answer": raw_response.get("text", "")}
-                        )
-
-                        default_rev = {
-                            "status": "PENDING_REVIEW",
-                            "score": 0.0,
-                            "notes": "",
-                        }
-                        turn_record: dict[str, Any] = {
-                            "turn": t_idx,
-                            "question": question,
-                            "raw_response": raw_response,
-                            "expected": turn["expected"],
-                            "expected_answer": turn["expected_answer"],
-                            "expected_behavior": turn["expected_behavior"],
-                            "eval_review": dict(default_rev),
-                        }
-                        if persisted_atts:
-                            turn_record["attachments"] = persisted_atts
-
-                        turn_records.append(turn_record)
-                        runtime_atts_by_turn.append(runtime_atts)
-
-                        if on_turn_event is not None:
-                            await _invoke_hook(
-                                on_turn_event,
-                                {
-                                    "type": "turn_completed",
-                                    "case_id": q_id,
-                                    "run_index": run_idx,
-                                    "turn": t_idx,
-                                    "total_turns": planned_turns,
-                                    "turn_record": turn_record,
-                                },
-                            )
-
-                    should_fetch_session = (
-                        use_adk_session
-                        and bool(adk_session_id)
-                        and not session_error
-                        and bool(turn_records)
-                    )
-                    if should_fetch_session and adk_session_id:
-                        sess_obj = await _get_adk_session(
-                            http_client,
-                            endpoint_url=endpoint_url,
-                            auth_cfg=config.get("auth") or {},
-                            user_id=adk_user_id,
-                            session_id=adk_session_id,
-                            explicit_token=explicit_token,
-                            extra_headers=req_cfg.get("extra_headers"),
-                        )
-                        sess_summary = _summarize_session_state(sess_obj)
-                        if sess_summary:
-                            last_raw = turn_records[-1]["raw_response"]
-                            last_raw["session_state_summary"] = sess_summary
-
-                            exp_pres = sess_summary.get("exported_presentations")
-                            if isinstance(exp_pres, list):
-                                for ep in reversed(exp_pres):
-                                    if isinstance(ep, dict) and isinstance(ep.get("verification_receipt"), dict):
-                                        last_raw["verification_receipt"] = ep["verification_receipt"]
-                                        break
-
-                            if should_download_artifacts and isinstance(sess_obj, dict):
-                                sess_state = sess_obj.get("state") if isinstance(sess_obj.get("state"), dict) else sess_obj
-                                sess_cands = _extract_artifact_candidates(
-                                    {
-                                        k: sess_state.get(k)
-                                        for k in (
-                                            "latest_html_preview",
-                                            "exported_presentations",
-                                            "generated_images",
-                                            "rendered_slides",
-                                        )
-                                        if k in sess_state
-                                    }
-                                )
-                                extra_cands = [
-                                    c
-                                    for c in sess_cands
-                                    if _canonical_artifact_key(c["url"]) not in downloaded_urls_in_conv
-                                ]
-                                if extra_cands:
-                                    extra_arts = await _download_and_inspect_artifacts(
-                                        http_client,
-                                        extra_cands,
-                                        artifacts_dir=eff_artifacts_dir,
-                                        suite_id=eff_suite_id,
-                                        run_tag=run_tag,
-                                        turn_num=turn_records[-1]["turn"],
-                                        explicit_token=explicit_token,
-                                        gcloud_account=gcloud_acct,
+                            if can_review_immediately:
+                                judge_tasks[idx_tr] = asyncio.create_task(
+                                    _judge_single_turn(
+                                        idx_tr,
+                                        turn_record,
+                                        list(turn_records[:idx_tr]),
+                                        runtime_atts,
+                                        emit_start=False,
                                     )
-                                    for c in extra_cands:
-                                        downloaded_urls_in_conv.add(_canonical_artifact_key(c["url"]))
-                                    if extra_arts:
-                                        last_raw.setdefault("artifacts", []).extend(extra_arts)
-                finally:
-                    if use_adk_session and adk_session_id:
-                        await _delete_adk_session(
-                            http_client,
-                            endpoint_url=endpoint_url,
-                            auth_cfg=config.get("auth") or {},
-                            user_id=adk_user_id,
-                            session_id=adk_session_id,
-                            explicit_token=explicit_token,
-                            extra_headers=req_cfg.get("extra_headers"),
+                                )
+
+                        should_fetch_session = (
+                            use_adk_session
+                            and bool(adk_session_id)
+                            and not session_error
+                            and bool(turn_records)
                         )
+                        if should_fetch_session and adk_session_id:
+                            await _emit_progress("inspecting_artifacts", len(turn_records))
+                            sess_obj = await _get_adk_session(
+                                http_client,
+                                endpoint_url=endpoint_url,
+                                auth_cfg=config.get("auth") or {},
+                                user_id=adk_user_id,
+                                session_id=adk_session_id,
+                                explicit_token=explicit_token,
+                                extra_headers=req_cfg.get("extra_headers"),
+                            )
+                            sess_summary = _summarize_session_state(sess_obj)
+                            if sess_summary:
+                                last_raw = turn_records[-1]["raw_response"]
+                                last_raw["session_state_summary"] = sess_summary
 
-                if evaluate and on_progress is not None:
-                    await _invoke_hook(
-                        on_progress,
-                        {
-                            "case_id": q_id,
-                            "run_index": run_idx,
-                            "total_runs": total_runs,
-                            "case_index": case_idx,
-                            "total_cases": total_cases,
-                            "stage": "judging",
-                            "current_turn": len(turn_records),
-                            "total_turns": planned_turns,
-                        },
-                    )
+                                exp_pres = sess_summary.get("exported_presentations")
+                                if isinstance(exp_pres, list):
+                                    for ep in reversed(exp_pres):
+                                        if isinstance(ep, dict) and isinstance(ep.get("verification_receipt"), dict):
+                                            last_raw["verification_receipt"] = ep["verification_receipt"]
+                                            break
 
-                has_any_expected = any(
-                    bool(merge_expected_fields(tr)) for tr in turn_records
-                )
-                for idx_tr, turn_record in enumerate(turn_records):
-                    if idx_tr in replayed_turn_indices:
-                        continue
+                                if should_download_artifacts and isinstance(sess_obj, dict):
+                                    sess_state = sess_obj.get("state") if isinstance(sess_obj.get("state"), dict) else sess_obj
+                                    sess_cands = _extract_artifact_candidates(
+                                        {
+                                            k: sess_state.get(k)
+                                            for k in (
+                                                "latest_html_preview",
+                                                "exported_presentations",
+                                                "generated_images",
+                                                "rendered_slides",
+                                            )
+                                            if k in sess_state
+                                        }
+                                    )
+                                    extra_cands = [
+                                        c
+                                        for c in sess_cands
+                                        if _canonical_artifact_key(c["url"]) not in downloaded_urls_in_conv
+                                    ]
+                                    if extra_cands:
+                                        extra_arts = await _download_and_inspect_artifacts(
+                                            http_client,
+                                            extra_cands,
+                                            artifacts_dir=eff_artifacts_dir,
+                                            suite_id=eff_suite_id,
+                                            run_tag=run_tag,
+                                            turn_num=turn_records[-1]["turn"],
+                                            explicit_token=explicit_token,
+                                            gcloud_account=gcloud_acct,
+                                        )
+                                        for c in extra_cands:
+                                            downloaded_urls_in_conv.add(_canonical_artifact_key(c["url"]))
+                                        if extra_arts:
+                                            last_raw.setdefault("artifacts", []).extend(extra_arts)
+                    finally:
+                        if use_adk_session and adk_session_id:
+                            await _delete_adk_session(
+                                http_client,
+                                endpoint_url=endpoint_url,
+                                auth_cfg=config.get("auth") or {},
+                                user_id=adk_user_id,
+                                session_id=adk_session_id,
+                                explicit_token=explicit_token,
+                                extra_headers=req_cfg.get("extra_headers"),
+                            )
+
                     if evaluate:
-                        if has_any_expected and not merge_expected_fields(turn_record):
-                            turn_record["eval_review"] = None
-                            continue
-                        eval_input = dict(turn_record)
-                        eval_input["id"] = f"{q_id} (Turn {turn_record['turn']})"
-                        if idx_tr < len(runtime_atts_by_turn) and runtime_atts_by_turn[idx_tr]:
-                            eval_input["_runtime_attachments"] = runtime_atts_by_turn[idx_tr]
-                        turn_record["eval_review"] = await evaluate_turn_result(
-                            record=eval_input,
-                            history=list(turn_records[:idx_tr]),
-                            agent_name=agent_name,
-                            judge_cfg=judge_cfg,
-                            domain_rubric=domain_rubric,
-                            judge_semaphore=judge_semaphore,
-                            judge_rate_limiter=judge_limiter,
-                        )
+                        pending_to_judge = [
+                            (idx_tr, turn_record)
+                            for idx_tr, turn_record in enumerate(turn_records)
+                            if idx_tr not in replayed_turn_indices
+                            and idx_tr not in judge_tasks
+                            and not (has_any_expected and not merge_expected_fields(turn_record))
+                        ]
+                        for idx_tr, turn_record in enumerate(turn_records):
+                            if (
+                                idx_tr not in replayed_turn_indices
+                                and idx_tr not in judge_tasks
+                                and has_any_expected
+                                and not merge_expected_fields(turn_record)
+                            ):
+                                turn_record["eval_review"] = None
+
+                        if pending_to_judge or any(not jt.done() for jt in judge_tasks.values()):
+                            await _emit_progress("judging", len(turn_records))
+
+                        for idx_tr, turn_record in pending_to_judge:
+                            atts = (
+                                runtime_atts_by_turn[idx_tr]
+                                if idx_tr < len(runtime_atts_by_turn)
+                                else []
+                            )
+                            judge_tasks[idx_tr] = asyncio.create_task(
+                                _judge_single_turn(
+                                    idx_tr,
+                                    turn_record,
+                                    list(turn_records[:idx_tr]),
+                                    atts,
+                                    emit_start=True,
+                                )
+                            )
+
+                        if judge_tasks:
+                            await asyncio.gather(*judge_tasks.values())
+                    judge_finished = True
+                finally:
+                    if not judge_finished:
+                        for jt in judge_tasks.values():
+                            if not jt.done():
+                                jt.cancel()
+                        if judge_tasks:
+                            await asyncio.gather(*judge_tasks.values(), return_exceptions=True)
 
                 elapsed = round(time.perf_counter() - t0, 2)
                 conv_review = _aggregate_conversation_review(turn_records, evaluate=evaluate)
