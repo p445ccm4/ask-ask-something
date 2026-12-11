@@ -1008,6 +1008,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             return {
                 "job_id": job.job_id,
                 "suite_id": job.suite_id,
+                "name": job.name,
+                "run_number": job.run_number,
                 "env": job.env,
                 "runs_requested": job.runs_requested,
                 "triggered_by": job.triggered_by,

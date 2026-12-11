@@ -569,6 +569,7 @@ class AskWorkbenchDB:
                     excel_mapping_json TEXT NOT NULL DEFAULT '{}',
                     source_xlsx_name TEXT NOT NULL DEFAULT '',
                     is_default INTEGER NOT NULL DEFAULT 0,
+                    next_run_number INTEGER NOT NULL DEFAULT 1,
                     created_at REAL NOT NULL,
                     updated_at REAL NOT NULL,
                     UNIQUE(project_id, env, slug)
@@ -596,6 +597,8 @@ class AskWorkbenchDB:
                     project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
                     env TEXT NOT NULL CHECK(env IN ('sbx','dev','uat','prod')),
                     suite_id TEXT NOT NULL REFERENCES eval_suites(id) ON DELETE CASCADE,
+                    name TEXT NOT NULL DEFAULT '',
+                    run_number INTEGER NOT NULL DEFAULT 0,
                     status TEXT NOT NULL DEFAULT 'running',
                     exit_code INTEGER,
                     endpoint TEXT NOT NULL DEFAULT '',
@@ -654,7 +657,7 @@ class AskWorkbenchDB:
             self._migrate_existing_tables_locked(conn)
 
     def _migrate_existing_tables_locked(self, conn: sqlite3.Connection) -> None:
-        """Idempotently migrate existing SQLite schemas for multi-run history, archiving, and simplified eval results."""
+        """Idempotently migrate existing SQLite schemas for multi-run history, archiving, run naming, and simplified eval results."""
         case_cols = {
             row["name"]
             for row in conn.execute("PRAGMA table_info(eval_cases)").fetchall()
@@ -664,12 +667,22 @@ class AskWorkbenchDB:
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_eval_cases_archived ON eval_cases(suite_id, archived_at, sort_order, case_id)"
         )
+        suite_cols = {
+            row["name"]
+            for row in conn.execute("PRAGMA table_info(eval_suites)").fetchall()
+        }
+        if "next_run_number" not in suite_cols:
+            conn.execute(
+                "ALTER TABLE eval_suites ADD COLUMN next_run_number INTEGER NOT NULL DEFAULT 1"
+            )
 
         run_cols = {
             row["name"]
             for row in conn.execute("PRAGMA table_info(eval_runs)").fetchall()
         }
         alter_runs = [
+            ("name", "TEXT NOT NULL DEFAULT ''"),
+            ("run_number", "INTEGER NOT NULL DEFAULT 0"),
             ("runs_requested", "INTEGER NOT NULL DEFAULT 1"),
             ("case_ids_filter", "TEXT NOT NULL DEFAULT ''"),
             ("pinned", "INTEGER NOT NULL DEFAULT 0"),
@@ -681,6 +694,54 @@ class AskWorkbenchDB:
         for col_name, col_def in alter_runs:
             if col_name not in run_cols:
                 conn.execute(f"ALTER TABLE eval_runs ADD COLUMN {col_name} {col_def}")
+
+        # Idempotently backfill run_number and name ("Run 1", "Run 2", ...) for any legacy rows
+        suites_needing_backfill = [
+            str(r["suite_id"])
+            for r in conn.execute(
+                """
+                SELECT DISTINCT suite_id FROM eval_runs
+                WHERE TRIM(COALESCE(name, '')) = '' OR COALESCE(run_number, 0) <= 0
+                """
+            ).fetchall()
+        ]
+        for sid in suites_needing_backfill:
+            runs = conn.execute(
+                """
+                SELECT job_id, name, run_number
+                FROM eval_runs
+                WHERE suite_id = ?
+                ORDER BY started_at ASC, rowid ASC
+                """,
+                (sid,),
+            ).fetchall()
+            cursor_num = max((int(r["run_number"] or 0) for r in runs), default=0)
+            for r in runs:
+                r_num = int(r["run_number"] or 0)
+                r_name = str(r["name"] or "").strip()
+                if r_num <= 0:
+                    cursor_num += 1
+                    r_num = cursor_num
+                if not r_name:
+                    r_name = f"Run {r_num}"
+                conn.execute(
+                    "UPDATE eval_runs SET name = ?, run_number = ? WHERE job_id = ?",
+                    (r_name, r_num, r["job_id"]),
+                )
+
+        if suites_needing_backfill or "next_run_number" not in suite_cols:
+            conn.execute(
+                """
+                UPDATE eval_suites
+                SET next_run_number = MAX(
+                    COALESCE(next_run_number, 1),
+                    COALESCE(
+                        (SELECT MAX(run_number) + 1 FROM eval_runs WHERE eval_runs.suite_id = eval_suites.id),
+                        1
+                    )
+                )
+                """
+            )
 
         res_cols = {
             row["name"]
@@ -1040,7 +1101,7 @@ class AskWorkbenchDB:
                 f"""
                 SELECT
                     s.id, s.project_id, s.env, s.slug, s.name, s.description,
-                    s.config_json, s.source_xlsx_name, s.is_default, s.created_at, s.updated_at,
+                    s.config_json, s.source_xlsx_name, s.is_default, s.next_run_number, s.created_at, s.updated_at,
                     (SELECT COUNT(*) FROM eval_cases c WHERE c.suite_id = s.id AND c.archived_at IS NULL) AS total_cases,
                     (SELECT COUNT(*) FROM eval_cases c WHERE c.suite_id = s.id AND c.archived_at IS NOT NULL) AS archived_cases,
                     (SELECT COUNT(*) FROM eval_latest_results r JOIN eval_cases c ON c.suite_id = r.suite_id AND c.case_id = r.case_id WHERE r.suite_id = s.id AND c.archived_at IS NULL AND r.status IN ('PASS','PARTIAL','FAIL')) AS evaluated_cases,
@@ -1074,6 +1135,7 @@ class AskWorkbenchDB:
                         "endpoint": str(cfg.get("endpoint") or ""),
                         "source_xlsx_name": row["source_xlsx_name"],
                         "is_default": bool(row["is_default"]),
+                        "next_run_number": max(1, int(row["next_run_number"] or 1)),
                         "total_cases": int(row["total_cases"] or 0),
                         "archived_cases": int(row["archived_cases"] or 0),
                         "evaluated_cases": eval_cnt,
@@ -1101,7 +1163,7 @@ class AskWorkbenchDB:
                 """
                 SELECT id, project_id, env, slug, name, description,
                        config_json, rubric_md, excel_mapping_json,
-                       source_xlsx_name, is_default, created_at, updated_at
+                       source_xlsx_name, is_default, next_run_number, created_at, updated_at
                 FROM eval_suites
                 WHERE id = ?
                 """,
@@ -1121,6 +1183,7 @@ class AskWorkbenchDB:
                 "excel_mapping": self._safe_json_obj(row["excel_mapping_json"]),
                 "source_xlsx_name": row["source_xlsx_name"],
                 "is_default": bool(row["is_default"]),
+                "next_run_number": max(1, int(row["next_run_number"] or 1)),
                 "created_at": row["created_at"],
                 "updated_at": row["updated_at"],
             }
@@ -1760,7 +1823,8 @@ class AskWorkbenchDB:
             select_cols = (
                 "c.case_id, c.sort_order, c.first_question, c.turn_count, c.tags_json, "
                 "c.turns_json, c.updated_at AS case_updated_at, c.archived_at, "
-                "r.status, r.score, r.notes, r.updated_at, r.job_id, r.result_json"
+                "r.status, r.score, r.notes, r.updated_at, r.job_id, r.result_json, "
+                "er.name AS run_name, er.run_number AS run_number"
             )
 
             rows = conn.execute(
@@ -1769,6 +1833,8 @@ class AskWorkbenchDB:
                 FROM eval_cases c
                 LEFT JOIN eval_latest_results r
                     ON r.suite_id = c.suite_id AND r.case_id = c.case_id
+                LEFT JOIN eval_runs er
+                    ON er.job_id = r.job_id
                 WHERE {where_sql}
                 ORDER BY {order_sql}
                 LIMIT ? OFFSET ?
@@ -1811,6 +1877,12 @@ class AskWorkbenchDB:
                     case_updated_at=row["case_updated_at"],
                     eval_updated_at=row["updated_at"],
                 )
+                raw_run_num = int(row["run_number"] or 0) if row["run_number"] is not None else 0
+                raw_run_name = str(row["run_name"] or "").strip() if row["run_name"] is not None else ""
+                resolved_run_name = (
+                    raw_run_name
+                    or (f"Run {raw_run_num}" if raw_run_num > 0 else None)
+                )
                 entry: dict[str, Any] = {
                     "id": row["case_id"],
                     "sort_order": int(row["sort_order"]),
@@ -1829,6 +1901,8 @@ class AskWorkbenchDB:
                         bool(t.get("expectation_edited")) for t in merged_turns
                     ),
                     "job_id": row["job_id"],
+                    "run_name": resolved_run_name,
+                    "run_number": raw_run_num if raw_run_num > 0 else None,
                 }
                 multi = iter_stats.get((str(row["job_id"] or ""), str(row["case_id"])))
                 if multi:
@@ -1870,11 +1944,13 @@ class AskWorkbenchDB:
     ) -> dict[str, Any]:
         with self._connect() as conn:
             run_row = conn.execute(
-                "SELECT case_ids_filter FROM eval_runs WHERE job_id = ? AND suite_id = ?",
+                "SELECT case_ids_filter, name, run_number FROM eval_runs WHERE job_id = ? AND suite_id = ?",
                 (job_id, suite_id),
             ).fetchone()
             if not run_row:
                 raise KeyError(f"Eval run '{job_id}' not found in suite '{suite_id}'.")
+            run_num = int(run_row["run_number"] or 0)
+            run_name = str(run_row["name"] or "").strip() or (f"Run {run_num}" if run_num > 0 else None)
 
             case_rows = conn.execute(
                 """
@@ -2013,6 +2089,8 @@ class AskWorkbenchDB:
                     "archived": is_archived,
                     "archived_at": archived_at_val,
                     "job_id": job_id,
+                    "run_name": run_name,
+                    "run_number": run_num if run_num > 0 else None,
                     "has_edited_expectations": False,
                 }
                 if agg and agg["runs_count"] > 1:
@@ -2134,6 +2212,17 @@ class AskWorkbenchDB:
                     updated_at = case_updated_at
                     eval_updated_at = None
 
+                run_meta_row = conn.execute(
+                    "SELECT name, run_number FROM eval_runs WHERE job_id = ? AND suite_id = ?",
+                    (job_id, suite_id),
+                ).fetchone()
+                run_num = int(run_meta_row["run_number"] or 0) if run_meta_row else 0
+                run_name = (
+                    (str(run_meta_row["name"] or "").strip() or (f"Run {run_num}" if run_num > 0 else None))
+                    if run_meta_row
+                    else None
+                )
+
                 out: dict[str, Any] = {
                     "id": canonical_cid,
                     "suite_id": suite_id,
@@ -2144,6 +2233,8 @@ class AskWorkbenchDB:
                     "turns": primary_turns,
                     "iterations": iterations,
                     "job_id": job_id,
+                    "run_name": run_name,
+                    "run_number": run_num if run_num > 0 else None,
                     "updated_at": updated_at,
                     "case_updated_at": case_updated_at,
                     "eval_updated_at": eval_updated_at,
@@ -2169,10 +2260,13 @@ class AskWorkbenchDB:
                 """
                 SELECT c.case_id, c.sort_order, c.first_question, c.turn_count,
                        c.turns_json, c.tags_json, c.updated_at AS case_updated_at, c.archived_at,
-                       r.job_id, r.status, r.score, r.notes, r.result_json, r.updated_at AS eval_updated_at
+                       r.job_id, r.status, r.score, r.notes, r.result_json, r.updated_at AS eval_updated_at,
+                       er.name AS run_name, er.run_number AS run_number
                 FROM eval_cases c
                 LEFT JOIN eval_latest_results r
                     ON r.suite_id = c.suite_id AND r.case_id = c.case_id
+                LEFT JOIN eval_runs er
+                    ON er.job_id = r.job_id
                 WHERE c.suite_id = ? AND LOWER(c.case_id) = LOWER(?)
                 """,
                 (suite_id, clean_cid),
@@ -2223,6 +2317,12 @@ class AskWorkbenchDB:
                 if (agg_multi and agg_multi["runs_count"] > 1)
                 else (row["notes"] or ""),
             }
+            raw_run_num = int(row["run_number"] or 0) if row["run_number"] is not None else 0
+            raw_run_name = str(row["run_name"] or "").strip() if row["run_name"] is not None else ""
+            resolved_run_name = (
+                raw_run_name
+                or (f"Run {raw_run_num}" if raw_run_num > 0 else None)
+            )
             out = {
                 "id": row["case_id"],
                 "suite_id": suite_id,
@@ -2233,6 +2333,8 @@ class AskWorkbenchDB:
                 "turns": merged_turns,
                 "iterations": iterations,
                 "job_id": row["job_id"],
+                "run_name": resolved_run_name,
+                "run_number": raw_run_num if raw_run_num > 0 else None,
                 "updated_at": row["eval_updated_at"] or row["case_updated_at"],
                 "case_updated_at": row["case_updated_at"],
                 "eval_updated_at": row["eval_updated_at"],
@@ -2327,7 +2429,7 @@ class AskWorkbenchDB:
             rows = conn.execute(
                 """
                 SELECT
-                    r.job_id, r.status AS run_status, r.runs_requested, r.git_sha,
+                    r.job_id, r.name AS run_name, r.run_number, r.status AS run_status, r.runs_requested, r.git_sha,
                     r.pinned, r.started_at, r.finished_at,
                     rr.run_index, rr.status, rr.score, rr.notes, rr.updated_at
                 FROM eval_run_results rr
@@ -2355,9 +2457,15 @@ class AskWorkbenchDB:
         for jid in ordered_job_ids:
             meta = run_meta[jid]
             agg = self._aggregate_case_iterations(grouped[jid])
+            r_num = int(meta["run_number"] or 0)
+            r_name = str(meta["run_name"] or "").strip() or (
+                f"Run {r_num}" if r_num > 0 else "Test Run"
+            )
             history.append(
                 {
                     "job_id": jid,
+                    "run_name": r_name,
+                    "run_number": r_num if r_num > 0 else None,
                     "case_id": canonical_cid,
                     "run_status": meta["run_status"],
                     "runs_requested": int(meta["runs_requested"] or 1),
@@ -2624,6 +2732,7 @@ class AskWorkbenchDB:
         project_id: str,
         env: EnvName,
         suite_id: str,
+        name: str = "",
         endpoint: str = "",
         command: list[str] | None = None,
         runs_requested: int = 1,
@@ -2633,22 +2742,37 @@ class AskWorkbenchDB:
         triggered_by: str = "",
         config_snapshot: dict[str, Any] | None = None,
         rubric_snapshot_md: str = "",
-    ) -> None:
+    ) -> dict[str, Any]:
         now = time.time()
         with self._connect() as conn:
+            suite_row = conn.execute(
+                "SELECT next_run_number FROM eval_suites WHERE id = ?",
+                (suite_id,),
+            ).fetchone()
+            max_existing_row = conn.execute(
+                "SELECT COALESCE(MAX(run_number), 0) AS max_num FROM eval_runs WHERE suite_id = ?",
+                (suite_id,),
+            ).fetchone()
+            suite_next = int(suite_row["next_run_number"] or 1) if suite_row else 1
+            max_existing = int(max_existing_row["max_num"] or 0) if max_existing_row else 0
+            run_number = max(1, suite_next, max_existing + 1)
+            clean_name = (name or "").strip() or f"Run {run_number}"
+
             conn.execute(
                 """
                 INSERT INTO eval_runs(
-                    job_id, project_id, env, suite_id, status, endpoint, command_json, summary_json,
+                    job_id, project_id, env, suite_id, name, run_number, status, endpoint, command_json, summary_json,
                     runs_requested, case_ids_filter, pinned, git_sha, triggered_by,
                     config_snapshot_json, rubric_snapshot_md, started_at
-                ) VALUES (?, ?, ?, ?, 'running', ?, ?, '{}', ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, 'running', ?, ?, '{}', ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     job_id,
                     project_id,
                     env,
                     suite_id,
+                    clean_name,
+                    run_number,
                     endpoint,
                     json.dumps(command or [], ensure_ascii=False),
                     max(1, int(runs_requested)),
@@ -2661,6 +2785,11 @@ class AskWorkbenchDB:
                     now,
                 ),
             )
+            conn.execute(
+                "UPDATE eval_suites SET next_run_number = ? WHERE id = ?",
+                (run_number + 1, suite_id),
+            )
+        return {"name": clean_name, "run_number": run_number}
 
     def append_run_log(self, job_id: str, seq: int, line: str) -> None:
         with self._connect() as conn:
@@ -2808,11 +2937,17 @@ class AskWorkbenchDB:
             row = conn.execute("SELECT * FROM eval_runs WHERE job_id = ?", (job_id,)).fetchone()
             if not row:
                 raise KeyError(f"Eval run not found: {job_id}")
+            r_num = int(row["run_number"] or 0)
+            r_name = str(row["name"] or "").strip() or (
+                f"Run {r_num}" if r_num > 0 else "Test Run"
+            )
             return {
                 "job_id": row["job_id"],
                 "project_id": row["project_id"],
                 "env": row["env"],
                 "suite_id": row["suite_id"],
+                "name": r_name,
+                "run_number": r_num,
                 "status": row["status"],
                 "exit_code": row["exit_code"],
                 "endpoint": row["endpoint"],
@@ -2831,7 +2966,7 @@ class AskWorkbenchDB:
         with self._connect() as conn:
             rows = conn.execute(
                 """
-                SELECT job_id, project_id, env, suite_id, status, exit_code, endpoint, summary_json,
+                SELECT job_id, project_id, env, suite_id, name, run_number, status, exit_code, endpoint, summary_json,
                        runs_requested, case_ids_filter, pinned, git_sha, triggered_by, started_at, finished_at
                 FROM eval_runs
                 WHERE suite_id = ?
@@ -2840,26 +2975,34 @@ class AskWorkbenchDB:
                 """,
                 (suite_id, max(1, min(limit, 200))),
             ).fetchall()
-            return [
-                {
-                    "job_id": r["job_id"],
-                    "project_id": r["project_id"],
-                    "env": r["env"],
-                    "suite_id": r["suite_id"],
-                    "status": r["status"],
-                    "exit_code": r["exit_code"],
-                    "endpoint": r["endpoint"],
-                    "summary": self._safe_json_obj(r["summary_json"]),
-                    "runs_requested": int(r["runs_requested"] or 1),
-                    "case_ids_filter": r["case_ids_filter"] or "",
-                    "pinned": bool(r["pinned"]),
-                    "git_sha": r["git_sha"] or "",
-                    "triggered_by": r["triggered_by"] or "",
-                    "started_at": r["started_at"],
-                    "finished_at": r["finished_at"],
-                }
-                for r in rows
-            ]
+            out: list[dict[str, Any]] = []
+            for r in rows:
+                r_num = int(r["run_number"] or 0)
+                r_name = str(r["name"] or "").strip() or (
+                    f"Run {r_num}" if r_num > 0 else "Test Run"
+                )
+                out.append(
+                    {
+                        "job_id": r["job_id"],
+                        "project_id": r["project_id"],
+                        "env": r["env"],
+                        "suite_id": r["suite_id"],
+                        "name": r_name,
+                        "run_number": r_num,
+                        "status": r["status"],
+                        "exit_code": r["exit_code"],
+                        "endpoint": r["endpoint"],
+                        "summary": self._safe_json_obj(r["summary_json"]),
+                        "runs_requested": int(r["runs_requested"] or 1),
+                        "case_ids_filter": r["case_ids_filter"] or "",
+                        "pinned": bool(r["pinned"]),
+                        "git_sha": r["git_sha"] or "",
+                        "triggered_by": r["triggered_by"] or "",
+                        "started_at": r["started_at"],
+                        "finished_at": r["finished_at"],
+                    }
+                )
+            return out
 
     def compare_runs(
         self, suite_id: str, base_job_id: str, target_job_id: str

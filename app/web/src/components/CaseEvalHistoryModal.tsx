@@ -4,7 +4,6 @@ import React, { useEffect, useState } from "react";
 import {
   AlertTriangle,
   ChevronRight,
-  GitCommitHorizontal,
   History,
   Pin,
   Scale,
@@ -12,7 +11,7 @@ import {
 } from "lucide-react";
 import { EvalMarkdown } from "@/components/EvalMarkdown";
 import { apiUrl } from "@/lib/basePath";
-import { formatRelativeTime, formatRunDateTime } from "@/lib/evalFormat";
+import { formatRelativeTime, formatRunDateTime, formatRunDisplayName } from "@/lib/evalFormat";
 import type {
   EnvName,
   EvalCaseHistoryItem,
@@ -185,6 +184,10 @@ export function CaseEvalHistoryModal({
                   {items.map((row) => {
                     const isActive = selectedJobId === row.job_id;
                     const st = (row.status || "PENDING").toUpperCase();
+                    const runLabel = formatRunDisplayName({
+                      name: row.run_name,
+                      run_number: row.run_number,
+                    });
                     return (
                       <tr
                         key={row.job_id}
@@ -206,27 +209,21 @@ export function CaseEvalHistoryModal({
                             onClose();
                           }
                         }}
-                        title={`Load snapshot ${row.job_id}`}
+                        title={`Load snapshot ${runLabel}`}
                         className={`cursor-pointer transition-colors ${
                           isActive ? "bg-bea-surface-subtle" : ""
                         }`}
                       >
                         <td className="whitespace-nowrap">
-                          <div className="flex items-center gap-1.5 font-mono text-xs font-bold text-bea-text-strong">
+                          <div className="flex items-center gap-1.5 text-xs font-bold text-bea-text-strong">
                             {row.pinned && (
                               <Pin className="size-3.5 shrink-0 text-solar-orange" aria-hidden="true" />
                             )}
-                            <span>{row.job_id}</span>
+                            <span>{runLabel}</span>
                           </div>
-                          {(row.runs_count > 1 || row.git_sha) && (
+                          {row.runs_count > 1 && (
                             <div className="mt-0.5 flex items-center gap-2 font-mono text-[11px] text-bea-text-secondary">
-                              {row.runs_count > 1 && <span>{row.runs_count}x</span>}
-                              {row.git_sha && (
-                                <span className="inline-flex items-center gap-1">
-                                  <GitCommitHorizontal className="size-3.5 shrink-0" aria-hidden="true" />
-                                  <span>{row.git_sha}</span>
-                                </span>
-                              )}
+                              <span>{row.runs_count}x</span>
                             </div>
                           )}
                         </td>

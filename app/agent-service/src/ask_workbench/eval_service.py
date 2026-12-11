@@ -56,6 +56,7 @@ def _read_git_sha(repo_path: Path) -> str:
 
 class EvalRunRequest(BaseModel):
     suite_id: str | None = None
+    name: str = ""
     case_ids: str = ""
     turn: int | None = None
     runs: int = Field(default=1, ge=1, le=1000)
@@ -103,6 +104,7 @@ class PlaygroundPromoteRequest(BaseModel):
     eval_review: dict[str, Any] | None = None
     tags: list[str] = Field(default_factory=list)
     overwrite: bool = False
+    name: str = ""
     triggered_by: str = ""
     env: EnvName | None = None
 
@@ -140,6 +142,8 @@ class EvalJob:
     env: EnvName
     suite_id: str
     command: list[str]
+    name: str = ""
+    run_number: int = 0
     runs_requested: int = 1
     case_ids_filter: str = ""
     triggered_by: str = ""
@@ -168,6 +172,8 @@ class EvalJob:
         return {
             "job_id": self.job_id,
             "suite_id": self.suite_id,
+            "name": self.name,
+            "run_number": self.run_number,
             "status": self.status,
             "runs_requested": runs,
             "case_ids_filter": self.case_ids_filter,
@@ -616,6 +622,7 @@ class EvalService:
                 "endpoint": str(cfg.get("endpoint") or ""),
                 "source_xlsx_name": suite["source_xlsx_name"],
                 "is_default": suite["is_default"],
+                "next_run_number": int(suite.get("next_run_number") or 1),
                 "has_template_xlsx": has_template,
                 "excel_mapping": suite.get("excel_mapping") or {},
                 "updated_at": suite["updated_at"],
@@ -1183,6 +1190,7 @@ class EvalService:
         )
 
         created_job_id: str | None = None
+        created_run_meta: dict[str, Any] | None = None
         if has_any_response or req.eval_review:
             conv_rev = (
                 normalize_eval_review(req.eval_review, preserve_fractional_score=True)
@@ -1204,11 +1212,12 @@ class EvalService:
             except Exception:
                 git_sha = ""
             suite_cfg = suite.get("config") or {}
-            self._db.create_run(
+            created_run_meta = self._db.create_run(
                 job_id=created_job_id,
                 project_id=proj.id,
                 env=suite["env"],
                 suite_id=suite["id"],
+                name=req.name,
                 endpoint=str(suite_cfg.get("endpoint") or ""),
                 command=["playground-save", cid],
                 runs_requested=1,
@@ -1235,6 +1244,8 @@ class EvalService:
             "ok": True,
             "suite_id": suite["id"],
             "job_id": created_job_id,
+            "run_name": created_run_meta["name"] if created_run_meta else None,
+            "run_number": created_run_meta["run_number"] if created_run_meta else None,
             "case": self._db.get_case_detail(suite["id"], cid),
             "summary": self._db.get_suite_summary(suite["id"]),
         }
@@ -1595,7 +1606,7 @@ class EvalService:
         clean_source_job_id = req.source_job_id.strip() if req.source_job_id and req.source_job_id.strip() else None
 
         def _prepare_and_create() -> tuple[
-            EnvName, dict[str, Any], dict[str, Any], str, list[str], list[str], dict[str, int]
+            EnvName, dict[str, Any], dict[str, Any], str, list[str], list[str], dict[str, int], dict[str, Any]
         ]:
             target_env, suite, runner_cfg, domain_rubric, cmd, git_sha = self._prepare_run(
                 proj, req, job_id=job_id
@@ -1619,11 +1630,12 @@ class EvalService:
             case_order = {cid: idx for idx, cid in enumerate(target_case_ids)}
 
             endpoint = str(runner_cfg.get("endpoint") or "")
-            self._db.create_run(
+            run_meta = self._db.create_run(
                 job_id=job_id,
                 project_id=proj.id,
                 env=target_env,
                 suite_id=suite["id"],
+                name=req.name,
                 endpoint=endpoint,
                 command=cmd,
                 runs_requested=req.runs,
@@ -1641,6 +1653,7 @@ class EvalService:
                 cmd,
                 target_case_ids,
                 case_order,
+                run_meta,
             )
 
         (
@@ -1651,6 +1664,7 @@ class EvalService:
             cmd,
             target_case_ids,
             case_order,
+            run_meta,
         ) = await asyncio.to_thread(_prepare_and_create)
 
         initial_summary = compute_run_summary_from_rows(
@@ -1667,6 +1681,8 @@ class EvalService:
             env=target_env,
             suite_id=suite["id"],
             command=cmd,
+            name=str(run_meta.get("name") or ""),
+            run_number=int(run_meta.get("run_number") or 0),
             runs_requested=req.runs,
             case_ids_filter=req.case_ids.strip(),
             triggered_by=clean_triggered_by,
@@ -1760,6 +1776,8 @@ class EvalService:
             "type": "snapshot",
             "job_id": job.job_id,
             "suite_id": job.suite_id,
+            "name": job.name,
+            "run_number": job.run_number,
             "status": job.status,
             "runs_requested": runs,
             "case_ids_filter": job.case_ids_filter,
@@ -2207,6 +2225,8 @@ class EvalService:
             env=run_rec["env"],
             suite_id=run_rec["suite_id"],
             command=run_rec["command"],
+            name=str(run_rec.get("name") or ""),
+            run_number=int(run_rec.get("run_number") or 0),
             runs_requested=run_rec.get("runs_requested", 1),
             case_ids_filter=run_rec.get("case_ids_filter", ""),
             triggered_by=run_rec.get("triggered_by", ""),
@@ -2229,6 +2249,8 @@ class EvalService:
                 "type": "snapshot",
                 "job_id": job.job_id,
                 "suite_id": job.suite_id,
+                "name": job.name,
+                "run_number": job.run_number,
                 "status": job.status,
                 "runs_requested": runs,
                 "case_ids_filter": job.case_ids_filter,
@@ -2331,6 +2353,8 @@ class EvalService:
             "repo": job.env,
             "suite_id": job.suite_id,
             "job_id": job.job_id,
+            "name": job.name,
+            "run_number": job.run_number,
             "runs_requested": effective_req.runs,
             "exit_code": rc,
             "summary": summary,

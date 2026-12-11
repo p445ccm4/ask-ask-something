@@ -25,7 +25,6 @@ import {
   FileSpreadsheet,
   FileText,
   FlaskConical,
-  GitCommitHorizontal,
   GitCompare,
   History,
   Info,
@@ -100,7 +99,6 @@ import {
   type DraftCaseRecord,
 } from "@/lib/draftCases";
 import { detectEndpointTarget } from "@/lib/endpointTarget";
-import { readEvalActorName, writeEvalActorName } from "@/lib/evalActor";
 import {
   getEvalDashboardStorageKey,
   readEvalDashboardState,
@@ -110,6 +108,7 @@ import type { EvalRunStore } from "@/lib/evalRunStore";
 import {
   formatRelativeTime,
   formatRunDateTime,
+  formatRunDisplayName,
   formatRunTimeLabel,
 } from "@/lib/evalFormat";
 import {
@@ -140,6 +139,15 @@ import type {
   PlaygroundTurn,
 } from "@/lib/types";
 
+export interface EvalStartRunRequest {
+  suite_id?: string;
+  case_ids?: string;
+  turn?: number;
+  runs?: number;
+  source_job_id?: string;
+  name?: string;
+}
+
 interface EvalDashboardProps {
   projectId: string;
   projectName: string;
@@ -164,14 +172,7 @@ interface EvalDashboardProps {
     suiteIdOverride?: string
   ) => void;
   onRefresh: () => void;
-  onStartRun: (req: {
-    suite_id?: string;
-    case_ids?: string;
-    turn?: number;
-    runs?: number;
-    source_job_id?: string;
-    triggered_by?: string;
-  }) => void;
+  onStartRun: (req: EvalStartRunRequest) => void;
   onCancelRun?: (jobId?: string) => void;
   onAskReference: (token: string) => void;
   onCasesLoaded?: (cases: EvalCaseSummary[]) => void;
@@ -451,15 +452,6 @@ export function EvalDashboard({
     evalRunStore.getSnapshot
   );
   const [viewPriorDuringRun, setViewPriorDuringRun] = useState(false);
-
-  const [actorName, setActorName] = useState("");
-  useEffect(() => {
-    setActorName(readEvalActorName());
-  }, []);
-  const handleActorNameChange = useCallback((next: string) => {
-    setActorName(next);
-    writeEvalActorName(next);
-  }, []);
 
   useEffect(() => {
     setViewPriorDuringRun(false);
@@ -794,6 +786,66 @@ export function EvalDashboard({
     draftActionMenuOpen,
     closeAllMenus,
   ]);
+
+  const [pendingRunModal, setPendingRunModal] = useState<{
+    req: Omit<EvalStartRunRequest, "name">;
+    scopeLabel: string;
+  } | null>(null);
+  const [runNameDraft, setRunNameDraft] = useState("");
+  const runNameInputRef = useRef<HTMLInputElement | null>(null);
+
+  const requestStartRun = useCallback(
+    (req: Omit<EvalStartRunRequest, "name">, scopeLabel: string) => {
+      closeAllMenus();
+      const suggested = `Run ${activeSuite?.next_run_number ?? 1}`;
+      setRunNameDraft(suggested);
+      setPendingRunModal({ req, scopeLabel });
+    },
+    [activeSuite?.next_run_number, closeAllMenus]
+  );
+
+  const confirmStartRun = useCallback(
+    (e?: React.FormEvent) => {
+      e?.preventDefault();
+      if (!pendingRunModal || isStartingRun) return;
+      const suggested = `Run ${activeSuite?.next_run_number ?? 1}`;
+      const finalName = runNameDraft.trim() || suggested;
+      const reqPayload: EvalStartRunRequest = {
+        ...pendingRunModal.req,
+        name: finalName,
+      };
+      setPendingRunModal(null);
+      onStartRun(reqPayload);
+    },
+    [
+      pendingRunModal,
+      isStartingRun,
+      activeSuite?.next_run_number,
+      runNameDraft,
+      onStartRun,
+    ]
+  );
+
+  useEffect(() => {
+    if (!pendingRunModal) return;
+    const rafId = window.requestAnimationFrame(() => {
+      const input = runNameInputRef.current;
+      if (input) {
+        input.focus();
+        input.select();
+      }
+    });
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !isStartingRun) {
+        setPendingRunModal(null);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.cancelAnimationFrame(rafId);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [pendingRunModal, isStartingRun]);
 
   useEffect(() => {
     if (!logsModalOpen || historyTab !== "logs") {
@@ -1917,13 +1969,15 @@ export function EvalDashboard({
           type="button"
           disabled={Boolean(isStartingRun)}
           onClick={() => {
-            onStartRun({
-              suite_id: resolvedSuiteId,
-              case_ids: displayCaseDetail.id,
-              turn: turnNumber,
-              source_job_id: effectiveJobId || undefined,
-              triggered_by: actorName.trim() || undefined,
-            });
+            requestStartRun(
+              {
+                suite_id: resolvedSuiteId,
+                case_ids: displayCaseDetail.id,
+                turn: turnNumber,
+                source_job_id: effectiveJobId || undefined,
+              },
+              `${displayCaseDetail.id} · from Turn ${turnNumber}`
+            );
           }}
           title={`Rerun from Turn ${turnNumber}`}
           aria-label={`Rerun from Turn ${turnNumber}`}
@@ -1941,8 +1995,7 @@ export function EvalDashboard({
       overview?.has_config,
       isStartingRun,
       effectiveJobId,
-      actorName,
-      onStartRun,
+      requestStartRun,
       resolvedSuiteId,
     ]
   );
@@ -1968,13 +2021,17 @@ export function EvalDashboard({
             type="button"
             disabled={Boolean(isStartingRun)}
             onClick={() => {
-              onStartRun({
-                suite_id: resolvedSuiteId,
-                case_ids: displayCaseDetail.id,
-                ...(canReplayFromHere ? { turn: turnNumber } : {}),
-                source_job_id: effectiveJobId || undefined,
-                triggered_by: actorName.trim() || undefined,
-              });
+              requestStartRun(
+                {
+                  suite_id: resolvedSuiteId,
+                  case_ids: displayCaseDetail.id,
+                  ...(canReplayFromHere ? { turn: turnNumber } : {}),
+                  source_job_id: effectiveJobId || undefined,
+                },
+                canReplayFromHere
+                  ? `${displayCaseDetail.id} · from Turn ${turnNumber}`
+                  : displayCaseDetail.id
+              );
             }}
             className="btn btn-sm btn-primary"
           >
@@ -1996,10 +2053,9 @@ export function EvalDashboard({
       liveSnapshot.status,
       overview?.has_config,
       isStartingRun,
-      onStartRun,
+      requestStartRun,
       resolvedSuiteId,
       effectiveJobId,
-      actorName,
     ]
   );
 
@@ -2922,7 +2978,6 @@ export function EvalDashboard({
               env: activeEnv,
               case_id: cid,
               overwrite: promoteOverwrite,
-              triggered_by: actorName.trim() || "",
               eval_review: draft.review || undefined,
               turns: mergedTurns,
             }),
@@ -2961,7 +3016,6 @@ export function EvalDashboard({
       promoteCaseId,
       promoteOverwrite,
       activeEnv,
-      actorName,
       selectedJobId,
       onSelectJobId,
       selectCase,
@@ -3451,29 +3505,17 @@ export function EvalDashboard({
           <div className="flex flex-wrap items-center gap-2 text-bea-text-strong">
             <History className="size-3.5 shrink-0 text-bea-blue" aria-hidden="true" />
             <span>
-              Viewing run snapshot{" "}
-              <span className="font-mono font-bold">{selectedJobId}</span>
-            </span>
-            {selectedRunRecord?.triggered_by && (
-              <span className="inline-flex items-center gap-1 text-bea-text-secondary">
-                <span>·</span>
-                <User className="size-3.5 shrink-0" aria-hidden="true" />
-                <span>{selectedRunRecord.triggered_by}</span>
+              Viewing snapshot{" "}
+              <span className="font-bold">
+                {formatRunDisplayName(selectedRunRecord)}
               </span>
-            )}
+            </span>
             {selectedRunRecord?.runs_requested &&
               selectedRunRecord.runs_requested > 1 && (
                 <span className="font-mono text-bea-text-secondary">
                   · {selectedRunRecord.runs_requested}x
                 </span>
               )}
-            {selectedRunRecord?.git_sha && (
-              <span className="inline-flex items-center gap-1 font-mono text-bea-text-secondary">
-                <span>·</span>
-                <GitCommitHorizontal className="size-3.5 shrink-0" aria-hidden="true" />
-                <span>{selectedRunRecord.git_sha}</span>
-              </span>
-            )}
             {selectedRunRecord?.started_at && (
               <span className="text-bea-text-secondary">
                 · {formatRunTimeLabel(selectedRunRecord.started_at)}
@@ -4123,22 +4165,6 @@ export function EvalDashboard({
                         </div>
                       </div>
 
-                      {/* Optional Actor Label */}
-                      <div className="mb-2 flex items-center gap-1.5 rounded-lg border border-bea-border bg-bea-surface-subtle px-2 py-1.5">
-                        <User
-                          className="size-3.5 shrink-0 text-bea-text-secondary"
-                          aria-hidden="true"
-                        />
-                        <input
-                          type="text"
-                          value={actorName}
-                          onChange={(e) => handleActorNameChange(e.target.value)}
-                          placeholder="Run as (optional)"
-                          aria-label="Run as actor name"
-                          className="w-full bg-transparent text-xs text-bea-text-strong placeholder:text-bea-text-secondary focus:outline-none"
-                        />
-                      </div>
-
                       <button
                         type="button"
                         disabled={
@@ -4148,11 +4174,15 @@ export function EvalDashboard({
                         }
                         onClick={() => {
                           setRunMenuOpen(false);
-                          onStartRun({
-                            suite_id: resolvedSuiteId,
-                            runs: suiteRunCount,
-                            triggered_by: actorName.trim() || undefined,
-                          });
+                          requestStartRun(
+                            {
+                              suite_id: resolvedSuiteId,
+                              runs: suiteRunCount,
+                            },
+                            `${totalCases} ${totalCases === 1 ? "case" : "cases"}${
+                              suiteRunCount > 1 ? ` · ${suiteRunCount}x` : ""
+                            }`
+                          );
                         }}
                         className="dropdown-item text-xs disabled:cursor-not-allowed disabled:opacity-45"
                       >
@@ -4187,12 +4217,16 @@ export function EvalDashboard({
                         }
                         onClick={() => {
                           setRunMenuOpen(false);
-                          onStartRun({
-                            suite_id: resolvedSuiteId,
-                            case_ids: failingIds.join(","),
-                            runs: suiteRunCount,
-                            triggered_by: actorName.trim() || undefined,
-                          });
+                          requestStartRun(
+                            {
+                              suite_id: resolvedSuiteId,
+                              case_ids: failingIds.join(","),
+                              runs: suiteRunCount,
+                            },
+                            `${failingIds.length} failing ${
+                              failingIds.length === 1 ? "case" : "cases"
+                            }${suiteRunCount > 1 ? ` · ${suiteRunCount}x` : ""}`
+                          );
                         }}
                         className="dropdown-item text-xs disabled:cursor-not-allowed disabled:opacity-45"
                       >
@@ -4388,28 +4422,36 @@ export function EvalDashboard({
                       </span>
                     )}
                     {!effectiveJobId &&
-                      (displayCaseDetail?.job_id || activeCaseSummary?.job_id) && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            const srcJobId =
-                              displayCaseDetail?.job_id || activeCaseSummary?.job_id;
-                            const targetCaseId =
-                              displayCaseDetail?.id ||
-                              activeCaseSummary?.id ||
-                              selectedCaseId;
-                            if (srcJobId && targetCaseId) {
-                              jumpToCaseSnapshot(targetCaseId, srcJobId);
-                            }
-                          }}
-                          title={`Open run snapshot ${
-                            displayCaseDetail?.job_id || activeCaseSummary?.job_id
-                          }`}
-                          className="cursor-pointer font-mono text-bea-blue hover:underline"
-                        >
-                          · from {displayCaseDetail?.job_id || activeCaseSummary?.job_id}
-                        </button>
-                      )}
+                      (displayCaseDetail?.job_id || activeCaseSummary?.job_id) && (() => {
+                        const sourceRunLabel = formatRunDisplayName({
+                          name:
+                            displayCaseDetail?.run_name ??
+                            activeCaseSummary?.run_name,
+                          run_number:
+                            displayCaseDetail?.run_number ??
+                            activeCaseSummary?.run_number,
+                        });
+                        return (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const srcJobId =
+                                displayCaseDetail?.job_id || activeCaseSummary?.job_id;
+                              const targetCaseId =
+                                displayCaseDetail?.id ||
+                                activeCaseSummary?.id ||
+                                selectedCaseId;
+                              if (srcJobId && targetCaseId) {
+                                jumpToCaseSnapshot(targetCaseId, srcJobId);
+                              }
+                            }}
+                            title={`Open snapshot ${sourceRunLabel}`}
+                            className="cursor-pointer font-medium text-bea-blue hover:underline"
+                          >
+                            · from {sourceRunLabel}
+                          </button>
+                        );
+                      })()}
                   </div>
                 </div>
               </div>
@@ -4694,34 +4736,22 @@ export function EvalDashboard({
                             </div>
                           </div>
 
-                          {/* Optional Actor Label */}
-                          <div className="mb-2 flex items-center gap-1.5 rounded-lg border border-bea-border bg-bea-surface-subtle px-2 py-1.5">
-                            <User
-                              className="size-3.5 shrink-0 text-bea-text-secondary"
-                              aria-hidden="true"
-                            />
-                            <input
-                              type="text"
-                              value={actorName}
-                              onChange={(e) => handleActorNameChange(e.target.value)}
-                              placeholder="Run as (optional)"
-                              aria-label="Run as actor name"
-                              className="w-full bg-transparent text-xs text-bea-text-strong placeholder:text-bea-text-secondary focus:outline-none"
-                            />
-                          </div>
-
                           <button
                             type="button"
                             disabled={Boolean(isStartingRun)}
                             onClick={() => {
                               setDetailRunMenuOpen(false);
-                              onStartRun({
-                                suite_id: resolvedSuiteId,
-                                case_ids: displayCaseDetail.id,
-                                runs: caseRunCount,
-                                source_job_id: effectiveJobId || undefined,
-                                triggered_by: actorName.trim() || undefined,
-                              });
+                              requestStartRun(
+                                {
+                                  suite_id: resolvedSuiteId,
+                                  case_ids: displayCaseDetail.id,
+                                  runs: caseRunCount,
+                                  source_job_id: effectiveJobId || undefined,
+                                },
+                                `${displayCaseDetail.id}${
+                                  caseRunCount > 1 ? ` · ${caseRunCount}x` : ""
+                                }`
+                              );
                             }}
                             className="dropdown-item text-xs disabled:cursor-not-allowed disabled:opacity-45"
                           >
@@ -5441,12 +5471,22 @@ export function EvalDashboard({
                               selectedOrderedIds.length === 0
                             }
                             onClick={() =>
-                              onStartRun({
-                                suite_id: resolvedSuiteId,
-                                case_ids: formatCaseIdsParam(selectedOrderedIds),
-                                runs: suiteRunCount,
-                                triggered_by: actorName.trim() || undefined,
-                              })
+                              requestStartRun(
+                                {
+                                  suite_id: resolvedSuiteId,
+                                  case_ids: formatCaseIdsParam(selectedOrderedIds),
+                                  runs: suiteRunCount,
+                                },
+                                `${selectedOrderedIds.length} selected ${
+                                  selectedOrderedIds.length === 1
+                                    ? "case"
+                                    : "cases"
+                                }${
+                                  suiteRunCount > 1
+                                    ? ` · ${suiteRunCount}x`
+                                    : ""
+                                }`
+                              )
                             }
                             className="btn btn-sm btn-primary min-w-0 flex-1"
                           >
@@ -5777,17 +5817,30 @@ export function EvalDashboard({
                               <span className="truncate">{c.notes}</span>
                             )}
                           </div>
-                          {((!effectiveJobId && (c.job_id || c.updated_at)) ||
+                          {((!effectiveJobId &&
+                            (c.job_id ||
+                              c.run_name ||
+                              c.run_number ||
+                              c.updated_at)) ||
                             showCheckboxAndActions) && (
-                            <div className="flex min-h-6 items-center justify-between gap-2 font-mono text-[10px] text-bea-text-secondary">
-                              {!effectiveJobId && (c.job_id || c.updated_at) ? (
+                            <div className="flex min-h-6 items-center justify-between gap-2 text-[10px] text-bea-text-secondary">
+                              {!effectiveJobId &&
+                              (c.job_id ||
+                                c.run_name ||
+                                c.run_number ||
+                                c.updated_at) ? (
                                 <div className="flex min-w-0 items-center gap-1.5">
                                   <span className="truncate">
-                                    {c.job_id || "—"}
+                                    {c.job_id || c.run_name || c.run_number
+                                      ? formatRunDisplayName({
+                                          name: c.run_name,
+                                          run_number: c.run_number,
+                                        })
+                                      : "—"}
                                   </span>
                                   {c.updated_at && (
                                     <span
-                                      className="shrink-0"
+                                      className="shrink-0 font-mono"
                                       title={formatRunDateTime(c.updated_at)}
                                     >
                                       · {formatRelativeTime(c.updated_at)}
@@ -5812,13 +5865,18 @@ export function EvalDashboard({
                                           !overview?.has_config
                                         }
                                         onClick={() =>
-                                          onStartRun({
-                                            suite_id: resolvedSuiteId,
-                                            case_ids: c.id,
-                                            runs: suiteRunCount,
-                                            triggered_by:
-                                              actorName.trim() || undefined,
-                                          })
+                                          requestStartRun(
+                                            {
+                                              suite_id: resolvedSuiteId,
+                                              case_ids: c.id,
+                                              runs: suiteRunCount,
+                                            },
+                                            `${c.id}${
+                                              suiteRunCount > 1
+                                                ? ` · ${suiteRunCount}x`
+                                                : ""
+                                            }`
+                                          )
                                         }
                                         title={`Run ${c.id}${suiteRunCount > 1 ? ` (${suiteRunCount}x)` : ""}`}
                                         aria-label={`Run ${c.id}`}
@@ -6488,8 +6546,8 @@ export function EvalDashboard({
                           }}
                           className="w-full cursor-pointer text-left"
                         >
-                          {/* Row 1: Status dot + Job ID (left) | Score % (right) */}
-                          <div className="flex items-center justify-between gap-2 font-mono text-[11px]">
+                          {/* Row 1: Status dot + Run Name (left) | Score % (right) */}
+                          <div className="flex items-center justify-between gap-2 text-xs">
                             <span className="flex min-w-0 items-center gap-1.5 font-bold text-bea-text-strong">
                               <span
                                 title={r.status}
@@ -6501,11 +6559,13 @@ export function EvalDashboard({
                                     : "bg-solar-red"
                                 }`}
                               />
-                              <span className="truncate">{r.job_id}</span>
+                              <span className="truncate">
+                                {formatRunDisplayName(r)}
+                              </span>
                             </span>
                             {typeof runScore === "number" ? (
                               <span
-                                className={`shrink-0 font-bold tabular-nums ${getScoreToneClass(
+                                className={`shrink-0 font-mono text-[11px] font-bold tabular-nums ${getScoreToneClass(
                                   runScore,
                                   runEvaluated
                                 )}`}
@@ -6513,34 +6573,17 @@ export function EvalDashboard({
                                 {runScore}%
                               </span>
                             ) : (
-                              <span className="shrink-0 text-[11px] font-medium text-bea-text-secondary uppercase">
+                              <span className="shrink-0 font-mono text-[11px] font-medium text-bea-text-secondary uppercase">
                                 {r.status}
                               </span>
                             )}
                           </div>
 
-                          {/* Row 2: Flat metadata (timestamp · actor · Nx · git sha · case filter) */}
+                          {/* Row 2: Flat metadata (timestamp · Nx · case filter) */}
                           <div className="mt-1 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11px] text-bea-text-secondary">
                             <span>{formatRunTimeLabel(r.started_at)}</span>
-                            {r.triggered_by && (
-                              <span className="inline-flex items-center gap-1 text-bea-text-primary">
-                                <span>·</span>
-                                <User
-                                  className="size-3.5 shrink-0"
-                                  aria-hidden="true"
-                                />
-                                <span>{r.triggered_by}</span>
-                              </span>
-                            )}
                             {r.runs_requested && r.runs_requested > 1 && (
                               <span className="font-mono">· {r.runs_requested}x</span>
-                            )}
-                            {r.git_sha && (
-                              <span className="inline-flex items-center gap-1 font-mono">
-                                <span>·</span>
-                                <GitCommitHorizontal className="size-3.5 shrink-0" aria-hidden="true" />
-                                <span>{r.git_sha}</span>
-                              </span>
                             )}
                             {r.case_ids_filter && (
                               <span
@@ -6667,15 +6710,15 @@ export function EvalDashboard({
                                 isViewingSnapshot
                                   ? "Viewing this run in dashboard (click to return to latest)"
                                   : r.status === "running"
-                                    ? `View live run ${r.job_id} in dashboard`
-                                    : `Open run ${r.job_id} in dashboard`
+                                    ? `View live ${formatRunDisplayName(r)} in dashboard`
+                                    : `Open ${formatRunDisplayName(r)} in dashboard`
                               }
                               aria-label={
                                 isViewingSnapshot
-                                  ? `Return from run ${r.job_id}`
+                                  ? `Return from ${formatRunDisplayName(r)}`
                                   : r.status === "running"
-                                    ? `View live run ${r.job_id}`
-                                    : `Open run ${r.job_id}`
+                                    ? `View live ${formatRunDisplayName(r)}`
+                                    : `Open ${formatRunDisplayName(r)}`
                               }
                               className={`btn btn-sm btn-icon h-7 min-h-0 w-7 transition-opacity ${
                                 isViewingSnapshot
@@ -6750,12 +6793,17 @@ export function EvalDashboard({
                 onJumpToCaseSnapshot={jumpToCaseSnapshot}
                 onRunCases={(caseIdsCsv) => {
                   setLogsModalOpen(false);
-                  onStartRun({
-                    suite_id: resolvedSuiteId,
-                    case_ids: caseIdsCsv,
-                    runs: suiteRunCount,
-                    triggered_by: actorName.trim() || undefined,
-                  });
+                  const count = caseIdsCsv.split(",").filter(Boolean).length;
+                  requestStartRun(
+                    {
+                      suite_id: resolvedSuiteId,
+                      case_ids: caseIdsCsv,
+                      runs: suiteRunCount,
+                    },
+                    `${count} ${count === 1 ? "case" : "cases"}${
+                      suiteRunCount > 1 ? ` · ${suiteRunCount}x` : ""
+                    }`
+                  );
                 }}
                 onAskReference={(token) => {
                   setLogsModalOpen(false);
@@ -7168,6 +7216,116 @@ export function EvalDashboard({
           </div>
         </div>
       )}
+
+      {/* Pre-Run Naming Modal (Approach C) */}
+      {pendingRunModal && (() => {
+        const suggestedRunName = `Run ${activeSuite?.next_run_number ?? 1}`;
+        const closeRunNameModal = () => {
+          if (!isStartingRun) setPendingRunModal(null);
+        };
+        return (
+          <div onClick={closeRunNameModal} className="modal-backdrop">
+            <div
+              role="dialog"
+              aria-modal="true"
+              aria-label="Name Test Run"
+              onClick={(e) => e.stopPropagation()}
+              className="modal-panel max-w-md overflow-hidden p-0"
+            >
+              <div className="flex items-center justify-between gap-2 border-b border-bea-border px-5 py-3.5">
+                <div className="flex items-center gap-2">
+                  <Play
+                    className="size-4 shrink-0 text-solar-red"
+                    aria-hidden="true"
+                  />
+                  <h3 className="text-section-title">Name Test Run</h3>
+                </div>
+                <button
+                  type="button"
+                  disabled={Boolean(isStartingRun)}
+                  onClick={closeRunNameModal}
+                  title="Close modal"
+                  aria-label="Close modal"
+                  className="btn btn-sm btn-icon btn-ghost"
+                >
+                  <X className="size-4 shrink-0" aria-hidden="true" />
+                </button>
+              </div>
+
+              <form onSubmit={confirmStartRun} className="space-y-4 p-5">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="tag tag-neutral py-0 text-[11px]">
+                    {activeSuite?.name || resolvedSuiteId}
+                  </span>
+                  <span className="tag tag-neutral py-0 font-mono text-[11px] uppercase">
+                    {activeEnv}
+                  </span>
+                  <span className="tag tag-neutral py-0 text-[11px]">
+                    {pendingRunModal.scopeLabel}
+                  </span>
+                </div>
+
+                <div className="space-y-1.5">
+                  <label
+                    htmlFor="eval-run-name-input"
+                    className="block text-xs font-semibold text-bea-text-strong"
+                  >
+                    Run Name
+                  </label>
+                  <input
+                    id="eval-run-name-input"
+                    ref={runNameInputRef}
+                    type="text"
+                    maxLength={120}
+                    value={runNameDraft}
+                    disabled={Boolean(isStartingRun)}
+                    onChange={(e) => setRunNameDraft(e.target.value)}
+                    placeholder={suggestedRunName}
+                    className="input text-xs"
+                  />
+                  <p className="text-[11px] text-bea-text-secondary">
+                    Fixed once created (you can include your name). Leave blank
+                    to use{" "}
+                    <span className="font-semibold text-bea-text-strong">
+                      {suggestedRunName}
+                    </span>
+                    .
+                  </p>
+                </div>
+
+                <div className="flex items-center justify-end gap-2 border-t border-bea-border pt-3">
+                  <button
+                    type="button"
+                    disabled={Boolean(isStartingRun)}
+                    onClick={closeRunNameModal}
+                    className="btn btn-sm btn-secondary"
+                  >
+                    <span>Cancel</span>
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={Boolean(isStartingRun)}
+                    className="btn btn-sm btn-primary"
+                  >
+                    {isStartingRun ? (
+                      <Loader2
+                        className="size-3.5 shrink-0 animate-spin"
+                        aria-hidden="true"
+                      />
+                    ) : (
+                      <Play
+                        className="size-3.5 shrink-0"
+                        aria-hidden="true"
+                      />
+                    )}
+                    <span>{isStartingRun ? "Starting..." : "Start Run"}</span>
+                  </button>
+                </div>
+              </form>
+            </div>
+          </div>
+        );
+      })()}
     </section>
   );
 }

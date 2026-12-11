@@ -308,3 +308,68 @@ test("createEvalRunStore tracks triggeredBy across setStarting, seedFromMeta, an
   assert.equal(store.getSnapshot().triggeredBy, "bob");
   store.dispose();
 });
+
+test("createEvalRunStore tracks runName and runNumber across setStarting, seedFromMeta, and SSE snapshot", () => {
+  const store = createEvalRunStore({ flushMs: 0 });
+  assert.equal(store.getSnapshot().runName, "");
+  assert.equal(store.getSnapshot().runNumber, 0);
+
+  store.setStarting({
+    jobId: "eval_10",
+    suiteId: "suite_a",
+    runName: "Alice · Prompt v2",
+    runNumber: 4,
+  });
+  assert.equal(store.getSnapshot().runName, "Alice · Prompt v2");
+  assert.equal(store.getSnapshot().runNumber, 4);
+
+  store.applyEvent({
+    type: "snapshot",
+    job_id: "eval_10",
+    suite_id: "suite_a",
+    name: "Alice · Prompt v2",
+    run_number: 4,
+    status: "running",
+    runs_requested: 1,
+    case_ids_filter: "",
+    total_cases: 1,
+    total_iterations: 1,
+    completed_iterations: 0,
+    started_at: 1000,
+    finished_at: null,
+    summary: {
+      total_cases: 1,
+      evaluated_cases: 0,
+      pass_count: 0,
+      partial_count: 0,
+      fail_count: 0,
+      total_score: 0,
+      score_pct: 0,
+      failing_ids: [],
+    },
+    active_cases: [],
+    live_turns: [],
+    case_results: [],
+  });
+  assert.equal(store.getSnapshot().runName, "Alice · Prompt v2");
+  assert.equal(store.getSnapshot().runNumber, 4);
+
+  store.seedFromMeta({
+    job_id: "eval_11",
+    suite_id: "suite_a",
+    name: "",
+    run_number: 5,
+    status: "running",
+    runs_requested: 1,
+    case_ids_filter: "TC_1",
+    total_cases: 1,
+    total_iterations: 1,
+    completed_iterations: 0,
+    started_at: 2000,
+    finished_at: null,
+    active_cases_count: 1,
+  });
+  assert.equal(store.getSnapshot().runName, "Run 5");
+  assert.equal(store.getSnapshot().runNumber, 5);
+  store.dispose();
+});

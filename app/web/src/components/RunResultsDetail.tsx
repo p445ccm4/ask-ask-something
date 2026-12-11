@@ -16,7 +16,7 @@ import {
 import { EvalMarkdown } from "@/components/EvalMarkdown";
 import { apiUrl } from "@/lib/basePath";
 import { sanitizeFilenamePart, triggerTextFileDownload } from "@/lib/caseExport";
-import { formatRelativeTime, formatRunDateTime } from "@/lib/evalFormat";
+import { formatRelativeTime, formatRunDateTime, formatRunDisplayName } from "@/lib/evalFormat";
 import type {
   EnvName,
   EvalCaseSummary,
@@ -180,12 +180,13 @@ export function RunResultsDetail({
     });
   }, [cases, statusFilter, search]);
 
-  const handleDownloadDebugLog = async (jobId: string) => {
+  const handleDownloadDebugLog = async (run: EvalRunRecord) => {
+    const runLabel = formatRunDisplayName(run);
     setDownloadingLog(true);
     setDownloadLogError(null);
     try {
       const res = await fetch(
-        apiUrl(`/api/eval/jobs/${encodeURIComponent(jobId)}`)
+        apiUrl(`/api/eval/jobs/${encodeURIComponent(run.job_id)}`)
       );
       const data = await res.json();
       if (!res.ok) {
@@ -193,13 +194,13 @@ export function RunResultsDetail({
       }
       const lines: string[] = Array.isArray(data.lines) ? data.lines : [];
       if (lines.length === 0) {
-        throw new Error(`No debug log recorded for ${jobId}.`);
+        throw new Error(`No debug log recorded for ${runLabel}.`);
       }
       const suiteSlug = sanitizeFilenamePart(suiteId, "test-set");
-      const jobSlug = sanitizeFilenamePart(jobId, "run");
+      const runSlug = sanitizeFilenamePart(runLabel, "run");
       triggerTextFileDownload(
         lines.join("\n"),
-        `${suiteSlug}_${jobSlug}_debug.log`,
+        `${suiteSlug}_${runSlug}_debug.log`,
         "text/plain;charset=utf-8"
       );
     } catch (err) {
@@ -256,8 +257,8 @@ export function RunResultsDetail({
                   : "bg-solar-red"
               }`}
             />
-            <span className="font-mono text-xs font-bold text-bea-text-strong">
-              {activeRun.job_id}
+            <span className="text-xs font-bold text-bea-text-strong">
+              {formatRunDisplayName(activeRun)}
             </span>
             <span className="tag tag-neutral py-0 text-[10px] capitalize">
               {activeRun.status}
@@ -296,7 +297,7 @@ export function RunResultsDetail({
             <button
               type="button"
               disabled={downloadingLog}
-              onClick={() => void handleDownloadDebugLog(activeRun.job_id)}
+              onClick={() => void handleDownloadDebugLog(activeRun)}
               title="Download raw runner log for troubleshooting"
               className="btn btn-sm btn-secondary text-[11px]"
             >

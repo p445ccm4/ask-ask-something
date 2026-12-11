@@ -9,7 +9,7 @@ import {
   Search,
 } from "lucide-react";
 import { apiUrl } from "@/lib/basePath";
-import { formatRelativeTime, formatRunDateTime } from "@/lib/evalFormat";
+import { formatRelativeTime, formatRunDateTime, formatRunDisplayName } from "@/lib/evalFormat";
 import type {
   EnvName,
   EvalCaseSummary,
@@ -127,13 +127,18 @@ export const LatestRunSummaryPane = React.memo(function LatestRunSummaryPane({
   const filteredCases = useMemo(() => {
     const q = search.trim().toLowerCase();
     if (!q) return cases;
-    return cases.filter(
-      (c) =>
+    return cases.filter((c) => {
+      const runLabel = formatRunDisplayName({
+        name: c.run_name,
+        run_number: c.run_number,
+      });
+      return (
         c.id.toLowerCase().includes(q) ||
-        (c.job_id || "").toLowerCase().includes(q) ||
+        runLabel.toLowerCase().includes(q) ||
         (c.status || "").toLowerCase().includes(q) ||
         (c.first_question || "").toLowerCase().includes(q)
-    );
+      );
+    });
   }, [cases, search]);
 
   const passCount = summary?.pass_count ?? 0;
@@ -177,7 +182,7 @@ export const LatestRunSummaryPane = React.memo(function LatestRunSummaryPane({
               type="text"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              placeholder="Filter case or job..."
+              placeholder="Filter case or run..."
               aria-label="Filter latest results"
               className="input input-sm w-44 pl-8 text-[11px]"
             />
@@ -225,6 +230,10 @@ export const LatestRunSummaryPane = React.memo(function LatestRunSummaryPane({
               <tbody>
                 {filteredCases.map((c) => {
                   const st = (c.status || "PENDING").toUpperCase();
+                  const runLabel = formatRunDisplayName({
+                    name: c.run_name,
+                    run_number: c.run_number,
+                  });
                   return (
                     <tr key={c.id}>
                       <td className="whitespace-nowrap">
@@ -257,10 +266,10 @@ export const LatestRunSummaryPane = React.memo(function LatestRunSummaryPane({
                           <button
                             type="button"
                             onClick={() => onJumpToCase(c.id, c.job_id!)}
-                            title={`Open ${c.id} inside run snapshot ${c.job_id}`}
-                            className="link font-mono text-[11px]"
+                            title={`Open ${c.id} inside ${runLabel}`}
+                            className="link text-[11px] font-medium"
                           >
-                            <span>{c.job_id}</span>
+                            <span>{runLabel}</span>
                             <ArrowUpRight className="size-3.5 shrink-0" aria-hidden="true" />
                           </button>
                         ) : (

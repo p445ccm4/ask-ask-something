@@ -352,6 +352,8 @@ export interface EvalCaseSummary {
   archived?: boolean;
   archived_at?: number | null;
   job_id: string | null;
+  run_name?: string | null;
+  run_number?: number | null;
   runs_count?: number;
   run_pass_count?: number;
   run_partial_count?: number;
@@ -383,6 +385,8 @@ export interface EvalCaseDetail {
   eval_review: EvalReview;
   turns: EvalTurnResult[];
   job_id: string | null;
+  run_name?: string | null;
+  run_number?: number | null;
   updated_at: number | null;
   case_updated_at?: number | null;
   eval_updated_at?: number | null;
@@ -401,6 +405,8 @@ export interface EvalCaseDetail {
 
 export interface EvalCaseHistoryItem {
   job_id: string;
+  run_name?: string;
+  run_number?: number | null;
   case_id: string;
   run_status: string;
   runs_requested: number;
@@ -481,6 +487,7 @@ export interface EvalSuiteSummary {
   endpoint: string;
   source_xlsx_name: string | null;
   is_default: boolean;
+  next_run_number?: number;
   total_cases: number;
   archived_cases?: number;
   evaluated_cases: number;
@@ -502,6 +509,7 @@ export interface EvalActiveSuiteMeta {
   endpoint: string;
   source_xlsx_name: string | null;
   is_default: boolean;
+  next_run_number?: number;
   has_template_xlsx: boolean;
   excel_mapping: Record<string, unknown>;
   updated_at: number;
@@ -519,6 +527,7 @@ export interface EvalSuiteFull {
   excel_mapping: Record<string, unknown>;
   source_xlsx_name: string | null;
   is_default: boolean;
+  next_run_number?: number;
   created_at: number;
   updated_at: number;
 }
@@ -528,6 +537,8 @@ export interface EvalRunRecord {
   project_id: string;
   env: EnvName;
   suite_id: string;
+  name?: string;
+  run_number?: number;
   status: string;
   exit_code: number | null;
   endpoint: string;
@@ -578,6 +589,8 @@ export interface EvalRunCompareResult {
 export interface EvalJobMeta {
   job_id: string;
   suite_id: string;
+  name?: string;
+  run_number?: number;
   status: string;
   runs_requested: number;
   case_ids_filter: string;
@@ -695,6 +708,8 @@ export type EvalJobSseEvent =
       type: "snapshot";
       job_id: string;
       suite_id: string;
+      name?: string;
+      run_number?: number;
       status: string;
       runs_requested: number;
       case_ids_filter: string;

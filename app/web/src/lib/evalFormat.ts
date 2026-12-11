@@ -37,3 +37,14 @@ export function formatRunTimeLabel(epochSec: number | null | undefined): string 
   if (!epochSec) return "—";
   return `${formatRunDateTime(epochSec)} (${formatRelativeTime(epochSec)})`;
 }
+
+export function formatRunDisplayName(
+  run?: { name?: string | null; run_number?: number | null } | null
+): string {
+  const custom = run?.name?.trim();
+  if (custom) return custom;
+  if (typeof run?.run_number === "number" && run.run_number > 0) {
+    return `Run ${run.run_number}`;
+  }
+  return "Test Run";
+}
