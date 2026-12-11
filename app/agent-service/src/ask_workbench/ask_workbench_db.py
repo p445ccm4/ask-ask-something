@@ -486,6 +486,52 @@ def compute_run_summary_from_rows(
     }
 
 
+ENDPOINT_CONFIG_KEYS = ("endpoint", "source_target", "display_name", "auth", "request", "response")
+
+
+def extract_endpoint_config(config: dict[str, Any] | None) -> dict[str, Any]:
+    """Normalize and extract environment-level agent endpoint settings from a config dict."""
+    if not isinstance(config, dict):
+        return {}
+    out: dict[str, Any] = {}
+    if "endpoint" in config:
+        out["endpoint"] = str(config.get("endpoint") or "").strip()
+    for key in ("source_target", "display_name"):
+        val = config.get(key)
+        if isinstance(val, str) and val.strip():
+            out[key] = val.strip()
+    for key in ("auth", "request", "response"):
+        val = config.get(key)
+        if isinstance(val, dict):
+            out[key] = dict(val)
+    return out
+
+
+def merge_env_endpoint_into_config(
+    env_endpoint_cfg: dict[str, Any] | None,
+    suite_cfg: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Overlay environment-level endpoint config onto suite config (authoritative when present)."""
+    merged = dict(suite_cfg) if isinstance(suite_cfg, dict) else {}
+    if not isinstance(env_endpoint_cfg, dict) or not env_endpoint_cfg:
+        return merged
+    if "endpoint" in env_endpoint_cfg:
+        merged["endpoint"] = str(env_endpoint_cfg.get("endpoint") or "").strip()
+        for opt_key in ("source_target", "display_name"):
+            val = env_endpoint_cfg.get(opt_key)
+            if isinstance(val, str) and val.strip():
+                merged[opt_key] = val.strip()
+            else:
+                merged.pop(opt_key, None)
+        for dict_key in ("auth", "request", "response"):
+            val = env_endpoint_cfg.get(dict_key)
+            if isinstance(val, dict):
+                base_d = dict(merged.get(dict_key)) if isinstance(merged.get(dict_key), dict) else {}
+                base_d.update(val)
+                merged[dict_key] = base_d
+    return merged
+
+
 class AskWorkbenchDB:
     """Thread-safe SQLite WAL single-source-of-truth store for Projects and Eval Suites."""
 
@@ -554,6 +600,7 @@ class AskWorkbenchDB:
                     project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
                     env TEXT NOT NULL CHECK(env IN ('sbx','dev','uat','prod')),
                     repo_path TEXT NOT NULL,
+                    endpoint_config_json TEXT NOT NULL DEFAULT '{}',
                     PRIMARY KEY (project_id, env)
                 );
 
@@ -575,7 +622,7 @@ class AskWorkbenchDB:
                     UNIQUE(project_id, env, slug)
                 );
                 CREATE INDEX IF NOT EXISTS idx_eval_suites_proj_env
-                    ON eval_suites(project_id, env, is_default DESC, updated_at DESC);
+                    ON eval_suites(project_id, env, updated_at DESC);
 
                 CREATE TABLE IF NOT EXISTS eval_cases (
                     suite_id TEXT NOT NULL REFERENCES eval_suites(id) ON DELETE CASCADE,
@@ -657,7 +704,43 @@ class AskWorkbenchDB:
             self._migrate_existing_tables_locked(conn)
 
     def _migrate_existing_tables_locked(self, conn: sqlite3.Connection) -> None:
-        """Idempotently migrate existing SQLite schemas for multi-run history, archiving, run naming, and simplified eval results."""
+        """Idempotently migrate existing SQLite schemas for multi-run history, archiving, run naming, per-env endpoints, and simplified eval results."""
+        proj_env_cols = {
+            row["name"]
+            for row in conn.execute("PRAGMA table_info(project_environments)").fetchall()
+        }
+        if "endpoint_config_json" not in proj_env_cols:
+            conn.execute(
+                "ALTER TABLE project_environments ADD COLUMN endpoint_config_json TEXT NOT NULL DEFAULT '{}'"
+            )
+            # Backfill per-environment endpoint config from existing eval_suites
+            env_rows = conn.execute(
+                "SELECT project_id, env FROM project_environments"
+            ).fetchall()
+            for er in env_rows:
+                suite_rows = conn.execute(
+                    """
+                    SELECT config_json FROM eval_suites
+                    WHERE project_id = ? AND env = ?
+                    ORDER BY is_default DESC, updated_at DESC, created_at ASC
+                    """,
+                    (er["project_id"], er["env"]),
+                ).fetchall()
+                for sr in suite_rows:
+                    cfg = self._safe_json_obj(sr["config_json"])
+                    if str(cfg.get("endpoint") or "").strip():
+                        ep_cfg = extract_endpoint_config(cfg)
+                        if ep_cfg:
+                            conn.execute(
+                                "UPDATE project_environments SET endpoint_config_json = ? WHERE project_id = ? AND env = ?",
+                                (
+                                    json.dumps(ep_cfg, ensure_ascii=False),
+                                    er["project_id"],
+                                    er["env"],
+                                ),
+                            )
+                            break
+
         case_cols = {
             row["name"]
             for row in conn.execute("PRAGMA table_info(eval_cases)").fetchall()
@@ -920,15 +1003,20 @@ class AskWorkbenchDB:
                 "SELECT id, name, active_env, created_at, updated_at FROM projects ORDER BY created_at ASC, name ASC"
             ).fetchall()
             env_rows = conn.execute(
-                "SELECT project_id, env, repo_path FROM project_environments"
+                "SELECT project_id, env, repo_path, endpoint_config_json FROM project_environments"
             ).fetchall()
             env_map: dict[str, dict[str, str]] = {}
+            ep_map: dict[str, dict[str, dict[str, Any]]] = {}
             for er in env_rows:
                 env_map.setdefault(er["project_id"], {})[er["env"]] = er["repo_path"]
+                ep_map.setdefault(er["project_id"], {})[er["env"]] = self._safe_json_obj(
+                    er["endpoint_config_json"]
+                )
 
             out: list[dict[str, Any]] = []
             for pr in proj_rows:
                 envs = env_map.get(pr["id"], {})
+                eps = ep_map.get(pr["id"], {})
                 active_env = pr["active_env"]
                 if active_env not in envs and envs:
                     active_env = next((e for e in VALID_ENVS if e in envs), next(iter(envs)))
@@ -938,6 +1026,7 @@ class AskWorkbenchDB:
                         "name": pr["name"],
                         "active_env": active_env,
                         "environments": {e: envs[e] for e in VALID_ENVS if e in envs},
+                        "env_endpoints": {e: eps.get(e, {}) for e in VALID_ENVS if e in envs},
                         "created_at": pr["created_at"],
                         "updated_at": pr["updated_at"],
                     }
@@ -953,10 +1042,11 @@ class AskWorkbenchDB:
             if not pr:
                 raise KeyError(f"Project not found: {project_id}")
             env_rows = conn.execute(
-                "SELECT env, repo_path FROM project_environments WHERE project_id = ?",
+                "SELECT env, repo_path, endpoint_config_json FROM project_environments WHERE project_id = ?",
                 (project_id,),
             ).fetchall()
             envs = {er["env"]: er["repo_path"] for er in env_rows}
+            eps = {er["env"]: self._safe_json_obj(er["endpoint_config_json"]) for er in env_rows}
             active_env = pr["active_env"]
             if active_env not in envs and envs:
                 active_env = next((e for e in VALID_ENVS if e in envs), next(iter(envs)))
@@ -965,9 +1055,48 @@ class AskWorkbenchDB:
                 "name": pr["name"],
                 "active_env": active_env,
                 "environments": {e: envs[e] for e in VALID_ENVS if e in envs},
+                "env_endpoints": {e: eps.get(e, {}) for e in VALID_ENVS if e in envs},
                 "created_at": pr["created_at"],
                 "updated_at": pr["updated_at"],
             }
+
+    def get_env_endpoint_config(self, project_id: str, env: EnvName) -> dict[str, Any]:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT endpoint_config_json FROM project_environments WHERE project_id = ? AND env = ?",
+                (project_id, env),
+            ).fetchone()
+            if not row:
+                return {}
+            return self._safe_json_obj(row["endpoint_config_json"])
+
+    def set_env_endpoint_config(
+        self,
+        project_id: str,
+        env: EnvName,
+        endpoint_config: dict[str, Any] | None,
+        *,
+        only_if_empty: bool = False,
+    ) -> dict[str, Any]:
+        if env not in VALID_ENVS:
+            raise ValueError(f"Invalid environment: {env}")
+        norm = extract_endpoint_config(endpoint_config)
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT endpoint_config_json FROM project_environments WHERE project_id = ? AND env = ?",
+                (project_id, env),
+            ).fetchone()
+            if not row:
+                raise KeyError(f"Environment '{env}' is not configured on project '{project_id}'.")
+            if only_if_empty:
+                existing = self._safe_json_obj(row["endpoint_config_json"])
+                if existing:
+                    return existing
+            conn.execute(
+                "UPDATE project_environments SET endpoint_config_json = ? WHERE project_id = ? AND env = ?",
+                (json.dumps(norm, ensure_ascii=False), project_id, env),
+            )
+            return norm
 
     def create_project(
         self,
@@ -976,6 +1105,7 @@ class AskWorkbenchDB:
         *,
         project_id: str | None = None,
         active_env: str | None = None,
+        env_endpoints: dict[str, dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         clean_envs = {
             e: str(environments[e]).strip()
@@ -1006,9 +1136,10 @@ class AskWorkbenchDB:
                 (final_id, name.strip() or final_id, chosen_env, now, now),
             )
             for env, repo_path in clean_envs.items():
+                ep_cfg = extract_endpoint_config(env_endpoints.get(env) if env_endpoints else None)
                 conn.execute(
-                    "INSERT INTO project_environments(project_id, env, repo_path) VALUES (?, ?, ?)",
-                    (final_id, env, repo_path),
+                    "INSERT INTO project_environments(project_id, env, repo_path, endpoint_config_json) VALUES (?, ?, ?, ?)",
+                    (final_id, env, repo_path, json.dumps(ep_cfg, ensure_ascii=False)),
                 )
         return self.get_project(final_id)
 
@@ -1019,6 +1150,7 @@ class AskWorkbenchDB:
         name: str | None = None,
         environments: dict[str, str | None] | None = None,
         active_env: str | None = None,
+        env_endpoints: dict[str, dict[str, Any] | None] | None = None,
     ) -> dict[str, Any]:
         current = self.get_project(project_id)
         next_name = name.strip() if isinstance(name, str) and name.strip() else current["name"]
@@ -1047,6 +1179,14 @@ class AskWorkbenchDB:
 
         now = time.time()
         with self._connect() as conn:
+            existing_ep_rows = conn.execute(
+                "SELECT env, endpoint_config_json FROM project_environments WHERE project_id = ?",
+                (project_id,),
+            ).fetchall()
+            preserved_ep_json = {
+                r["env"]: r["endpoint_config_json"] for r in existing_ep_rows
+            }
+
             conn.execute(
                 "UPDATE projects SET name = ?, active_env = ?, updated_at = ? WHERE id = ?",
                 (next_name, next_active, now, project_id),
@@ -1057,10 +1197,28 @@ class AskWorkbenchDB:
                     (project_id,),
                 )
                 for env, repo_path in next_envs.items():
+                    if env_endpoints is not None and env in env_endpoints:
+                        ep_str = json.dumps(
+                            extract_endpoint_config(env_endpoints[env]),
+                            ensure_ascii=False,
+                        )
+                    else:
+                        ep_str = preserved_ep_json.get(env, "{}")
                     conn.execute(
-                        "INSERT INTO project_environments(project_id, env, repo_path) VALUES (?, ?, ?)",
-                        (project_id, env, repo_path),
+                        "INSERT INTO project_environments(project_id, env, repo_path, endpoint_config_json) VALUES (?, ?, ?, ?)",
+                        (project_id, env, repo_path, ep_str),
                     )
+            elif env_endpoints is not None:
+                for env in next_envs:
+                    if env in env_endpoints:
+                        ep_str = json.dumps(
+                            extract_endpoint_config(env_endpoints[env]),
+                            ensure_ascii=False,
+                        )
+                        conn.execute(
+                            "UPDATE project_environments SET endpoint_config_json = ? WHERE project_id = ? AND env = ?",
+                            (ep_str, project_id, env),
+                        )
         return self.get_project(project_id)
 
     def delete_project(self, project_id: str) -> bool:
@@ -1102,6 +1260,7 @@ class AskWorkbenchDB:
                 SELECT
                     s.id, s.project_id, s.env, s.slug, s.name, s.description,
                     s.config_json, s.source_xlsx_name, s.is_default, s.next_run_number, s.created_at, s.updated_at,
+                    pe.endpoint_config_json AS env_endpoint_config_json,
                     (SELECT COUNT(*) FROM eval_cases c WHERE c.suite_id = s.id AND c.archived_at IS NULL) AS total_cases,
                     (SELECT COUNT(*) FROM eval_cases c WHERE c.suite_id = s.id AND c.archived_at IS NOT NULL) AS archived_cases,
                     (SELECT COUNT(*) FROM eval_latest_results r JOIN eval_cases c ON c.suite_id = r.suite_id AND c.case_id = r.case_id WHERE r.suite_id = s.id AND c.archived_at IS NULL AND r.status IN ('PASS','PARTIAL','FAIL')) AS evaluated_cases,
@@ -1111,8 +1270,10 @@ class AskWorkbenchDB:
                     (SELECT COALESCE(SUM(r.score), 0.0) FROM eval_latest_results r JOIN eval_cases c ON c.suite_id = r.suite_id AND c.case_id = r.case_id WHERE r.suite_id = s.id AND c.archived_at IS NULL AND r.status IN ('PASS','PARTIAL','FAIL')) AS total_score,
                     (SELECT MAX(r.updated_at) FROM eval_latest_results r JOIN eval_cases c ON c.suite_id = r.suite_id AND c.case_id = r.case_id WHERE r.suite_id = s.id AND c.archived_at IS NULL) AS last_eval_at
                 FROM eval_suites s
+                LEFT JOIN project_environments pe
+                    ON pe.project_id = s.project_id AND pe.env = s.env
                 WHERE {where}
-                ORDER BY s.is_default DESC, s.updated_at DESC, s.name ASC
+                ORDER BY s.updated_at DESC, s.created_at ASC, s.name ASC
                 LIMIT ? OFFSET ?
                 """,
                 tuple([*params, max(1, min(limit, 500)), max(0, offset)]),
@@ -1121,6 +1282,8 @@ class AskWorkbenchDB:
             suites: list[dict[str, Any]] = []
             for row in rows:
                 cfg = self._safe_json_obj(row["config_json"])
+                env_ep_cfg = self._safe_json_obj(row["env_endpoint_config_json"])
+                effective_cfg = merge_env_endpoint_into_config(env_ep_cfg, cfg)
                 eval_cnt = int(row["evaluated_cases"] or 0)
                 t_score = float(row["total_score"] or 0.0)
                 pct = round((t_score / eval_cnt) * 100.0, 1) if eval_cnt else 0.0
@@ -1132,7 +1295,7 @@ class AskWorkbenchDB:
                         "slug": row["slug"],
                         "name": row["name"],
                         "description": row["description"],
-                        "endpoint": str(cfg.get("endpoint") or ""),
+                        "endpoint": str(effective_cfg.get("endpoint") or ""),
                         "source_xlsx_name": row["source_xlsx_name"],
                         "is_default": bool(row["is_default"]),
                         "next_run_number": max(1, int(row["next_run_number"] or 1)),
@@ -1194,7 +1357,7 @@ class AskWorkbenchDB:
                 """
                 SELECT id FROM eval_suites
                 WHERE project_id = ? AND env = ?
-                ORDER BY is_default DESC, updated_at DESC, created_at ASC
+                ORDER BY updated_at DESC, created_at ASC
                 LIMIT 1
                 """,
                 (project_id, env),
@@ -1268,11 +1431,6 @@ class AskWorkbenchDB:
                     if is_default is True
                     else (0 if is_default is False else int(existing_row["is_default"]))
                 )
-                if next_default == 1:
-                    conn.execute(
-                        "UPDATE eval_suites SET is_default = 0 WHERE project_id = ? AND env = ? AND id != ?",
-                        (project_id, env, target_id),
-                    )
                 conn.execute(
                     """
                     UPDATE eval_suites
@@ -1309,16 +1467,7 @@ class AskWorkbenchDB:
                 final_id = f"{final_id}-{cnt}"
                 cnt += 1
 
-            has_any = conn.execute(
-                "SELECT 1 FROM eval_suites WHERE project_id = ? AND env = ? LIMIT 1",
-                (project_id, env),
-            ).fetchone()
-            default_flag = 1 if (is_default is True or not has_any) else 0
-            if default_flag == 1:
-                conn.execute(
-                    "UPDATE eval_suites SET is_default = 0 WHERE project_id = ? AND env = ?",
-                    (project_id, env),
-                )
+            default_flag = 1 if is_default is True else 0
 
             conn.execute(
                 """

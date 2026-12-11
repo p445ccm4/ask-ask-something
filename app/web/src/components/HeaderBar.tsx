@@ -41,7 +41,7 @@ interface HeaderBarProps {
   hostVersion?: HostAppVersionInfo | null;
   onSelectProject?: (projectId: string) => void;
   onSelectEnv?: (env: EnvName) => void;
-  onOpenConfig?: () => void;
+  onOpenConfig?: (project: ProjectSummary) => void;
   onOpenGitDeploy?: (env?: EnvName) => void;
 }
 
@@ -212,10 +212,7 @@ export function HeaderBar({
                           env: p.active_env,
                         });
                         return (
-                          <div
-                            key={p.id}
-                            className="group flex items-center gap-1"
-                          >
+                          <div key={p.id} className="group relative">
                             <Link
                               href={href}
                               aria-selected={isActive}
@@ -225,7 +222,7 @@ export function HeaderBar({
                                   setSwitcherOpen(false);
                                 }
                               }}
-                              className="dropdown-item min-w-0 flex-1 justify-start"
+                              className="dropdown-item w-full min-w-0 justify-start"
                             >
                               <FolderGit2
                                 className="size-3.5 shrink-0 text-solar-red-orange"
@@ -250,19 +247,41 @@ export function HeaderBar({
                                 </div>
                               </div>
                             </Link>
-                            <Link
-                              href={href}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              title={`Open ${p.name} in new tab`}
-                              aria-label={`Open ${p.name} in new tab`}
-                              className="btn btn-sm btn-icon btn-ghost size-7 min-h-0 shrink-0 text-bea-text-secondary opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100 [@media(hover:none)]:opacity-100"
-                            >
-                              <ExternalLink
-                                className="size-3.5 shrink-0"
-                                aria-hidden="true"
-                              />
-                            </Link>
+
+                            <div className="pointer-events-none absolute top-1/2 right-1.5 flex -translate-y-1/2 items-center gap-0.5 rounded-lg border border-bea-border/80 bg-bea-card/95 px-0.5 py-0.5 opacity-0 shadow-xs backdrop-blur-xs transition-opacity group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100 [@media(hover:none)]:pointer-events-auto [@media(hover:none)]:opacity-100">
+                              {onOpenConfig && (
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.preventDefault();
+                                    e.stopPropagation();
+                                    setSwitcherOpen(false);
+                                    onOpenConfig(p);
+                                  }}
+                                  title={`Project settings — ${p.name}`}
+                                  aria-label={`Project settings — ${p.name}`}
+                                  className="btn btn-sm btn-icon btn-ghost size-6 min-h-0 text-bea-text-secondary hover:text-bea-text-strong"
+                                >
+                                  <Settings2
+                                    className="size-3.5 shrink-0"
+                                    aria-hidden="true"
+                                  />
+                                </button>
+                              )}
+                              <Link
+                                href={href}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                title={`Open ${p.name} in new tab`}
+                                aria-label={`Open ${p.name} in new tab`}
+                                className="btn btn-sm btn-icon btn-ghost size-6 min-h-0 text-bea-text-secondary hover:text-bea-text-strong"
+                              >
+                                <ExternalLink
+                                  className="size-3.5 shrink-0"
+                                  aria-hidden="true"
+                                />
+                              </Link>
+                            </div>
                           </div>
                         );
                       })}
@@ -334,7 +353,7 @@ export function HeaderBar({
                     title={
                       configured
                         ? `Switch to ${envTitleLabel}`
-                        : `${env.toUpperCase()} not configured — click Settings`
+                        : `${env.toUpperCase()} not configured — configure in Project Settings`
                     }
                     className={`tab-item h-[var(--control-height-sm)] px-2.5 py-0 text-xs uppercase ${
                       !configured
@@ -355,22 +374,6 @@ export function HeaderBar({
                 );
               })}
             </div>
-
-            {/* Edit Current Project Config Button */}
-            {activeProject && onOpenConfig && (
-              <button
-                type="button"
-                onClick={onOpenConfig}
-                title="Configure project name, test set settings, repo paths, and endpoints"
-                aria-label="Configure project"
-                className="btn btn-sm btn-icon btn-secondary"
-              >
-                <Settings2
-                  className="size-3.5 shrink-0 text-bea-text-secondary"
-                  aria-hidden="true"
-                />
-              </button>
-            )}
           </>
         )}
       </div>
