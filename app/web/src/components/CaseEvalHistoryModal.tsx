@@ -250,7 +250,10 @@ export function CaseEvalHistoryModal({
                         </td>
 
                         <td className="text-right">
-                          <ChevronRight className="inline-block size-4 text-bea-text-secondary" />
+                          <ChevronRight
+                            className="inline-block size-4 shrink-0 text-bea-text-secondary"
+                            aria-hidden="true"
+                          />
                         </td>
                       </tr>
                     );

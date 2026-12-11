@@ -475,9 +475,16 @@ export function RunResultsDetail({
                             st
                           )}`}
                         >
-                          {st}
-                          {typeof c.score === "number" ? ` · ${c.score}` : ""}
+                          <span>
+                            {st}
+                            {typeof c.score === "number" ? ` · ${c.score}` : ""}
+                          </span>
                         </span>
+                        {c.archived && (
+                          <span className="tag tag-warning py-0 text-[10px]">
+                            <span>Archived</span>
+                          </span>
+                        )}
                         {c.runs_count && c.runs_count > 1 && (
                           <span className="font-mono text-[10px] text-bea-text-secondary">
                             {c.run_pass_count ?? 0}/{c.runs_count} pass
@@ -485,9 +492,9 @@ export function RunResultsDetail({
                         )}
                       </div>
 
-                      <span className="inline-flex items-center gap-1 text-[11px] font-medium text-bea-text-secondary">
+                      <span className="inline-flex items-center gap-1.5 leading-none text-[11px] font-medium text-bea-text-secondary">
                         <span>Inspect</span>
-                        <ExternalLink className="size-3" aria-hidden="true" />
+                        <ExternalLink className="size-3.5 shrink-0" aria-hidden="true" />
                       </span>
                     </div>
 

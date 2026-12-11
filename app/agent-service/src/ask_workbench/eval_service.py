@@ -110,6 +110,7 @@ class PlaygroundPromoteRequest(BaseModel):
 class EvalSummaryStats(BaseModel):
     job_id: str | None = None
     total_cases: int = 0
+    archived_cases: int = 0
     evaluated_cases: int = 0
     pass_count: int = 0
     partial_count: int = 0
@@ -541,6 +542,7 @@ class EvalService:
         turn_filter: str = "ALL",
         search: str = "",
         sort_by: str = "ORDER",
+        archived: str = "active",
         limit: int = 200,
         offset: int = 0,
         include_details: bool = False,
@@ -586,6 +588,7 @@ class EvalService:
             turn_filter=turn_filter,
             search=search,
             sort_by=sort_by,
+            archived=archived,
             limit=limit,
             offset=offset,
             include_details=include_details,
@@ -620,7 +623,7 @@ class EvalService:
             "selected_job_id": selected_job,
             "active_jobs": [j.to_meta() for j in active_jobs],
             "has_config": bool(cfg.get("endpoint")),
-            "has_questions": summary_raw["total_cases"] > 0,
+            "has_questions": (summary_raw["total_cases"] > 0) or (int(summary_raw.get("archived_cases") or 0) > 0),
             "has_results": summary_raw["evaluated_cases"] > 0,
             "has_template_xlsx": has_template,
             "config": cfg,
@@ -645,6 +648,7 @@ class EvalService:
         turn_filter: str = "ALL",
         search: str = "",
         sort_by: str = "ORDER",
+        archived: str = "active",
         limit: int = 200,
         offset: int = 0,
         include_details: bool = False,
@@ -660,6 +664,7 @@ class EvalService:
             turn_filter=turn_filter,
             search=search,
             sort_by=sort_by,
+            archived=archived,
             limit=limit,
             offset=offset,
             include_details=include_details,
@@ -961,6 +966,40 @@ class EvalService:
     def delete_case(self, suite_id: str, case_id: str) -> bool:
         return self._db.delete_case(suite_id, case_id)
 
+    def archive_cases(
+        self,
+        project_or_ws: ProjectEntry | WorkspaceEntry,
+        suite_id: str,
+        case_ids: list[str],
+    ) -> dict[str, Any]:
+        proj = _as_project(project_or_ws)
+        suite = self._db.get_suite(suite_id)
+        if suite["project_id"] != proj.id:
+            raise KeyError(f"Eval suite '{suite_id}' not found in project '{proj.id}'.")
+        res = self._db.archive_cases(suite_id, case_ids)
+        return {
+            "ok": True,
+            **res,
+            "summary": self._db.get_suite_summary(suite_id),
+        }
+
+    def restore_cases(
+        self,
+        project_or_ws: ProjectEntry | WorkspaceEntry,
+        suite_id: str,
+        case_ids: list[str],
+    ) -> dict[str, Any]:
+        proj = _as_project(project_or_ws)
+        suite = self._db.get_suite(suite_id)
+        if suite["project_id"] != proj.id:
+            raise KeyError(f"Eval suite '{suite_id}' not found in project '{proj.id}'.")
+        res = self._db.restore_cases(suite_id, case_ids)
+        return {
+            "ok": True,
+            **res,
+            "summary": self._db.get_suite_summary(suite_id),
+        }
+
     # ------------------------------------------------------------------
     # Interactive Playground (Live Chat, Inline Expectations, Judge, Promote)
     # ------------------------------------------------------------------
@@ -1075,6 +1114,11 @@ class EvalService:
         try:
             existing_case = self._db.get_case_detail(suite["id"], cid)
             if not req.overwrite:
+                if existing_case.get("archived"):
+                    raise FileExistsError(
+                        f"Eval case '{cid}' exists in Archived Cases of this suite. "
+                        "Restore it from Archived view, choose a different Case ID, or enable overwrite."
+                    )
                 raise FileExistsError(
                     f"Eval case '{cid}' already exists in this suite. "
                     "Choose a different Case ID or enable overwrite."
@@ -1556,6 +1600,24 @@ class EvalService:
             target_env, suite, runner_cfg, domain_rubric, cmd, git_sha = self._prepare_run(
                 proj, req, job_id=job_id
             )
+            _, _, _, questions_data, _ = self._db.load_runner_inputs(
+                suite["id"], source_job_id=clean_source_job_id
+            )
+            if req.case_ids and req.case_ids.strip():
+                allowed_ids = parse_case_ids_filter(req.case_ids)
+                questions_data = [
+                    q for q in questions_data if str(q.get("id")) in allowed_ids
+                ]
+                if not questions_data:
+                    raise ValueError(
+                        "No active test cases matched the requested case IDs "
+                        "(archived cases cannot be executed until restored)."
+                    )
+            if req.limit is not None and req.limit > 0:
+                questions_data = questions_data[: req.limit]
+            target_case_ids = [str(q.get("id")) for q in questions_data if q.get("id")]
+            case_order = {cid: idx for idx, cid in enumerate(target_case_ids)}
+
             endpoint = str(runner_cfg.get("endpoint") or "")
             self._db.create_run(
                 job_id=job_id,
@@ -1571,18 +1633,6 @@ class EvalService:
                 config_snapshot=runner_cfg,
                 rubric_snapshot_md=domain_rubric,
             )
-            _, _, _, questions_data, _ = self._db.load_runner_inputs(
-                suite["id"], source_job_id=clean_source_job_id
-            )
-            if req.case_ids and req.case_ids.strip():
-                allowed_ids = parse_case_ids_filter(req.case_ids)
-                questions_data = [
-                    q for q in questions_data if str(q.get("id")) in allowed_ids
-                ]
-            if req.limit is not None and req.limit > 0:
-                questions_data = questions_data[: req.limit]
-            target_case_ids = [str(q.get("id")) for q in questions_data if q.get("id")]
-            case_order = {cid: idx for idx, cid in enumerate(target_case_ids)}
             return (
                 target_env,
                 suite,

@@ -7,7 +7,7 @@ import json
 import logging
 from pathlib import Path
 import re
-from typing import Any
+from typing import Any, Literal
 from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, StreamingResponse
@@ -97,6 +97,11 @@ class UpsertCasesRequest(BaseModel):
     env: EnvName | None = None
     cases: list[dict[str, Any]] = Field(default_factory=list)
     replace_all: bool = False
+
+
+class CaseIdsBatchRequest(BaseModel):
+    case_ids: list[str] = Field(default_factory=list)
+    env: EnvName | None = None
 
 
 class PinRunRequest(BaseModel):
@@ -496,6 +501,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         turn_filter: str = Query(default="ALL"),
         search: str = Query(default=""),
         sort_by: str = Query(default="ORDER"),
+        archived: Literal["active", "archived", "all"] = Query(default="active"),
         limit: int = Query(default=200, ge=1, le=1000),
         offset: int = Query(default=0, ge=0),
     ) -> dict[str, Any]:
@@ -510,6 +516,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 turn_filter=turn_filter,
                 search=search,
                 sort_by=sort_by,
+                archived=archived,
                 limit=limit,
                 offset=offset,
                 include_details=False,
@@ -641,6 +648,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         turn_filter: str = Query(default="ALL"),
         search: str = Query(default=""),
         sort_by: str = Query(default="ORDER"),
+        archived: Literal["active", "archived", "all"] = Query(default="active"),
         limit: int = Query(default=200, ge=1, le=1000),
         offset: int = Query(default=0, ge=0),
         include_details: bool = Query(default=False),
@@ -657,6 +665,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 turn_filter=turn_filter,
                 search=search,
                 sort_by=sort_by,
+                archived=archived,
                 limit=limit,
                 offset=offset,
                 include_details=include_details,
@@ -688,6 +697,40 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "upserted_count": cnt,
                 "summary": db.get_suite_summary(suite_id),
             }
+
+        try:
+            return await asyncio.to_thread(_run)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/projects/{project_id}/eval/suites/{suite_id}/cases/archive")
+    async def archive_eval_cases_endpoint(
+        project_id: str,
+        suite_id: str,
+        req: CaseIdsBatchRequest,
+    ) -> dict[str, Any]:
+        def _run() -> dict[str, Any]:
+            entry = _get_project_or_404(project_id)
+            return eval_service.archive_cases(entry, suite_id, req.case_ids)
+
+        try:
+            return await asyncio.to_thread(_run)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/projects/{project_id}/eval/suites/{suite_id}/cases/restore")
+    async def restore_eval_cases_endpoint(
+        project_id: str,
+        suite_id: str,
+        req: CaseIdsBatchRequest,
+    ) -> dict[str, Any]:
+        def _run() -> dict[str, Any]:
+            entry = _get_project_or_404(project_id)
+            return eval_service.restore_cases(entry, suite_id, req.case_ids)
 
         try:
             return await asyncio.to_thread(_run)

@@ -11,6 +11,8 @@ import React, {
 import {
   AlertCircle,
   AlertTriangle,
+  Archive,
+  ArchiveRestore,
   ArrowLeft,
   Bot,
   Check,
@@ -76,6 +78,14 @@ import {
   triggerTextFileDownload,
 } from "@/lib/caseExport";
 import {
+  formatCaseIdsParam,
+  getVisibleSelectionState,
+  orderSelectedCaseIds,
+  pruneSelectionToKnownIds,
+  toggleCaseSelection,
+  toggleSelectAllVisible,
+} from "@/lib/caseSelection";
+import {
   formatCaseTotalScoreLabel,
   formatScoreUnit,
 } from "@/lib/caseScoreDisplay";
@@ -113,6 +123,7 @@ import type {
   EnvName,
   EvalAttachment,
   EvalCaseDetail,
+  EvalCasesArchiveResponse,
   EvalCaseSummary,
   EvalOverview,
   EvalRunCompareResult,
@@ -508,11 +519,31 @@ export function EvalDashboard({
 
   // Sidebar & filter state
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [caseViewMode, setCaseViewMode] = useState<"active" | "archived">(
+    "active"
+  );
   const [statusFilters, setStatusFilters] = useState<StatusValue[]>([]);
   const [turnFilter, setTurnFilter] = useState<TurnFilter>("ALL");
   const [sortBy, setSortBy] = useState<SortBy>("ORDER");
   const [caseSearch, setCaseSearch] = useState("");
   const [debouncedSearch, setDebouncedSearch] = useState("");
+
+  // Sidebar multi-select checkboxes & archive/restore mutations
+  const [checkedCaseIds, setCheckedCaseIds] = useState<Set<string>>(
+    () => new Set()
+  );
+  const [archiveConfirmIds, setArchiveConfirmIds] = useState<string[] | null>(
+    null
+  );
+  const [mutatingArchive, setMutatingArchive] = useState(false);
+  const [archiveError, setArchiveError] = useState<string | null>(null);
+  const [actionToast, setActionToast] = useState<{
+    id: number;
+    tone: "success" | "info" | "error";
+    message: string;
+    undoCaseIds?: string[];
+  } | null>(null);
+  const selectAllCheckboxRef = useRef<HTMLInputElement | null>(null);
 
   // AI review expansion state in Cases view
   const [judgeSummaryExpanded, setJudgeSummaryExpanded] = useState(false);
@@ -701,6 +732,28 @@ export function EvalDashboard({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [promoteModalOpen, promotingCase]);
 
+  useEffect(() => {
+    if (!archiveConfirmIds) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !mutatingArchive) {
+        setArchiveConfirmIds(null);
+        setArchiveError(null);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [archiveConfirmIds, mutatingArchive]);
+
+  useEffect(() => {
+    if (!actionToast) return;
+    const timer = window.setTimeout(() => {
+      setActionToast((curr) =>
+        curr && curr.id === actionToast.id ? null : curr
+      );
+    }, 5500);
+    return () => window.clearTimeout(timer);
+  }, [actionToast]);
+
   // Clear cases when overview clears
   useEffect(() => {
     if (!overview) {
@@ -714,6 +767,10 @@ export function EvalDashboard({
   useEffect(() => {
     setSelectedCaseId("");
     setCaseDetail(null);
+    setCaseViewMode("active");
+    setCheckedCaseIds(new Set());
+    setArchiveConfirmIds(null);
+    setArchiveError(null);
     for (const ctrl of Object.values(draftAbortRefs.current)) {
       ctrl.abort();
     }
@@ -725,6 +782,13 @@ export function EvalDashboard({
     setPromptError(null);
     setDraftActionMenuOpen(false);
   }, [projectId, activeEnv, resolvedSuiteId]);
+
+  // Clear batch selection when view mode or snapshot job changes
+  useEffect(() => {
+    setCheckedCaseIds(new Set());
+    setArchiveConfirmIds(null);
+    setArchiveError(null);
+  }, [caseViewMode, effectiveJobId]);
 
   // Abort all in-flight draft streams on unmount
   useEffect(() => {
@@ -765,11 +829,13 @@ export function EvalDashboard({
       try {
         const statusParam =
           statusFilters.length > 0 ? statusFilters.join(",") : "ALL";
+        const archivedParam = effectiveJobId ? "all" : caseViewMode;
         const params = new URLSearchParams({
           env: activeEnv,
           status: statusParam,
           turn_filter: turnFilter,
           sort_by: sortBy,
+          archived: archivedParam,
           limit: "200",
           offset: String(offset),
         });
@@ -791,6 +857,8 @@ export function EvalDashboard({
         setCasesTotal(data.total ?? incoming.length);
         setCasesHasMore(Boolean(data.has_more));
         if (!append) {
+          const incomingIds = incoming.map((c) => c.id);
+          setCheckedCaseIds((curr) => pruneSelectionToKnownIds(curr, incomingIds));
           const pendingCase = pendingJumpCaseIdRef.current;
           if (pendingCase) {
             pendingJumpCaseIdRef.current = null;
@@ -814,6 +882,7 @@ export function EvalDashboard({
       resolvedSuiteId,
       activeEnv,
       effectiveJobId,
+      caseViewMode,
       statusFilters,
       turnFilter,
       sortBy,
@@ -1088,6 +1157,9 @@ export function EvalDashboard({
       setTurnFilter("ALL");
       setCaseSearch("");
       setDebouncedSearch("");
+      if (!targetJobId) {
+        setCaseViewMode("active");
+      }
       if (targetJobId !== selectedJobId) {
         onSelectJobId?.(targetJobId);
       }
@@ -1115,6 +1187,10 @@ export function EvalDashboard({
   const partialCount = summary?.partial_count ?? 0;
   const passCount = summary?.pass_count ?? 0;
   const totalCases = summary?.total_cases ?? 0;
+  const archivedCasesCount =
+    overview?.summary?.archived_cases ??
+    summary?.archived_cases ??
+    (caseViewMode === "archived" && !effectiveJobId ? casesTotal : 0);
   const evaluatedCases = summary?.evaluated_cases ?? 0;
   const pendingCount = Math.max(0, totalCases - evaluatedCases);
   const failingIds = summary?.failing_ids || [];
@@ -1141,6 +1217,7 @@ export function EvalDashboard({
   }, [selectedModalRunId, overview?.runs]);
 
   const activeFilterCount =
+    (caseViewMode === "archived" ? 1 : 0) +
     (statusFilters.length > 0 ? 1 : 0) +
     (turnFilter !== "ALL" ? 1 : 0) +
     (sortBy !== "ORDER" ? 1 : 0);
@@ -1148,6 +1225,199 @@ export function EvalDashboard({
   const displayCases = useMemo(
     () => mergeLiveCases(cases, liveSnapshot, isViewingLiveRun),
     [cases, liveSnapshot, isViewingLiveRun]
+  );
+
+  const visibleCaseIds = useMemo(
+    () => displayCases.map((c) => c.id),
+    [displayCases]
+  );
+
+  const selectionState = useMemo(
+    () => getVisibleSelectionState(visibleCaseIds, checkedCaseIds),
+    [visibleCaseIds, checkedCaseIds]
+  );
+
+  const selectedOrderedIds = useMemo(
+    () => orderSelectedCaseIds(checkedCaseIds, displayCases),
+    [checkedCaseIds, displayCases]
+  );
+
+  useEffect(() => {
+    const el = selectAllCheckboxRef.current;
+    if (!el) return;
+    el.indeterminate = selectionState.someVisibleSelected;
+  }, [selectionState.someVisibleSelected]);
+
+  const showActionToast = useCallback(
+    (
+      tone: "success" | "info" | "error",
+      message: string,
+      undoCaseIds?: string[]
+    ) => {
+      setActionToast({
+        id: Date.now() + Math.floor(Math.random() * 1000),
+        tone,
+        message,
+        undoCaseIds,
+      });
+    },
+    []
+  );
+
+  const openArchiveConfirm = useCallback((caseIds: string[]) => {
+    const unique = Array.from(
+      new Set(caseIds.map((id) => id.trim()).filter(Boolean))
+    );
+    if (unique.length === 0) return;
+    setArchiveError(null);
+    setArchiveConfirmIds(unique);
+  }, []);
+
+  const handleRestoreCases = useCallback(
+    async (
+      caseIds: string[],
+      opts?: { switchToWorking?: boolean }
+    ) => {
+      const unique = Array.from(
+        new Set(caseIds.map((id) => id.trim()).filter(Boolean))
+      );
+      if (!projectId || !resolvedSuiteId || unique.length === 0) return;
+      setMutatingArchive(true);
+      setArchiveError(null);
+      try {
+        const res = await fetch(
+          apiUrl(
+            `/api/projects/${encodeURIComponent(
+              projectId
+            )}/eval/suites/${encodeURIComponent(resolvedSuiteId)}/cases/restore`
+          ),
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ case_ids: unique, env: activeEnv }),
+          }
+        );
+        const data = (await res.json()) as EvalCasesArchiveResponse & {
+          detail?: string;
+        };
+        if (!res.ok) {
+          throw new Error(data.detail || "Failed to restore test cases");
+        }
+        const restoredList =
+          data.case_ids && data.case_ids.length > 0 ? data.case_ids : unique;
+        const restoredLower = new Set(restoredList.map((id) => id.toLowerCase()));
+        setCheckedCaseIds((prev) => {
+          const next = new Set(prev);
+          for (const id of prev) {
+            if (restoredLower.has(id.toLowerCase())) next.delete(id);
+          }
+          return next;
+        });
+        if (opts?.switchToWorking) {
+          pendingJumpCaseIdRef.current = restoredList[0] || null;
+          setCaseViewMode("active");
+        } else if (
+          caseViewMode === "archived" &&
+          selectedCaseId &&
+          restoredLower.has(selectedCaseId.toLowerCase())
+        ) {
+          setSelectedCaseId("");
+        }
+        setCaseDetailVersion((v) => v + 1);
+        onRefresh();
+        showActionToast(
+          "success",
+          `Restored ${restoredList.length} ${
+            restoredList.length === 1 ? "test case" : "test cases"
+          } to Working Cases.`
+        );
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        showActionToast("error", msg);
+      } finally {
+        setMutatingArchive(false);
+      }
+    },
+    [
+      projectId,
+      resolvedSuiteId,
+      activeEnv,
+      caseViewMode,
+      selectedCaseId,
+      onRefresh,
+      showActionToast,
+    ]
+  );
+
+  const handleArchiveCases = useCallback(
+    async (caseIds: string[]) => {
+      const unique = Array.from(
+        new Set(caseIds.map((id) => id.trim()).filter(Boolean))
+      );
+      if (!projectId || !resolvedSuiteId || unique.length === 0) return;
+      setMutatingArchive(true);
+      setArchiveError(null);
+      try {
+        const res = await fetch(
+          apiUrl(
+            `/api/projects/${encodeURIComponent(
+              projectId
+            )}/eval/suites/${encodeURIComponent(resolvedSuiteId)}/cases/archive`
+          ),
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ case_ids: unique, env: activeEnv }),
+          }
+        );
+        const data = (await res.json()) as EvalCasesArchiveResponse & {
+          detail?: string;
+        };
+        if (!res.ok) {
+          throw new Error(data.detail || "Failed to archive test cases");
+        }
+        const archivedList =
+          data.case_ids && data.case_ids.length > 0 ? data.case_ids : unique;
+        const archivedLower = new Set(archivedList.map((id) => id.toLowerCase()));
+        setArchiveConfirmIds(null);
+        setCheckedCaseIds((prev) => {
+          const next = new Set(prev);
+          for (const id of prev) {
+            if (archivedLower.has(id.toLowerCase())) next.delete(id);
+          }
+          return next;
+        });
+        if (
+          caseViewMode === "active" &&
+          selectedCaseId &&
+          archivedLower.has(selectedCaseId.toLowerCase())
+        ) {
+          setSelectedCaseId("");
+        }
+        setCaseDetailVersion((v) => v + 1);
+        onRefresh();
+        showActionToast(
+          "success",
+          `Archived ${archivedList.length} ${
+            archivedList.length === 1 ? "test case" : "test cases"
+          }. Past run history remains intact.`,
+          archivedList
+        );
+      } catch (err) {
+        setArchiveError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setMutatingArchive(false);
+      }
+    },
+    [
+      projectId,
+      resolvedSuiteId,
+      activeEnv,
+      caseViewMode,
+      selectedCaseId,
+      onRefresh,
+      showActionToast,
+    ]
   );
 
   const activeCaseSummary = useMemo<LiveMergedEvalCaseSummary | null>(() => {
@@ -2487,6 +2757,7 @@ export function EvalDashboard({
           prev.filter((item) => item.draftId !== draft.draftId)
         );
         pendingJumpCaseIdRef.current = saved.case.id;
+        setCaseViewMode("active");
         setSelectedCaseId(saved.case.id);
         if (selectedJobId) {
           onSelectJobId?.("");
@@ -3531,7 +3802,10 @@ export function EvalDashboard({
                         className="dropdown-item text-xs disabled:cursor-not-allowed disabled:opacity-45"
                       >
                         <span className="inline-flex items-center gap-2">
-                          <FileSpreadsheet className="size-3.5 shrink-0 text-bea-teal" />
+                          <FileSpreadsheet
+                            className="size-3.5 shrink-0 text-bea-teal"
+                            aria-hidden="true"
+                          />
                           <span>
                             Export as Excel (.xlsx)
                             {selectedIterRun && isMultiRunSummary
@@ -3550,7 +3824,10 @@ export function EvalDashboard({
                         className="dropdown-item text-xs disabled:cursor-not-allowed disabled:opacity-45"
                       >
                         <span className="inline-flex items-center gap-2">
-                          <Download className="size-3.5 shrink-0 text-bea-text-secondary" />
+                          <Download
+                            className="size-3.5 shrink-0 text-bea-text-secondary"
+                            aria-hidden="true"
+                          />
                           <span>
                             Export as CSV (.csv)
                             {selectedJobId || isMultiRunSummary
@@ -3569,7 +3846,10 @@ export function EvalDashboard({
                         className="dropdown-item text-xs"
                       >
                         <span className="inline-flex items-center gap-2">
-                          <FileSpreadsheet className="size-3.5 shrink-0 text-bea-emerald" />
+                          <FileSpreadsheet
+                            className="size-3.5 shrink-0 text-bea-emerald"
+                            aria-hidden="true"
+                          />
                           <span>Import Excel (.xlsx)...</span>
                         </span>
                       </button>
@@ -3654,7 +3934,7 @@ export function EvalDashboard({
                                   : "btn-secondary"
                               }`}
                             >
-                              {n}x
+                              <span>{n}x</span>
                             </button>
                           ))}
                           <input
@@ -3695,7 +3975,7 @@ export function EvalDashboard({
                         disabled={
                           Boolean(isStartingRun) ||
                           !overview?.has_config ||
-                          !overview?.has_questions
+                          totalCases === 0
                         }
                         onClick={() => {
                           setRunMenuOpen(false);
@@ -3709,9 +3989,15 @@ export function EvalDashboard({
                       >
                         <span className="inline-flex items-center gap-2">
                           {evaluatedCases > 0 ? (
-                            <RotateCcw className="size-3.5 shrink-0 text-solar-red" />
+                            <RotateCcw
+                              className="size-3.5 shrink-0 text-solar-red"
+                              aria-hidden="true"
+                            />
                           ) : (
-                            <Play className="size-3.5 shrink-0 text-solar-red" />
+                            <Play
+                              className="size-3.5 shrink-0 text-solar-red"
+                              aria-hidden="true"
+                            />
                           )}
                           <span>
                             {evaluatedCases > 0 ? "Rerun All Tests" : "Run All Tests"}
@@ -3742,7 +4028,10 @@ export function EvalDashboard({
                         className="dropdown-item text-xs disabled:cursor-not-allowed disabled:opacity-45"
                       >
                         <span className="inline-flex items-center gap-2">
-                          <RotateCcw className="size-3.5 shrink-0 text-solar-orange" />
+                          <RotateCcw
+                            className="size-3.5 shrink-0 text-solar-orange"
+                            aria-hidden="true"
+                          />
                           <span>
                             {evaluatedCases > 0
                               ? "Rerun Failing Tests"
@@ -3767,7 +4056,7 @@ export function EvalDashboard({
                             className="dropdown-item text-xs text-solar-red"
                           >
                             <span className="inline-flex items-center gap-2">
-                              <Square className="size-3.5 shrink-0" />
+                              <Square className="size-3.5 shrink-0" aria-hidden="true" />
                               <span>Cancel Active Test Run</span>
                             </span>
                           </button>
@@ -3880,12 +4169,20 @@ export function EvalDashboard({
                     )}
                     {caseIsFlaky && (
                       <span className="tag tag-neutral py-0 text-[10px] font-normal">
-                        Flaky
+                        <span>Flaky</span>
+                      </span>
+                    )}
+                    {(displayCaseDetail?.archived || activeCaseSummary?.archived) && (
+                      <span className="tag tag-warning py-0 text-[10px]">
+                        <span>Archived</span>
                       </span>
                     )}
                     {isViewingLiveRun && activeCaseSummary?.liveProgress && (
                       <span className="tag tag-neutral py-0 font-mono text-[10px] font-normal">
-                        <span className="size-1.5 animate-pulse rounded-full bg-solar-orange" />
+                        <span
+                          aria-hidden="true"
+                          className="size-1.5 shrink-0 animate-pulse rounded-full bg-solar-orange"
+                        />
                         <span>
                           {formatCaseProgressBadge(
                             activeCaseSummary.liveProgress
@@ -4095,146 +4392,200 @@ export function EvalDashboard({
                   )}
                 </div>
 
-                {/* Rerun Case Dropdown (creates new job/result & redirects) */}
-                {overview?.has_config && (
-                  <div className="relative" ref={detailRunMenuRef}>
+                {/* Single-case Archive icon button (Working view) */}
+                {!effectiveJobId &&
+                  !isViewingLiveRun &&
+                  displayCaseDetail &&
+                  !displayCaseDetail.archived && (
                     <button
                       type="button"
-                      disabled={Boolean(isStartingRun) || !displayCaseDetail}
-                      aria-haspopup="menu"
-                      aria-expanded={detailRunMenuOpen}
-                      onClick={() => {
-                        const next = !detailRunMenuOpen;
-                        closeAllMenus();
-                        setDetailRunMenuOpen(next);
-                      }}
-                      title={
-                        isStartingRun
-                          ? "Starting eval rerun..."
-                          : `Rerun ${selectedCaseId} (creates a new run result)`
-                      }
-                      aria-label={`Rerun ${selectedCaseId}`}
-                      className="btn btn-sm btn-primary"
+                      disabled={mutatingArchive}
+                      onClick={() => openArchiveConfirm([displayCaseDetail.id])}
+                      title={`Archive ${displayCaseDetail.id}`}
+                      aria-label={`Archive ${displayCaseDetail.id}`}
+                      className="btn btn-sm btn-icon btn-secondary"
                     >
-                      {isStartingRun ? (
-                        <Loader2
-                          className="size-3.5 shrink-0 animate-spin"
-                          aria-hidden="true"
-                        />
-                      ) : (
-                        <RotateCcw
-                          className="size-3.5 shrink-0"
-                          aria-hidden="true"
-                        />
-                      )}
-                      <span>Rerun</span>
-                      {(suiteActiveJobs.length > 0 || isEvalRunning) &&
-                        !isStartingRun && (
-                          <span
-                            aria-hidden="true"
-                            className="size-1.5 shrink-0 animate-pulse rounded-full bg-white"
-                          />
-                        )}
-                      <ChevronDown
-                        className={`size-3.5 shrink-0 transition-transform ${
-                          detailRunMenuOpen ? "rotate-180" : ""
-                        }`}
+                      <Archive
+                        className="size-3.5 shrink-0 text-bea-text-secondary"
                         aria-hidden="true"
                       />
                     </button>
+                  )}
 
-                    {detailRunMenuOpen && displayCaseDetail && (
-                      <div
-                        onClick={(e) => e.stopPropagation()}
-                        className="dropdown-menu absolute right-0 z-30 mt-1.5 w-72 p-2"
+                {/* Restore Case CTA (Archived view) OR Rerun Case Dropdown (Working view) */}
+                {!effectiveJobId &&
+                !isViewingLiveRun &&
+                displayCaseDetail?.archived ? (
+                  <button
+                    type="button"
+                    disabled={mutatingArchive}
+                    onClick={() =>
+                      void handleRestoreCases([displayCaseDetail.id], {
+                        switchToWorking: true,
+                      })
+                    }
+                    title={`Restore ${displayCaseDetail.id} to Working Cases`}
+                    aria-label={`Restore ${displayCaseDetail.id}`}
+                    className="btn btn-sm btn-primary"
+                  >
+                    {mutatingArchive ? (
+                      <Loader2
+                        className="size-3.5 shrink-0 animate-spin"
+                        aria-hidden="true"
+                      />
+                    ) : (
+                      <ArchiveRestore
+                        className="size-3.5 shrink-0"
+                        aria-hidden="true"
+                      />
+                    )}
+                    <span>Restore</span>
+                  </button>
+                ) : (
+                  overview?.has_config &&
+                  !displayCaseDetail?.archived && (
+                    <div className="relative" ref={detailRunMenuRef}>
+                      <button
+                        type="button"
+                        disabled={Boolean(isStartingRun) || !displayCaseDetail}
+                        aria-haspopup="menu"
+                        aria-expanded={detailRunMenuOpen}
+                        onClick={() => {
+                          const next = !detailRunMenuOpen;
+                          closeAllMenus();
+                          setDetailRunMenuOpen(next);
+                        }}
+                        title={
+                          isStartingRun
+                            ? "Starting eval rerun..."
+                            : `Rerun ${selectedCaseId} (creates a new run result)`
+                        }
+                        aria-label={`Rerun ${selectedCaseId}`}
+                        className="btn btn-sm btn-primary"
                       >
-                        <div className="mb-2 space-y-1.5 rounded-lg border border-bea-border bg-bea-surface-subtle p-2">
-                          <div className="flex items-center justify-between text-[11px] font-semibold text-bea-text-secondary">
-                            <span className="inline-flex items-center gap-1.5">
-                              <FlaskConical
-                                className="size-3.5 shrink-0 text-bea-teal"
-                                aria-hidden="true"
-                              />
-                              <span>Repeat Runs (N)</span>
-                            </span>
-                            <span className="font-mono text-bea-text-strong">
-                              {caseRunCount}x
-                            </span>
-                          </div>
-                          <div className="flex items-center gap-1">
-                            {RUN_PRESETS.map((n) => (
-                              <button
-                                key={n}
-                                type="button"
-                                onClick={() => setCaseRunCount(n)}
-                                className={`btn btn-sm flex-1 px-1.5 font-mono ${
-                                  caseRunCount === n
-                                    ? "btn-primary"
-                                    : "btn-secondary"
-                                }`}
-                              >
-                                {n}x
-                              </button>
-                            ))}
-                            <input
-                              type="number"
-                              min={1}
-                              max={1000}
-                              value={caseRunCount}
-                              aria-label="Custom case run count"
-                              onChange={(e) => {
-                                const v = parseInt(e.target.value, 10);
-                                setCaseRunCount(
-                                  Number.isNaN(v) ? 1 : clampRunCount(v)
-                                );
-                              }}
-                              className="input input-sm w-16 px-1.5 py-0.5 text-center font-mono text-[11px]"
-                            />
-                          </div>
-                        </div>
-
-                        {/* Optional Actor Label */}
-                        <div className="mb-2 flex items-center gap-1.5 rounded-lg border border-bea-border bg-bea-surface-subtle px-2 py-1.5">
-                          <User
-                            className="size-3.5 shrink-0 text-bea-text-secondary"
+                        {isStartingRun ? (
+                          <Loader2
+                            className="size-3.5 shrink-0 animate-spin"
                             aria-hidden="true"
                           />
-                          <input
-                            type="text"
-                            value={actorName}
-                            onChange={(e) => handleActorNameChange(e.target.value)}
-                            placeholder="Run as (optional)"
-                            aria-label="Run as actor name"
-                            className="w-full bg-transparent text-xs text-bea-text-strong placeholder:text-bea-text-secondary focus:outline-none"
+                        ) : (
+                          <RotateCcw
+                            className="size-3.5 shrink-0"
+                            aria-hidden="true"
                           />
-                        </div>
+                        )}
+                        <span>Rerun</span>
+                        {(suiteActiveJobs.length > 0 || isEvalRunning) &&
+                          !isStartingRun && (
+                            <span
+                              aria-hidden="true"
+                              className="size-1.5 shrink-0 animate-pulse rounded-full bg-white"
+                            />
+                          )}
+                        <ChevronDown
+                          className={`size-3.5 shrink-0 transition-transform ${
+                            detailRunMenuOpen ? "rotate-180" : ""
+                          }`}
+                          aria-hidden="true"
+                        />
+                      </button>
 
-                        <button
-                          type="button"
-                          disabled={Boolean(isStartingRun)}
-                          onClick={() => {
-                            setDetailRunMenuOpen(false);
-                            onStartRun({
-                              suite_id: resolvedSuiteId,
-                              case_ids: displayCaseDetail.id,
-                              runs: caseRunCount,
-                              source_job_id: effectiveJobId || undefined,
-                              triggered_by: actorName.trim() || undefined,
-                            });
-                          }}
-                          className="dropdown-item text-xs disabled:cursor-not-allowed disabled:opacity-45"
+                      {detailRunMenuOpen && displayCaseDetail && (
+                        <div
+                          onClick={(e) => e.stopPropagation()}
+                          className="dropdown-menu absolute right-0 z-30 mt-1.5 w-72 p-2"
                         >
-                          <span className="inline-flex items-center gap-2">
-                            <RotateCcw className="size-3.5 shrink-0 text-solar-red" />
-                            <span>
-                              Rerun {displayCaseDetail.id}
-                              {caseRunCount > 1 ? ` (${caseRunCount}x)` : ""}
+                          <div className="mb-2 space-y-1.5 rounded-lg border border-bea-border bg-bea-surface-subtle p-2">
+                            <div className="flex items-center justify-between text-[11px] font-semibold text-bea-text-secondary">
+                              <span className="inline-flex items-center gap-1.5">
+                                <FlaskConical
+                                  className="size-3.5 shrink-0 text-bea-teal"
+                                  aria-hidden="true"
+                                />
+                                <span>Repeat Runs (N)</span>
+                              </span>
+                              <span className="font-mono text-bea-text-strong">
+                                {caseRunCount}x
+                              </span>
+                            </div>
+                            <div className="flex items-center gap-1">
+                              {RUN_PRESETS.map((n) => (
+                                <button
+                                  key={n}
+                                  type="button"
+                                  onClick={() => setCaseRunCount(n)}
+                                  className={`btn btn-sm flex-1 px-1.5 font-mono ${
+                                    caseRunCount === n
+                                      ? "btn-primary"
+                                      : "btn-secondary"
+                                  }`}
+                                >
+                                  <span>{n}x</span>
+                                </button>
+                              ))}
+                              <input
+                                type="number"
+                                min={1}
+                                max={1000}
+                                value={caseRunCount}
+                                aria-label="Custom case run count"
+                                onChange={(e) => {
+                                  const v = parseInt(e.target.value, 10);
+                                  setCaseRunCount(
+                                    Number.isNaN(v) ? 1 : clampRunCount(v)
+                                  );
+                                }}
+                                className="input input-sm w-16 px-1.5 py-0.5 text-center font-mono text-[11px]"
+                              />
+                            </div>
+                          </div>
+
+                          {/* Optional Actor Label */}
+                          <div className="mb-2 flex items-center gap-1.5 rounded-lg border border-bea-border bg-bea-surface-subtle px-2 py-1.5">
+                            <User
+                              className="size-3.5 shrink-0 text-bea-text-secondary"
+                              aria-hidden="true"
+                            />
+                            <input
+                              type="text"
+                              value={actorName}
+                              onChange={(e) => handleActorNameChange(e.target.value)}
+                              placeholder="Run as (optional)"
+                              aria-label="Run as actor name"
+                              className="w-full bg-transparent text-xs text-bea-text-strong placeholder:text-bea-text-secondary focus:outline-none"
+                            />
+                          </div>
+
+                          <button
+                            type="button"
+                            disabled={Boolean(isStartingRun)}
+                            onClick={() => {
+                              setDetailRunMenuOpen(false);
+                              onStartRun({
+                                suite_id: resolvedSuiteId,
+                                case_ids: displayCaseDetail.id,
+                                runs: caseRunCount,
+                                source_job_id: effectiveJobId || undefined,
+                                triggered_by: actorName.trim() || undefined,
+                              });
+                            }}
+                            className="dropdown-item text-xs disabled:cursor-not-allowed disabled:opacity-45"
+                          >
+                            <span className="inline-flex items-center gap-2">
+                              <RotateCcw
+                                className="size-3.5 shrink-0 text-solar-red"
+                                aria-hidden="true"
+                              />
+                              <span>
+                                Rerun {displayCaseDetail.id}
+                                {caseRunCount > 1 ? ` (${caseRunCount}x)` : ""}
+                              </span>
                             </span>
-                          </span>
-                        </button>
-                      </div>
-                    )}
-                  </div>
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  )
                 )}
 
                 {/* Ask[Project] button: opens AgentWidget and injects @case:<CASE_ID> into composer */}
@@ -4655,11 +5006,11 @@ export function EvalDashboard({
                   Test Cases
                 </span>
                 <span className="font-mono text-xs font-semibold text-bea-text-secondary tabular-nums">
-                  ({casesTotal + draftCases.length})
+                  ({casesTotal + (caseViewMode === "active" ? draftCases.length : 0)})
                 </span>
               </div>
               <div className="flex items-center gap-1">
-                {resolvedSuiteId && (
+                {resolvedSuiteId && caseViewMode === "active" && (
                   <button
                     type="button"
                     onClick={handleCreateDraftCase}
@@ -4685,6 +5036,42 @@ export function EvalDashboard({
                 </button>
               </div>
             </div>
+
+            {!effectiveJobId &&
+              (archivedCasesCount > 0 || caseViewMode === "archived") && (
+                <div
+                  className="tabs-list gap-1 border-b border-bea-border bg-bea-card px-3"
+                  role="tablist"
+                  aria-label="Test case visibility"
+                >
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={caseViewMode === "active"}
+                    onClick={() => setCaseViewMode("active")}
+                    className="tab-item px-2.5 py-2 text-xs"
+                  >
+                    <ListChecks className="size-3.5 shrink-0" aria-hidden="true" />
+                    <span>Working</span>
+                    <span className="font-mono text-[11px] tabular-nums opacity-80">
+                      ({totalCases})
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={caseViewMode === "archived"}
+                    onClick={() => setCaseViewMode("archived")}
+                    className="tab-item px-2.5 py-2 text-xs"
+                  >
+                    <Archive className="size-3.5 shrink-0" aria-hidden="true" />
+                    <span>Archived</span>
+                    <span className="font-mono text-[11px] tabular-nums opacity-80">
+                      ({archivedCasesCount})
+                    </span>
+                  </button>
+                </div>
+              )}
 
             <div className="flex min-h-0 flex-1 flex-col">
               {/* Sidebar Search + Single Icon Filter Button */}
@@ -4725,7 +5112,7 @@ export function EvalDashboard({
                     }}
                     title={
                       activeFilterCount > 0
-                        ? `Filters active (${
+                        ? `Filters active (${caseViewMode === "archived" ? "Archived · " : ""}${
                             statusFilters.length > 0
                               ? statusFilters.join(", ")
                               : "ALL"
@@ -4747,6 +5134,41 @@ export function EvalDashboard({
 
                   {sidebarFilterOpen && (
                     <div className="dropdown-menu absolute right-0 z-30 mt-1.5 w-64 space-y-3 p-3">
+                      {!effectiveJobId &&
+                        (archivedCasesCount > 0 || caseViewMode === "archived") && (
+                          <div className="border-b border-bea-border pb-2">
+                            <div className="mb-1.5 text-[11px] font-bold tracking-wide text-bea-text-secondary uppercase">
+                              View
+                            </div>
+                            <div className="space-y-0.5">
+                              <button
+                                type="button"
+                                role="option"
+                                aria-selected={caseViewMode === "active"}
+                                onClick={() => setCaseViewMode("active")}
+                                className="dropdown-item text-xs"
+                              >
+                                <span>Working ({totalCases})</span>
+                                {caseViewMode === "active" && (
+                                  <Check className="size-3.5 shrink-0" aria-hidden="true" />
+                                )}
+                              </button>
+                              <button
+                                type="button"
+                                role="option"
+                                aria-selected={caseViewMode === "archived"}
+                                onClick={() => setCaseViewMode("archived")}
+                                className="dropdown-item text-xs"
+                              >
+                                <span>Archived ({archivedCasesCount})</span>
+                                {caseViewMode === "archived" && (
+                                  <Check className="size-3.5 shrink-0" aria-hidden="true" />
+                                )}
+                              </button>
+                            </div>
+                          </div>
+                        )}
+
                       <div>
                         <div className="mb-1.5 flex items-center justify-between text-[11px] font-bold tracking-wide text-bea-text-secondary uppercase">
                           <span>Status</span>
@@ -4769,9 +5191,11 @@ export function EvalDashboard({
                             onClick={() => setStatusFilters([])}
                             className="dropdown-item text-xs"
                           >
-                            <span>All ({totalCases})</span>
+                            <span>
+                              All ({caseViewMode === "archived" ? archivedCasesCount : totalCases})
+                            </span>
                             {statusFilters.length === 0 && (
-                              <Check className="size-3.5 shrink-0" />
+                              <Check className="size-3.5 shrink-0" aria-hidden="true" />
                             )}
                           </button>
                           {(
@@ -4794,6 +5218,7 @@ export function EvalDashboard({
                               >
                                 <span className="inline-flex items-center gap-2">
                                   <span
+                                    aria-hidden="true"
                                     className={`size-2 shrink-0 rounded-full ${getStatusDotClass(
                                       st
                                     )}`}
@@ -4811,7 +5236,7 @@ export function EvalDashboard({
                                   }`}
                                 >
                                   {selected && (
-                                    <Check className="size-2.5 stroke-[3]" />
+                                    <Check className="size-2.5 shrink-0 stroke-[3]" aria-hidden="true" />
                                   )}
                                 </span>
                               </button>
@@ -4842,7 +5267,7 @@ export function EvalDashboard({
                             >
                               <span>{label}</span>
                               {turnFilter === val && (
-                                <Check className="size-3.5 shrink-0" />
+                                <Check className="size-3.5 shrink-0" aria-hidden="true" />
                               )}
                             </button>
                           ))}
@@ -4871,7 +5296,7 @@ export function EvalDashboard({
                             >
                               <span>{label}</span>
                               {sortBy === val && (
-                                <Check className="size-3.5 shrink-0" />
+                                <Check className="size-3.5 shrink-0" aria-hidden="true" />
                               )}
                             </button>
                           ))}
@@ -4883,6 +5308,7 @@ export function EvalDashboard({
                           <button
                             type="button"
                             onClick={() => {
+                              setCaseViewMode("active");
                               setStatusFilters([]);
                               setTurnFilter("ALL");
                               setSortBy("ORDER");
@@ -4890,7 +5316,7 @@ export function EvalDashboard({
                             }}
                             className="btn btn-sm btn-ghost w-full text-xs"
                           >
-                            Reset All
+                            <span>Reset All</span>
                           </button>
                         </div>
                       )}
@@ -4899,100 +5325,288 @@ export function EvalDashboard({
                 </div>
               </div>
 
-              {/* Scrollable Case List (Unsaved Drafts at top, then Saved SQLite Cases) */}
+              {/* Select All & Contextual Batch Action Bar */}
+              {!effectiveJobId && !isViewingLiveRun && displayCases.length > 0 && (
+                <div className="border-b border-bea-border bg-bea-card/75 px-3 py-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <label className="inline-flex cursor-pointer items-center gap-2 text-xs font-medium text-bea-text-primary select-none">
+                      <input
+                        ref={selectAllCheckboxRef}
+                        type="checkbox"
+                        checked={selectionState.allVisibleSelected}
+                        onChange={() =>
+                          setCheckedCaseIds((prev) =>
+                            toggleSelectAllVisible(visibleCaseIds, prev)
+                          )
+                        }
+                        aria-label="Select all visible test cases"
+                        className="checkbox"
+                      />
+                      <span>
+                        {checkedCaseIds.size > 0
+                          ? `${checkedCaseIds.size} selected`
+                          : `Select all (${displayCases.length})`}
+                      </span>
+                    </label>
+                    {checkedCaseIds.size > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setCheckedCaseIds(new Set())}
+                        className="btn btn-sm btn-ghost h-6 min-h-0 px-2 text-[11px]"
+                      >
+                        <span>Clear</span>
+                      </button>
+                    )}
+                  </div>
+
+                  {checkedCaseIds.size > 0 && (
+                    <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                      {caseViewMode === "active" ? (
+                        <>
+                          <select
+                            aria-label="Repeat runs for selected cases"
+                            value={suiteRunCount}
+                            onChange={(e) =>
+                              setSuiteRunCount(
+                                clampRunCount(parseInt(e.target.value, 10) || 1)
+                              )
+                            }
+                            className="input input-sm h-7 w-16 px-1.5 py-0 font-mono text-[11px]"
+                          >
+                            {!RUN_PRESETS.includes(
+                              suiteRunCount as (typeof RUN_PRESETS)[number]
+                            ) && (
+                              <option value={suiteRunCount}>
+                                {suiteRunCount}x
+                              </option>
+                            )}
+                            {RUN_PRESETS.map((n) => (
+                              <option key={n} value={n}>
+                                {n}x
+                              </option>
+                            ))}
+                          </select>
+                          <button
+                            type="button"
+                            disabled={
+                              Boolean(isStartingRun) ||
+                              !overview?.has_config ||
+                              selectedOrderedIds.length === 0
+                            }
+                            onClick={() =>
+                              onStartRun({
+                                suite_id: resolvedSuiteId,
+                                case_ids: formatCaseIdsParam(selectedOrderedIds),
+                                runs: suiteRunCount,
+                                triggered_by: actorName.trim() || undefined,
+                              })
+                            }
+                            className="btn btn-sm btn-primary min-w-0 flex-1"
+                          >
+                            {isStartingRun ? (
+                              <Loader2
+                                className="size-3.5 shrink-0 animate-spin"
+                                aria-hidden="true"
+                              />
+                            ) : (
+                              <Play
+                                className="size-3.5 shrink-0"
+                                aria-hidden="true"
+                              />
+                            )}
+                            <span className="truncate">
+                              Run ({selectedOrderedIds.length}
+                              {suiteRunCount > 1 ? ` · ${suiteRunCount}x` : ""})
+                            </span>
+                          </button>
+                          <button
+                            type="button"
+                            disabled={
+                              mutatingArchive || selectedOrderedIds.length === 0
+                            }
+                            onClick={() =>
+                              openArchiveConfirm(selectedOrderedIds)
+                            }
+                            className="btn btn-sm btn-secondary shrink-0"
+                          >
+                            <Archive
+                              className="size-3.5 shrink-0 text-bea-text-secondary"
+                              aria-hidden="true"
+                            />
+                            <span>Archive ({selectedOrderedIds.length})</span>
+                          </button>
+                        </>
+                      ) : (
+                        <button
+                          type="button"
+                          disabled={
+                            mutatingArchive || selectedOrderedIds.length === 0
+                          }
+                          onClick={() =>
+                            void handleRestoreCases(selectedOrderedIds)
+                          }
+                          className="btn btn-sm btn-primary w-full"
+                        >
+                          {mutatingArchive ? (
+                            <Loader2
+                              className="size-3.5 shrink-0 animate-spin"
+                              aria-hidden="true"
+                            />
+                          ) : (
+                            <ArchiveRestore
+                              className="size-3.5 shrink-0"
+                              aria-hidden="true"
+                            />
+                          )}
+                          <span>Restore ({selectedOrderedIds.length})</span>
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Scrollable Case List (Unsaved Drafts at top in Working view, then Saved SQLite Cases) */}
               <div className="flex-1 space-y-2 overflow-y-auto p-3">
-                {casesLoading && displayCases.length === 0 && filteredDraftCases.length === 0 ? (
+                {casesLoading &&
+                displayCases.length === 0 &&
+                (caseViewMode !== "active" || filteredDraftCases.length === 0) ? (
                   <div className="py-10 text-center text-xs text-bea-text-secondary">
                     Loading eval cases...
                   </div>
-                ) : filteredDraftCases.length === 0 && displayCases.length === 0 ? (
-                  <div className="card border-dashed p-4 text-center text-xs text-bea-text-secondary">
-                    No matching eval cases.
+                ) : (caseViewMode !== "active" ||
+                    filteredDraftCases.length === 0) &&
+                  displayCases.length === 0 ? (
+                  <div className="card space-y-2 border-dashed p-4 text-center text-xs text-bea-text-secondary">
+                    {caseViewMode === "active" &&
+                    archivedCasesCount > 0 &&
+                    !debouncedSearch &&
+                    statusFilters.length === 0 &&
+                    turnFilter === "ALL" ? (
+                      <>
+                        <p>All test cases are currently archived.</p>
+                        <button
+                          type="button"
+                          onClick={() => setCaseViewMode("archived")}
+                          className="btn btn-sm btn-secondary"
+                        >
+                          <Archive
+                            className="size-3.5 shrink-0"
+                            aria-hidden="true"
+                          />
+                          <span>View Archived ({archivedCasesCount})</span>
+                        </button>
+                      </>
+                    ) : caseViewMode === "archived" &&
+                      !debouncedSearch &&
+                      statusFilters.length === 0 &&
+                      turnFilter === "ALL" ? (
+                      <>
+                        <p>No archived test cases.</p>
+                        <button
+                          type="button"
+                          onClick={() => setCaseViewMode("active")}
+                          className="btn btn-sm btn-secondary"
+                        >
+                          <ArrowLeft
+                            className="size-3.5 shrink-0"
+                            aria-hidden="true"
+                          />
+                          <span>Back to Working</span>
+                        </button>
+                      </>
+                    ) : (
+                      <p>No matching eval cases.</p>
+                    )}
                   </div>
                 ) : (
                   <>
-                    {filteredDraftCases.map((d) => {
-                      const isSelected = d.draftId === selectedCaseId;
-                      const firstQ = d.turns[0]?.question;
-                      return (
-                        <button
-                          key={d.draftId}
-                          type="button"
-                          onClick={() => setSelectedCaseId(d.draftId)}
-                          className={`flex w-full cursor-pointer flex-col gap-1.5 rounded-xl border p-3 text-left transition ${getSidebarCardToneClass(
-                            d.review?.status,
-                            isSelected,
-                            d.streaming || d.judging,
-                            true
-                          )}`}
-                        >
-                          <div className="flex items-center justify-between gap-2">
-                            <div className="flex min-w-0 items-center gap-1.5">
+                    {caseViewMode === "active" &&
+                      filteredDraftCases.map((d) => {
+                        const isSelected = d.draftId === selectedCaseId;
+                        const firstQ = d.turns[0]?.question;
+                        return (
+                          <button
+                            key={d.draftId}
+                            type="button"
+                            onClick={() => setSelectedCaseId(d.draftId)}
+                            className={`flex w-full cursor-pointer flex-col gap-1.5 rounded-xl border p-3 text-left transition ${getSidebarCardToneClass(
+                              d.review?.status,
+                              isSelected,
+                              d.streaming || d.judging,
+                              true
+                            )}`}
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <div className="flex min-w-0 items-center gap-1.5">
+                                <span
+                                  aria-hidden="true"
+                                  title={
+                                    d.streaming
+                                      ? "Streaming response"
+                                      : d.judging
+                                      ? "Running AI Review"
+                                      : `Status: ${d.review?.status || "PENDING"}`
+                                  }
+                                  className={`size-2 shrink-0 rounded-full ${
+                                    d.streaming || d.judging
+                                      ? "animate-pulse bg-solar-orange"
+                                      : getStatusDotClass(d.review?.status)
+                                  }`}
+                                />
+                                <span className="truncate font-mono text-xs leading-none font-bold text-bea-text-strong">
+                                  {d.draftId}
+                                </span>
+                                <span className="inline-flex shrink-0 items-center text-[11px] leading-none font-medium text-bea-text-secondary">
+                                  Unsaved
+                                </span>
+                                {d.sourceCaseId && (
+                                  <span className="tag tag-neutral py-0 text-[10px] font-normal">
+                                    <span>From {d.sourceCaseId}</span>
+                                  </span>
+                                )}
+                              </div>
                               <span
-                                title={
-                                  d.streaming
-                                    ? "Streaming response"
-                                    : d.judging
-                                    ? "Running AI Review"
-                                    : `Status: ${d.review?.status || "PENDING"}`
-                                }
-                                className={`size-2 shrink-0 rounded-full ${
-                                  d.streaming || d.judging
-                                    ? "animate-pulse bg-solar-orange"
-                                    : getStatusDotClass(d.review?.status)
-                                }`}
-                              />
-                              <span className="truncate font-mono text-xs leading-none font-bold text-bea-text-strong">
-                                {d.draftId}
+                                className={`font-mono text-sm font-extrabold tabular-nums ${getCaseScoreToneClass(
+                                  d.review?.score,
+                                  d.review?.status
+                                )}`}
+                              >
+                                {typeof d.review?.score === "number"
+                                  ? d.review.score
+                                  : "—"}
                               </span>
-                              <span className="inline-flex shrink-0 items-center text-[11px] leading-none font-medium text-bea-text-secondary">
-                                Unsaved
-                              </span>
-                              {d.sourceCaseId && (
-                                <span className="tag tag-neutral py-0 text-[10px] font-normal">
-                                  From {d.sourceCaseId}
+                            </div>
+
+                            <div className="line-clamp-2 text-xs leading-snug font-medium text-bea-text-strong">
+                              {firstQ || (
+                                <span className="italic text-bea-text-secondary">
+                                  New live chat draft — ask a question to begin
                                 </span>
                               )}
                             </div>
-                            <span
-                              className={`font-mono text-sm font-extrabold tabular-nums ${getCaseScoreToneClass(
-                                d.review?.score,
-                                d.review?.status
-                              )}`}
-                            >
-                              {typeof d.review?.score === "number"
-                                ? d.review.score
-                                : "—"}
-                            </span>
-                          </div>
 
-                          <div className="line-clamp-2 text-xs leading-snug font-medium text-bea-text-strong">
-                            {firstQ || (
-                              <span className="italic text-bea-text-secondary">
-                                New live chat draft — ask a question to begin
+                            <div className="flex items-center justify-between gap-2 text-[11px] text-bea-text-secondary">
+                              <span className="shrink-0">
+                                {d.turns.length}{" "}
+                                {d.turns.length === 1 ? "turn" : "turns"}
                               </span>
-                            )}
-                          </div>
-
-                          <div className="flex items-center justify-between gap-2 text-[11px] text-bea-text-secondary">
-                            <span className="shrink-0">
-                              {d.turns.length}{" "}
-                              {d.turns.length === 1 ? "turn" : "turns"}
-                            </span>
-                            <span className="truncate">
-                              {d.streaming
-                                ? "Streaming..."
-                                : d.judging
-                                ? "AI Reviewing..."
-                                : d.review?.notes || "Playground draft"}
-                            </span>
-                          </div>
-                        </button>
-                      );
-                    })}
+                              <span className="truncate">
+                                {d.streaming
+                                  ? "Streaming..."
+                                  : d.judging
+                                  ? "AI Reviewing..."
+                                  : d.review?.notes || "Playground draft"}
+                              </span>
+                            </div>
+                          </button>
+                        );
+                      })}
 
                     {displayCases.map((c) => {
                       const isSelected = c.id === selectedCaseId;
+                      const isChecked = checkedCaseIds.has(c.id);
+                      const isArchivedCase = Boolean(c.archived);
                       const liveProg = c.liveProgress;
                       const liveBadge = liveProg
                         ? formatCaseProgressBadge(liveProg)
@@ -5006,10 +5620,13 @@ export function EvalDashboard({
                         isViewingLiveRun && liveSnapshot.runsRequested > 1
                           ? liveSnapshot.runsRequested
                           : c.runs_count || 0;
+                      const showCheckboxAndActions =
+                        !effectiveJobId && !isViewingLiveRun;
                       return (
-                        <button
+                        <div
                           key={c.id}
-                          type="button"
+                          role="button"
+                          tabIndex={0}
                           aria-pressed={isSelected}
                           title={
                             isSelected
@@ -5021,16 +5638,44 @@ export function EvalDashboard({
                               prev === c.id ? "" : c.id
                             )
                           }
-                          className={`flex w-full cursor-pointer flex-col gap-1.5 rounded-xl border p-3 text-left transition ${getSidebarCardToneClass(
+                          onKeyDown={(e) => {
+                            if (e.target !== e.currentTarget) return;
+                            if (e.key === "Enter" || e.key === " ") {
+                              e.preventDefault();
+                              setSelectedCaseId((prev) =>
+                                prev === c.id ? "" : c.id
+                              );
+                            }
+                          }}
+                          className={`group/case-card flex w-full cursor-pointer flex-col gap-1.5 rounded-xl border p-3 text-left transition focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-solar-red ${getSidebarCardToneClass(
                             c.status,
                             isSelected,
                             Boolean(liveProg),
                             false
-                          )}`}
+                          )} ${isArchivedCase && !isSelected ? "border-dashed opacity-90" : ""}`}
                         >
                           <div className="flex items-center justify-between gap-2">
                             <div className="flex min-w-0 items-center gap-1.5">
+                              {showCheckboxAndActions && (
+                                <label
+                                  onClick={(e) => e.stopPropagation()}
+                                  className="inline-flex shrink-0 cursor-pointer items-center"
+                                >
+                                  <input
+                                    type="checkbox"
+                                    checked={isChecked}
+                                    onChange={() =>
+                                      setCheckedCaseIds((prev) =>
+                                        toggleCaseSelection(prev, c.id)
+                                      )
+                                    }
+                                    aria-label={`Select ${c.id}`}
+                                    className="checkbox"
+                                  />
+                                </label>
+                              )}
                               <span
+                                aria-hidden="true"
                                 title={
                                   liveProg
                                     ? `Running: ${liveBadge}`
@@ -5045,13 +5690,18 @@ export function EvalDashboard({
                               <span className="truncate font-mono text-xs font-bold text-bea-text-strong">
                                 {c.id}
                               </span>
+                              {isArchivedCase && (
+                                <span className="tag tag-warning shrink-0 py-0 text-[10px]">
+                                  <span>Archived</span>
+                                </span>
+                              )}
                               {liveBadge ? (
                                 <span className="tag tag-neutral shrink-0 py-0 font-mono text-[10px] font-normal">
-                                  {liveBadge}
+                                  <span>{liveBadge}</span>
                                 </span>
                               ) : isQueuedLive ? (
                                 <span className="tag tag-neutral shrink-0 py-0 text-[10px] font-normal">
-                                  Queued
+                                  <span>Queued</span>
                                 </span>
                               ) : multiRunTotal > 1 && (c.runs_count || 0) > 0 ? (
                                 <span className="shrink-0 font-mono text-[10px] text-bea-text-secondary tabular-nums">
@@ -5081,20 +5731,96 @@ export function EvalDashboard({
                               <span className="truncate">{c.notes}</span>
                             )}
                           </div>
-                          {!effectiveJobId && (c.job_id || c.updated_at) && (
-                            <div className="flex items-center justify-between gap-2 font-mono text-[10px] text-bea-text-secondary">
-                              <span className="truncate">{c.job_id || "—"}</span>
-                              {c.updated_at && (
-                                <span
-                                  className="shrink-0"
-                                  title={formatRunDateTime(c.updated_at)}
+                          {((!effectiveJobId && (c.job_id || c.updated_at)) ||
+                            showCheckboxAndActions) && (
+                            <div className="flex min-h-6 items-center justify-between gap-2 font-mono text-[10px] text-bea-text-secondary">
+                              {!effectiveJobId && (c.job_id || c.updated_at) ? (
+                                <div className="flex min-w-0 items-center gap-1.5">
+                                  <span className="truncate">
+                                    {c.job_id || "—"}
+                                  </span>
+                                  {c.updated_at && (
+                                    <span
+                                      className="shrink-0"
+                                      title={formatRunDateTime(c.updated_at)}
+                                    >
+                                      · {formatRelativeTime(c.updated_at)}
+                                    </span>
+                                  )}
+                                </div>
+                              ) : (
+                                <span />
+                              )}
+
+                              {showCheckboxAndActions && (
+                                <div
+                                  onClick={(e) => e.stopPropagation()}
+                                  className="flex shrink-0 items-center gap-0.5"
                                 >
-                                  {formatRelativeTime(c.updated_at)}
-                                </span>
+                                  {!isArchivedCase ? (
+                                    <>
+                                      <button
+                                        type="button"
+                                        disabled={
+                                          Boolean(isStartingRun) ||
+                                          !overview?.has_config
+                                        }
+                                        onClick={() =>
+                                          onStartRun({
+                                            suite_id: resolvedSuiteId,
+                                            case_ids: c.id,
+                                            runs: suiteRunCount,
+                                            triggered_by:
+                                              actorName.trim() || undefined,
+                                          })
+                                        }
+                                        title={`Run ${c.id}${suiteRunCount > 1 ? ` (${suiteRunCount}x)` : ""}`}
+                                        aria-label={`Run ${c.id}`}
+                                        className="btn btn-sm btn-icon btn-ghost h-6 min-h-0 w-6 text-bea-text-secondary opacity-0 transition-opacity hover:text-solar-red group-hover/case-card:opacity-100 group-focus-within/case-card:opacity-100 [@media(hover:none)]:opacity-100"
+                                      >
+                                        <Play
+                                          className="size-3.5 shrink-0"
+                                          aria-hidden="true"
+                                        />
+                                      </button>
+                                      <button
+                                        type="button"
+                                        disabled={mutatingArchive}
+                                        onClick={() =>
+                                          openArchiveConfirm([c.id])
+                                        }
+                                        title={`Archive ${c.id}`}
+                                        aria-label={`Archive ${c.id}`}
+                                        className="btn btn-sm btn-icon btn-ghost h-6 min-h-0 w-6 text-bea-text-secondary opacity-0 transition-opacity hover:text-solar-red group-hover/case-card:opacity-100 group-focus-within/case-card:opacity-100 [@media(hover:none)]:opacity-100"
+                                      >
+                                        <Archive
+                                          className="size-3.5 shrink-0"
+                                          aria-hidden="true"
+                                        />
+                                      </button>
+                                    </>
+                                  ) : (
+                                    <button
+                                      type="button"
+                                      disabled={mutatingArchive}
+                                      onClick={() =>
+                                        void handleRestoreCases([c.id])
+                                      }
+                                      title={`Restore ${c.id} to Working Cases`}
+                                      aria-label={`Restore ${c.id}`}
+                                      className="btn btn-sm btn-icon btn-ghost h-6 min-h-0 w-6 text-bea-text-secondary opacity-0 transition-opacity hover:text-bea-emerald group-hover/case-card:opacity-100 group-focus-within/case-card:opacity-100 [@media(hover:none)]:opacity-100"
+                                    >
+                                      <ArchiveRestore
+                                        className="size-3.5 shrink-0"
+                                        aria-hidden="true"
+                                      />
+                                    </button>
+                                  )}
+                                </div>
                               )}
                             </div>
                           )}
-                        </button>
+                        </div>
                       );
                     })}
 
@@ -5105,9 +5831,11 @@ export function EvalDashboard({
                         onClick={() => void fetchCasesPage(cases.length, true)}
                         className="btn btn-sm btn-secondary w-full"
                       >
-                        {casesLoading
-                          ? "Loading more..."
-                          : `Load more (${cases.length} / ${casesTotal})`}
+                        <span>
+                          {casesLoading
+                            ? "Loading more..."
+                            : `Load more (${cases.length} / ${casesTotal})`}
+                        </span>
                       </button>
                     )}
                   </>
@@ -5226,10 +5954,49 @@ export function EvalDashboard({
                 sidebarCollapsed ? "pl-12" : ""
               }`}
             >
-              <p className="max-w-md text-center text-sm text-bea-text-secondary">
-                Browse test cases in the sidebar, start a new test case, or
-                rerun the whole test set from the toolbar above.
-              </p>
+              {caseViewMode === "active" &&
+              totalCases === 0 &&
+              archivedCasesCount > 0 &&
+              !effectiveJobId ? (
+                <div className="card mx-auto max-w-md space-y-3 border-dashed p-6 text-center">
+                  <div className="inline-flex items-center justify-center gap-2 text-sm font-semibold text-bea-text-strong">
+                    <Archive
+                      className="size-4 shrink-0 text-solar-orange"
+                      aria-hidden="true"
+                    />
+                    <span>All test cases are archived</span>
+                  </div>
+                  <p className="text-xs leading-relaxed text-bea-text-secondary">
+                    This test set has {archivedCasesCount} archived{" "}
+                    {archivedCasesCount === 1 ? "case" : "cases"}. Past run
+                    history remains preserved, and you can restore any case to
+                    Working Cases at any time.
+                  </p>
+                  <div className="flex flex-wrap items-center justify-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setCaseViewMode("archived")}
+                      className="btn btn-sm btn-secondary"
+                    >
+                      <Archive className="size-3.5 shrink-0" aria-hidden="true" />
+                      <span>View Archived ({archivedCasesCount})</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleCreateDraftCase}
+                      className="btn btn-sm btn-primary"
+                    >
+                      <Plus className="size-3.5 shrink-0" aria-hidden="true" />
+                      <span>New Test Case</span>
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <p className="max-w-md text-center text-sm text-bea-text-secondary">
+                  Browse test cases in the sidebar, start a new test case, or
+                  rerun the whole test set from the toolbar above.
+                </p>
+              )}
             </div>
           ) : detailLoading && !displayCaseDetail ? (
             <div className="flex flex-1 items-center justify-center p-5">
@@ -5261,6 +6028,45 @@ export function EvalDashboard({
             </div>
           ) : (
             <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+              {displayCaseDetail.archived && (
+                <div className="border-b border-bea-border bg-bea-canvas px-4 py-2.5">
+                  <div className="alert alert-warning items-center justify-between gap-3 py-2 text-xs">
+                    <div className="flex min-w-0 items-center gap-2">
+                      <Archive className="size-4 shrink-0" aria-hidden="true" />
+                      <span className="min-w-0">
+                        {effectiveJobId
+                          ? "This historical snapshot belongs to an archived test case. Past run data remains preserved."
+                          : "This test case is archived. It is excluded from active suite metrics, Run All, and default exports."}
+                      </span>
+                    </div>
+                    {!effectiveJobId && (
+                      <button
+                        type="button"
+                        disabled={mutatingArchive}
+                        onClick={() =>
+                          void handleRestoreCases([displayCaseDetail.id], {
+                            switchToWorking: true,
+                          })
+                        }
+                        className="btn btn-sm btn-secondary shrink-0"
+                      >
+                        {mutatingArchive ? (
+                          <Loader2
+                            className="size-3.5 shrink-0 animate-spin"
+                            aria-hidden="true"
+                          />
+                        ) : (
+                          <ArchiveRestore
+                            className="size-3.5 shrink-0"
+                            aria-hidden="true"
+                          />
+                        )}
+                        <span>Restore to Working</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
               <EvalTranscriptCanvas
                 conversationKey={`case:${displayCaseDetail.id}:${activeIteration?.run_index ?? "latest"}`}
                 messages={caseTranscript.messages}
@@ -5299,14 +6105,17 @@ export function EvalDashboard({
           >
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-bea-border px-5 py-3.5">
               <div className="flex items-center gap-2.5">
-                <FileText className="size-4 shrink-0 text-bea-blue" />
+                <FileText className="size-4 shrink-0 text-bea-blue" aria-hidden="true" />
                 <h3 className="text-section-title">
                   Run History — {activeSuite?.name || projectName} (
                   {activeEnv.toUpperCase()})
                 </h3>
                 {isEvalRunning && (
                   <span className="tag tag-warning">
-                    <span className="size-1.5 animate-pulse rounded-full bg-solar-orange" />
+                    <span
+                      aria-hidden="true"
+                      className="size-1.5 shrink-0 animate-pulse rounded-full bg-solar-orange"
+                    />
                     <span>Live</span>
                   </span>
                 )}
@@ -5339,7 +6148,7 @@ export function EvalDashboard({
                     }}
                     className="tab-item px-3 py-1.5 text-xs"
                   >
-                    <FileText className="size-3.5 shrink-0" />
+                    <FileText className="size-3.5 shrink-0" aria-hidden="true" />
                     <span>Run Results</span>
                   </button>
                   <button
@@ -5349,7 +6158,7 @@ export function EvalDashboard({
                     onClick={() => setHistoryTab("compare")}
                     className="tab-item px-3 py-1.5 text-xs"
                   >
-                    <GitCompare className="size-3.5 shrink-0" />
+                    <GitCompare className="size-3.5 shrink-0" aria-hidden="true" />
                     <span>Compare Runs</span>
                   </button>
                 </div>
@@ -5534,16 +6343,25 @@ export function EvalDashboard({
                           {runEvaluated > 0 ? (
                             <span className="inline-flex items-center gap-2 font-mono text-[11px] font-bold tabular-nums">
                               <span className="inline-flex items-center gap-1 text-bea-teal">
-                                <span className="size-1.5 rounded-full bg-bea-emerald" />
-                                {runSummary?.pass_count ?? 0}
+                                <span
+                                  aria-hidden="true"
+                                  className="size-1.5 shrink-0 rounded-full bg-bea-emerald"
+                                />
+                                <span>{runSummary?.pass_count ?? 0}</span>
                               </span>
                               <span className="inline-flex items-center gap-1 text-solar-orange">
-                                <span className="size-1.5 rounded-full bg-solar-orange" />
-                                {runSummary?.partial_count ?? 0}
+                                <span
+                                  aria-hidden="true"
+                                  className="size-1.5 shrink-0 rounded-full bg-solar-orange"
+                                />
+                                <span>{runSummary?.partial_count ?? 0}</span>
                               </span>
                               <span className="inline-flex items-center gap-1 text-solar-red">
-                                <span className="size-1.5 rounded-full bg-solar-red" />
-                                {runSummary?.fail_count ?? 0}
+                                <span
+                                  aria-hidden="true"
+                                  className="size-1.5 shrink-0 rounded-full bg-solar-red"
+                                />
+                                <span>{runSummary?.fail_count ?? 0}</span>
                               </span>
                             </span>
                           ) : (
@@ -5928,6 +6746,213 @@ export function EvalDashboard({
           </div>
         );
       })()}
+
+      {/* Archive Test Cases Confirmation Modal */}
+      {archiveConfirmIds !== null && (
+        <div
+          onClick={() => {
+            if (!mutatingArchive) {
+              setArchiveConfirmIds(null);
+              setArchiveError(null);
+            }
+          }}
+          className="modal-backdrop"
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label={`Archive ${archiveConfirmIds.length} ${
+              archiveConfirmIds.length === 1 ? "Test Case" : "Test Cases"
+            }`}
+            onClick={(e) => e.stopPropagation()}
+            className="modal-panel max-w-md overflow-hidden p-0"
+          >
+            <div className="flex items-center justify-between gap-2 border-b border-bea-border px-5 py-3.5">
+              <div className="flex items-center gap-2">
+                <Archive
+                  className="size-4 shrink-0 text-solar-red"
+                  aria-hidden="true"
+                />
+                <h3 className="text-section-title">
+                  Archive {archiveConfirmIds.length}{" "}
+                  {archiveConfirmIds.length === 1 ? "Test Case" : "Test Cases"}
+                </h3>
+              </div>
+              <button
+                type="button"
+                disabled={mutatingArchive}
+                onClick={() => {
+                  setArchiveConfirmIds(null);
+                  setArchiveError(null);
+                }}
+                title="Close archive dialog"
+                aria-label="Close archive dialog"
+                className="btn btn-sm btn-icon btn-ghost"
+              >
+                <X className="size-4 shrink-0" aria-hidden="true" />
+              </button>
+            </div>
+
+            <div className="space-y-4 p-5">
+              <p className="text-xs leading-relaxed text-bea-text-secondary">
+                Move{" "}
+                {archiveConfirmIds.length === 1
+                  ? "this test case"
+                  : `these ${archiveConfirmIds.length} test cases`}{" "}
+                to the Archived view in{" "}
+                <span className="font-semibold text-bea-text-strong">
+                  {activeSuite?.name || resolvedSuiteId}
+                </span>
+                .
+              </p>
+
+              <div className="flex flex-wrap gap-1.5">
+                {archiveConfirmIds.slice(0, 8).map((id) => (
+                  <span
+                    key={id}
+                    className="tag tag-neutral py-0 font-mono text-[11px]"
+                  >
+                    <span>{id}</span>
+                  </span>
+                ))}
+                {archiveConfirmIds.length > 8 && (
+                  <span className="tag tag-neutral py-0 font-mono text-[11px]">
+                    <span>+{archiveConfirmIds.length - 8} more</span>
+                  </span>
+                )}
+              </div>
+
+              <div className="alert alert-info items-start gap-2.5 py-2.5 text-xs">
+                <Info
+                  className="mt-0.5 size-4 shrink-0 text-bea-blue"
+                  aria-hidden="true"
+                />
+                <div className="min-w-0 space-y-1">
+                  <p className="font-medium text-bea-text-strong">
+                    Non-destructive archive
+                  </p>
+                  <p className="text-[11px] leading-relaxed text-bea-text-secondary">
+                    Archived cases are excluded from active suite metrics, Run
+                    All, and default exports. Past run snapshots, exports, and
+                    run comparisons remain intact, and you can restore cases
+                    anytime from the Archived tab.
+                  </p>
+                </div>
+              </div>
+
+              {archiveError && (
+                <div className="alert alert-danger items-start gap-2.5 py-2 text-xs">
+                  <AlertTriangle
+                    className="mt-0.5 size-4 shrink-0"
+                    aria-hidden="true"
+                  />
+                  <span className="min-w-0 flex-1">{archiveError}</span>
+                </div>
+              )}
+
+              <div className="flex items-center justify-end gap-2 border-t border-bea-border pt-3">
+                <button
+                  type="button"
+                  disabled={mutatingArchive}
+                  onClick={() => {
+                    setArchiveConfirmIds(null);
+                    setArchiveError(null);
+                  }}
+                  className="btn btn-sm btn-secondary"
+                >
+                  <span>Cancel</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={mutatingArchive}
+                  onClick={() => void handleArchiveCases(archiveConfirmIds)}
+                  className="btn btn-sm btn-primary"
+                >
+                  {mutatingArchive ? (
+                    <Loader2
+                      className="size-3.5 shrink-0 animate-spin"
+                      aria-hidden="true"
+                    />
+                  ) : (
+                    <Archive className="size-3.5 shrink-0" aria-hidden="true" />
+                  )}
+                  <span>
+                    {mutatingArchive
+                      ? "Archiving..."
+                      : `Archive (${archiveConfirmIds.length})`}
+                  </span>
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Action Toast Notification (with Undo for Archive) */}
+      {actionToast && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="fixed right-5 bottom-5 z-50 w-full max-w-md px-4 sm:px-0"
+        >
+          <div
+            className={`toast items-start gap-3 ${
+              actionToast.tone === "success"
+                ? "toast-success"
+                : actionToast.tone === "error"
+                  ? "toast-error"
+                  : "toast-info"
+            }`}
+          >
+            {actionToast.tone === "success" ? (
+              <CheckCircle2
+                className="mt-0.5 size-4 shrink-0 text-bea-emerald"
+                aria-hidden="true"
+              />
+            ) : actionToast.tone === "error" ? (
+              <AlertTriangle
+                className="mt-0.5 size-4 shrink-0 text-solar-red"
+                aria-hidden="true"
+              />
+            ) : (
+              <Info
+                className="mt-0.5 size-4 shrink-0 text-bea-blue"
+                aria-hidden="true"
+              />
+            )}
+            <p className="min-w-0 flex-1 text-xs leading-snug text-bea-text-strong">
+              {actionToast.message}
+            </p>
+            {actionToast.undoCaseIds && actionToast.undoCaseIds.length > 0 && (
+              <button
+                type="button"
+                disabled={mutatingArchive}
+                onClick={() => {
+                  const ids = actionToast.undoCaseIds || [];
+                  setActionToast(null);
+                  void handleRestoreCases(ids);
+                }}
+                className="btn btn-sm btn-secondary shrink-0"
+              >
+                <ArchiveRestore
+                  className="size-3.5 shrink-0"
+                  aria-hidden="true"
+                />
+                <span>Undo</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setActionToast(null)}
+              title="Dismiss notification"
+              aria-label="Dismiss notification"
+              className="btn btn-sm btn-icon btn-ghost h-6 min-h-0 w-6 shrink-0"
+            >
+              <X className="size-3.5 shrink-0" aria-hidden="true" />
+            </button>
+          </div>
+        </div>
+      )}
     </section>
   );
 }

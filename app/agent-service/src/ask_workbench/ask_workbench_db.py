@@ -585,6 +585,7 @@ class AskWorkbenchDB:
                     turns_json TEXT NOT NULL DEFAULT '[]',
                     tags_json TEXT NOT NULL DEFAULT '[]',
                     updated_at REAL NOT NULL,
+                    archived_at REAL,
                     PRIMARY KEY (suite_id, case_id)
                 );
                 CREATE INDEX IF NOT EXISTS idx_eval_cases_order
@@ -653,7 +654,17 @@ class AskWorkbenchDB:
             self._migrate_existing_tables_locked(conn)
 
     def _migrate_existing_tables_locked(self, conn: sqlite3.Connection) -> None:
-        """Idempotently migrate existing SQLite schemas for multi-run history and simplified eval results."""
+        """Idempotently migrate existing SQLite schemas for multi-run history, archiving, and simplified eval results."""
+        case_cols = {
+            row["name"]
+            for row in conn.execute("PRAGMA table_info(eval_cases)").fetchall()
+        }
+        if "archived_at" not in case_cols:
+            conn.execute("ALTER TABLE eval_cases ADD COLUMN archived_at REAL")
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_eval_cases_archived ON eval_cases(suite_id, archived_at, sort_order, case_id)"
+        )
+
         run_cols = {
             row["name"]
             for row in conn.execute("PRAGMA table_info(eval_runs)").fetchall()
@@ -1030,13 +1041,14 @@ class AskWorkbenchDB:
                 SELECT
                     s.id, s.project_id, s.env, s.slug, s.name, s.description,
                     s.config_json, s.source_xlsx_name, s.is_default, s.created_at, s.updated_at,
-                    (SELECT COUNT(*) FROM eval_cases c WHERE c.suite_id = s.id) AS total_cases,
-                    (SELECT COUNT(*) FROM eval_latest_results r WHERE r.suite_id = s.id AND r.status IN ('PASS','PARTIAL','FAIL')) AS evaluated_cases,
-                    (SELECT COUNT(*) FROM eval_latest_results r WHERE r.suite_id = s.id AND r.status = 'PASS') AS pass_count,
-                    (SELECT COUNT(*) FROM eval_latest_results r WHERE r.suite_id = s.id AND r.status = 'PARTIAL') AS partial_count,
-                    (SELECT COUNT(*) FROM eval_latest_results r WHERE r.suite_id = s.id AND r.status = 'FAIL') AS fail_count,
-                    (SELECT COALESCE(SUM(r.score), 0.0) FROM eval_latest_results r WHERE r.suite_id = s.id AND r.status IN ('PASS','PARTIAL','FAIL')) AS total_score,
-                    (SELECT MAX(r.updated_at) FROM eval_latest_results r WHERE r.suite_id = s.id) AS last_eval_at
+                    (SELECT COUNT(*) FROM eval_cases c WHERE c.suite_id = s.id AND c.archived_at IS NULL) AS total_cases,
+                    (SELECT COUNT(*) FROM eval_cases c WHERE c.suite_id = s.id AND c.archived_at IS NOT NULL) AS archived_cases,
+                    (SELECT COUNT(*) FROM eval_latest_results r JOIN eval_cases c ON c.suite_id = r.suite_id AND c.case_id = r.case_id WHERE r.suite_id = s.id AND c.archived_at IS NULL AND r.status IN ('PASS','PARTIAL','FAIL')) AS evaluated_cases,
+                    (SELECT COUNT(*) FROM eval_latest_results r JOIN eval_cases c ON c.suite_id = r.suite_id AND c.case_id = r.case_id WHERE r.suite_id = s.id AND c.archived_at IS NULL AND r.status = 'PASS') AS pass_count,
+                    (SELECT COUNT(*) FROM eval_latest_results r JOIN eval_cases c ON c.suite_id = r.suite_id AND c.case_id = r.case_id WHERE r.suite_id = s.id AND c.archived_at IS NULL AND r.status = 'PARTIAL') AS partial_count,
+                    (SELECT COUNT(*) FROM eval_latest_results r JOIN eval_cases c ON c.suite_id = r.suite_id AND c.case_id = r.case_id WHERE r.suite_id = s.id AND c.archived_at IS NULL AND r.status = 'FAIL') AS fail_count,
+                    (SELECT COALESCE(SUM(r.score), 0.0) FROM eval_latest_results r JOIN eval_cases c ON c.suite_id = r.suite_id AND c.case_id = r.case_id WHERE r.suite_id = s.id AND c.archived_at IS NULL AND r.status IN ('PASS','PARTIAL','FAIL')) AS total_score,
+                    (SELECT MAX(r.updated_at) FROM eval_latest_results r JOIN eval_cases c ON c.suite_id = r.suite_id AND c.case_id = r.case_id WHERE r.suite_id = s.id AND c.archived_at IS NULL) AS last_eval_at
                 FROM eval_suites s
                 WHERE {where}
                 ORDER BY s.is_default DESC, s.updated_at DESC, s.name ASC
@@ -1063,6 +1075,7 @@ class AskWorkbenchDB:
                         "source_xlsx_name": row["source_xlsx_name"],
                         "is_default": bool(row["is_default"]),
                         "total_cases": int(row["total_cases"] or 0),
+                        "archived_cases": int(row["archived_cases"] or 0),
                         "evaluated_cases": eval_cnt,
                         "pass_count": int(row["pass_count"] or 0),
                         "partial_count": int(row["partial_count"] or 0),
@@ -1338,15 +1351,16 @@ class AskWorkbenchDB:
                 conn.execute(
                     """
                     INSERT INTO eval_cases(
-                        suite_id, case_id, sort_order, first_question, turn_count, turns_json, tags_json, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                        suite_id, case_id, sort_order, first_question, turn_count, turns_json, tags_json, updated_at, archived_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL)
                     ON CONFLICT(suite_id, case_id) DO UPDATE SET
                         sort_order = excluded.sort_order,
                         first_question = excluded.first_question,
                         turn_count = excluded.turn_count,
                         turns_json = excluded.turns_json,
                         tags_json = excluded.tags_json,
-                        updated_at = excluded.updated_at
+                        updated_at = excluded.updated_at,
+                        archived_at = NULL
                     """,
                     (
                         suite_id,
@@ -1416,6 +1430,65 @@ class AskWorkbenchDB:
             conn.execute("UPDATE eval_suites SET updated_at = ? WHERE id = ?", (now, suite_id))
             return count
 
+    def set_cases_archived(
+        self,
+        suite_id: str,
+        case_ids: Sequence[str],
+        *,
+        archived: bool,
+    ) -> dict[str, Any]:
+        """Archive or restore cases without altering eval_cases.updated_at or eval_latest_results."""
+        cleaned_inputs: list[str] = []
+        seen_lower: set[str] = set()
+        for raw in case_ids:
+            cid = str(raw or "").strip()
+            if not cid:
+                continue
+            low = cid.lower()
+            if low in seen_lower:
+                continue
+            seen_lower.add(low)
+            cleaned_inputs.append(cid)
+
+        with self._connect() as conn:
+            if not conn.execute("SELECT 1 FROM eval_suites WHERE id = ?", (suite_id,)).fetchone():
+                raise KeyError(f"Eval suite not found: {suite_id}")
+            if not cleaned_inputs:
+                return {"updated_count": 0, "case_ids": [], "archived": archived}
+
+            existing_rows = conn.execute(
+                "SELECT case_id FROM eval_cases WHERE suite_id = ?",
+                (suite_id,),
+            ).fetchall()
+            canonical_by_lower = {str(r["case_id"]).lower(): str(r["case_id"]) for r in existing_rows}
+            target_cids = [canonical_by_lower[low] for low in seen_lower if low in canonical_by_lower]
+            if not target_cids:
+                return {"updated_count": 0, "case_ids": [], "archived": archived}
+
+            now = time.time()
+            next_archived_at = now if archived else None
+            placeholders = ", ".join("?" for _ in target_cids)
+            cur = conn.execute(
+                f"""
+                UPDATE eval_cases
+                SET archived_at = ?
+                WHERE suite_id = ? AND case_id IN ({placeholders})
+                """,
+                tuple([next_archived_at, suite_id, *target_cids]),
+            )
+            conn.execute("UPDATE eval_suites SET updated_at = ? WHERE id = ?", (now, suite_id))
+            return {
+                "updated_count": int(cur.rowcount),
+                "case_ids": target_cids,
+                "archived": archived,
+            }
+
+    def archive_cases(self, suite_id: str, case_ids: Sequence[str]) -> dict[str, Any]:
+        return self.set_cases_archived(suite_id, case_ids, archived=True)
+
+    def restore_cases(self, suite_id: str, case_ids: Sequence[str]) -> dict[str, Any]:
+        return self.set_cases_archived(suite_id, case_ids, archived=False)
+
     def delete_case(self, suite_id: str, case_id: str) -> bool:
         with self._connect() as conn:
             conn.execute(
@@ -1426,6 +1499,7 @@ class AskWorkbenchDB:
                 "DELETE FROM eval_cases WHERE suite_id = ? AND case_id = ?",
                 (suite_id, case_id),
             )
+            return cur.rowcount > 0
 
     def _aggregate_case_iterations(self, rows: list[sqlite3.Row]) -> dict[str, Any]:
         """Compute per-case N-run summary statistics from eval_run_results rows ordered by run_index."""
@@ -1444,14 +1518,6 @@ class AskWorkbenchDB:
             runs_requested = max(1, int(run_row["runs_requested"] or 1)) if run_row else 1
             target_ids = parse_case_ids_filter(run_row["case_ids_filter"]) if run_row else set()
 
-            case_order: dict[str, int] = {}
-            if resolved_suite:
-                for crow in conn.execute(
-                    "SELECT case_id, sort_order FROM eval_cases WHERE suite_id = ? ORDER BY sort_order ASC, case_id ASC",
-                    (resolved_suite,),
-                ).fetchall():
-                    case_order[str(crow["case_id"])] = int(crow["sort_order"])
-
             rows = conn.execute(
                 """
                 SELECT run_index, case_id, status, score, notes, updated_at
@@ -1461,6 +1527,17 @@ class AskWorkbenchDB:
                 """,
                 (job_id,),
             ).fetchall()
+            result_case_ids = {str(r["case_id"]) for r in rows}
+
+            case_order: dict[str, int] = {}
+            if resolved_suite:
+                for crow in conn.execute(
+                    "SELECT case_id, sort_order, archived_at FROM eval_cases WHERE suite_id = ? ORDER BY sort_order ASC, case_id ASC",
+                    (resolved_suite,),
+                ).fetchall():
+                    cid = str(crow["case_id"])
+                    if crow["archived_at"] is None or cid in result_case_ids or (target_ids and cid in target_ids):
+                        case_order[cid] = int(crow["sort_order"])
 
             return compute_run_summary_from_rows(
                 job_id,
@@ -1473,8 +1550,17 @@ class AskWorkbenchDB:
     def get_suite_summary(
         self, suite_id: str, *, job_id: str | None = None
     ) -> dict[str, Any]:
+        with self._connect() as conn:
+            arch_row = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM eval_cases WHERE suite_id = ? AND archived_at IS NOT NULL",
+                (suite_id,),
+            ).fetchone()
+            archived_cases = int(arch_row["cnt"] or 0) if arch_row else 0
+
         if job_id:
-            return self.compute_run_summary(job_id, suite_id=suite_id)
+            summary = self.compute_run_summary(job_id, suite_id=suite_id)
+            summary["archived_cases"] = archived_cases
+            return summary
 
         with self._connect() as conn:
             agg = conn.execute(
@@ -1490,7 +1576,7 @@ class AskWorkbenchDB:
                 FROM eval_cases c
                 LEFT JOIN eval_latest_results r
                     ON r.suite_id = c.suite_id AND r.case_id = c.case_id
-                WHERE c.suite_id = ?
+                WHERE c.suite_id = ? AND c.archived_at IS NULL
                 """,
                 (suite_id,),
             ).fetchone()
@@ -1500,7 +1586,7 @@ class AskWorkbenchDB:
                 FROM eval_cases c
                 JOIN eval_latest_results r
                     ON r.suite_id = c.suite_id AND r.case_id = c.case_id
-                WHERE c.suite_id = ? AND r.status IN ('FAIL', 'PARTIAL')
+                WHERE c.suite_id = ? AND c.archived_at IS NULL AND r.status IN ('FAIL', 'PARTIAL')
                 ORDER BY c.sort_order ASC, c.case_id ASC
                 """,
                 (suite_id,),
@@ -1554,6 +1640,7 @@ class AskWorkbenchDB:
             return {
                 "job_id": latest_job_id,
                 "total_cases": total_cases,
+                "archived_cases": archived_cases,
                 "evaluated_cases": evaluated,
                 "pass_count": pass_cnt,
                 "partial_count": partial_cnt,
@@ -1581,6 +1668,7 @@ class AskWorkbenchDB:
         turn_filter: str = "ALL",
         search: str = "",
         sort_by: str = "ORDER",
+        archived: str = "active",
         limit: int = 200,
         offset: int = 0,
         include_details: bool = False,
@@ -1599,8 +1687,18 @@ class AskWorkbenchDB:
                 include_details=include_details,
             )
 
+        arch_mode = (archived or "active").strip().lower()
+        if arch_mode not in ("active", "archived", "all"):
+            raise ValueError(
+                f"Unsupported archived filter '{archived}'. Expected active, archived, or all."
+            )
+
         where_parts = ["c.suite_id = ?"]
         params: list[Any] = [suite_id]
+        if arch_mode == "active":
+            where_parts.append("c.archived_at IS NULL")
+        elif arch_mode == "archived":
+            where_parts.append("c.archived_at IS NOT NULL")
 
         raw_tokens = [tok.strip().upper() for tok in (status or "ALL").split(",") if tok.strip()]
         if raw_tokens and "ALL" not in raw_tokens:
@@ -1661,7 +1759,7 @@ class AskWorkbenchDB:
 
             select_cols = (
                 "c.case_id, c.sort_order, c.first_question, c.turn_count, c.tags_json, "
-                "c.turns_json, c.updated_at AS case_updated_at, "
+                "c.turns_json, c.updated_at AS case_updated_at, c.archived_at, "
                 "r.status, r.score, r.notes, r.updated_at, r.job_id, r.result_json"
             )
 
@@ -1725,6 +1823,8 @@ class AskWorkbenchDB:
                     "updated_at": row["updated_at"],
                     "case_updated_at": row["case_updated_at"],
                     "eval_updated_at": row["updated_at"],
+                    "archived": row["archived_at"] is not None,
+                    "archived_at": row["archived_at"],
                     "has_edited_expectations": any(
                         bool(t.get("expectation_edited")) for t in merged_turns
                     ),
@@ -1778,7 +1878,7 @@ class AskWorkbenchDB:
 
             case_rows = conn.execute(
                 """
-                SELECT case_id, sort_order, first_question, turn_count, tags_json, turns_json, updated_at
+                SELECT case_id, sort_order, first_question, turn_count, tags_json, turns_json, updated_at, archived_at
                 FROM eval_cases
                 WHERE suite_id = ?
                 ORDER BY sort_order ASC, case_id ASC
@@ -1799,6 +1899,14 @@ class AskWorkbenchDB:
             by_case: dict[str, list[sqlite3.Row]] = {}
             for rr in run_res_rows:
                 by_case.setdefault(str(rr["case_id"]), []).append(rr)
+            by_case_lower: dict[str, list[sqlite3.Row]] = {}
+            for rr in run_res_rows:
+                by_case_lower.setdefault(str(rr["case_id"]).lower(), []).append(rr)
+
+            seen_lower = {str(cr["case_id"]).lower() for cr in case_rows}
+            orphan_cids = sorted(
+                cid for cid in by_case.keys() if cid.lower() not in seen_lower
+            )
 
             target_ids = parse_case_ids_filter(run_row["case_ids_filter"])
             allowed_statuses: set[str] | None = None
@@ -1811,16 +1919,54 @@ class AskWorkbenchDB:
             tf_upper = (turn_filter or "ALL").upper()
             q = search.strip().lower()
 
-            matched: list[dict[str, Any]] = []
+            candidates: list[tuple[str, sqlite3.Row | None, list[sqlite3.Row], int]] = []
             for crow in case_rows:
                 cid = str(crow["case_id"])
-                iters = by_case.get(cid, [])
-                if target_ids and cid not in target_ids and not iters:
-                    continue
+                iters = by_case.get(cid) or by_case_lower.get(cid.lower(), [])
+                candidates.append((cid, crow, iters, int(crow["sort_order"])))
+            for o_idx, ocid in enumerate(orphan_cids):
+                candidates.append((ocid, None, by_case.get(ocid, []), 1_000_000_000 + o_idx))
 
-                if tf_upper == "MULTI" and int(crow["turn_count"]) <= 1:
+            matched: list[dict[str, Any]] = []
+            for cid, crow, iters, eff_sort in candidates:
+                if not iters:
+                    if crow is None:
+                        continue
+                    if target_ids:
+                        if cid not in target_ids:
+                            continue
+                    elif crow["archived_at"] is not None:
+                        continue
+
+                if crow is not None:
+                    first_question = str(crow["first_question"] or "")
+                    turn_count = int(crow["turn_count"])
+                    tags_list = self._safe_json_list(crow["tags_json"])
+                    turns_json_str = str(crow["turns_json"] or "")
+                    case_turns_list = self._safe_json_list(crow["turns_json"])
+                    fallback_updated_at = crow["updated_at"]
+                    is_archived = crow["archived_at"] is not None
+                    archived_at_val = crow["archived_at"]
+                else:
+                    snap_obj = self._safe_json_obj(iters[-1]["result_json"]) if iters else {}
+                    snap_turns = snap_obj.get("turns") if isinstance(snap_obj.get("turns"), list) else []
+                    first_snap_q = (
+                        str(snap_turns[0].get("question") or "")
+                        if snap_turns and isinstance(snap_turns[0], dict)
+                        else ""
+                    )
+                    first_question = first_snap_q
+                    turn_count = len(snap_turns)
+                    tags_list = []
+                    turns_json_str = ""
+                    case_turns_list = []
+                    fallback_updated_at = iters[-1]["updated_at"] if iters else None
+                    is_archived = True
+                    archived_at_val = None
+
+                if tf_upper == "MULTI" and turn_count <= 1:
                     continue
-                if tf_upper == "SINGLE" and int(crow["turn_count"]) != 1:
+                if tf_upper == "SINGLE" and turn_count != 1:
                     continue
 
                 if iters:
@@ -1835,7 +1981,7 @@ class AskWorkbenchDB:
                     st = "PENDING"
                     score = None
                     notes = ""
-                    updated_at = crow["updated_at"]
+                    updated_at = fallback_updated_at
                     first_res_json = None
 
                 if allowed_statuses is not None and st not in allowed_statuses:
@@ -1845,9 +1991,9 @@ class AskWorkbenchDB:
                     haystack = " ".join(
                         [
                             cid.lower(),
-                            str(crow["first_question"] or "").lower(),
+                            first_question.lower(),
                             notes.lower(),
-                            str(crow["turns_json"] or "").lower(),
+                            turns_json_str.lower(),
                             " ".join(str(ir["result_json"] or "").lower() for ir in iters),
                         ]
                     )
@@ -1856,14 +2002,16 @@ class AskWorkbenchDB:
 
                 entry: dict[str, Any] = {
                     "id": cid,
-                    "sort_order": int(crow["sort_order"]),
-                    "first_question": crow["first_question"],
-                    "turn_count": int(crow["turn_count"]),
-                    "tags": self._safe_json_list(crow["tags_json"]),
+                    "sort_order": eff_sort,
+                    "first_question": first_question,
+                    "turn_count": turn_count,
+                    "tags": tags_list,
                     "status": st,
                     "score": score,
                     "notes": notes,
                     "updated_at": updated_at,
+                    "archived": is_archived,
+                    "archived_at": archived_at_val,
                     "job_id": job_id,
                     "has_edited_expectations": False,
                 }
@@ -1881,7 +2029,7 @@ class AskWorkbenchDB:
                     )
                 if include_details:
                     entry["turns"] = self._merge_case_and_result_turns(
-                        self._safe_json_list(crow["turns_json"]),
+                        case_turns_list,
                         self._safe_json_obj(first_res_json) if first_res_json else None,
                         prefer_result_snapshot=True,
                     )
@@ -1909,30 +2057,52 @@ class AskWorkbenchDB:
     def get_case_detail(
         self, suite_id: str, case_id: str, *, job_id: str | None = None
     ) -> dict[str, Any]:
+        clean_cid = case_id.strip()
         with self._connect() as conn:
             if job_id:
                 case_row = conn.execute(
                     """
-                    SELECT case_id, sort_order, first_question, turn_count, turns_json, tags_json, updated_at
+                    SELECT case_id, sort_order, first_question, turn_count, turns_json, tags_json, updated_at, archived_at
                     FROM eval_cases
                     WHERE suite_id = ? AND LOWER(case_id) = LOWER(?)
                     """,
-                    (suite_id, case_id.strip()),
+                    (suite_id, clean_cid),
                 ).fetchone()
-                if not case_row:
-                    raise KeyError(f"Eval case '{case_id}' not found in suite '{suite_id}'.")
 
-                canonical_cid = str(case_row["case_id"])
-                case_turns = self._safe_json_list(case_row["turns_json"])
+                lookup_cid = str(case_row["case_id"]) if case_row else clean_cid
                 iter_rows = conn.execute(
                     """
-                    SELECT run_index, status, score, notes, result_json, updated_at
+                    SELECT case_id, run_index, status, score, notes, result_json, updated_at
                     FROM eval_run_results
-                    WHERE job_id = ? AND LOWER(case_id) = LOWER(?)
+                    WHERE job_id = ? AND suite_id = ? AND LOWER(case_id) = LOWER(?)
                     ORDER BY run_index ASC
                     """,
-                    (job_id, canonical_cid),
+                    (job_id, suite_id, lookup_cid),
                 ).fetchall()
+
+                if not case_row and not iter_rows:
+                    raise KeyError(
+                        f"Eval case '{case_id}' not found in suite '{suite_id}' or run '{job_id}'."
+                    )
+
+                if case_row:
+                    canonical_cid = str(case_row["case_id"])
+                    case_turns = self._safe_json_list(case_row["turns_json"])
+                    sort_order = int(case_row["sort_order"])
+                    tags_list = self._safe_json_list(case_row["tags_json"])
+                    case_updated_at = case_row["updated_at"]
+                    fallback_turn_count = int(case_row["turn_count"])
+                    is_archived = case_row["archived_at"] is not None
+                    archived_at_val = case_row["archived_at"]
+                else:
+                    canonical_cid = str(iter_rows[0]["case_id"])
+                    case_turns = []
+                    sort_order = 1_000_000_000
+                    tags_list = []
+                    case_updated_at = None
+                    fallback_turn_count = 0
+                    is_archived = True
+                    archived_at_val = None
 
                 iterations = self._build_iteration_payloads(
                     case_turns,
@@ -1953,7 +2123,7 @@ class AskWorkbenchDB:
                             case_turns, None, prefer_result_snapshot=True
                         )
                     )
-                    updated_at = agg["updated_at"] or case_row["updated_at"]
+                    updated_at = agg["updated_at"] or case_updated_at
                     eval_updated_at = agg["updated_at"]
                 else:
                     agg = None
@@ -1961,22 +2131,24 @@ class AskWorkbenchDB:
                     primary_turns = self._merge_case_and_result_turns(
                         case_turns, None, prefer_result_snapshot=True
                     )
-                    updated_at = case_row["updated_at"]
+                    updated_at = case_updated_at
                     eval_updated_at = None
 
                 out: dict[str, Any] = {
                     "id": canonical_cid,
                     "suite_id": suite_id,
-                    "sort_order": int(case_row["sort_order"]),
-                    "turn_count": len(primary_turns) or int(case_row["turn_count"]),
-                    "tags": self._safe_json_list(case_row["tags_json"]),
+                    "sort_order": sort_order,
+                    "turn_count": len(primary_turns) or fallback_turn_count,
+                    "tags": tags_list,
                     "eval_review": eval_review,
                     "turns": primary_turns,
                     "iterations": iterations,
                     "job_id": job_id,
                     "updated_at": updated_at,
-                    "case_updated_at": case_row["updated_at"],
+                    "case_updated_at": case_updated_at,
                     "eval_updated_at": eval_updated_at,
+                    "archived": is_archived,
+                    "archived_at": archived_at_val,
                     "has_edited_expectations": False,
                 }
                 if agg:
@@ -1996,14 +2168,14 @@ class AskWorkbenchDB:
             row = conn.execute(
                 """
                 SELECT c.case_id, c.sort_order, c.first_question, c.turn_count,
-                       c.turns_json, c.tags_json, c.updated_at AS case_updated_at,
+                       c.turns_json, c.tags_json, c.updated_at AS case_updated_at, c.archived_at,
                        r.job_id, r.status, r.score, r.notes, r.result_json, r.updated_at AS eval_updated_at
                 FROM eval_cases c
                 LEFT JOIN eval_latest_results r
                     ON r.suite_id = c.suite_id AND r.case_id = c.case_id
                 WHERE c.suite_id = ? AND LOWER(c.case_id) = LOWER(?)
                 """,
-                (suite_id, case_id.strip()),
+                (suite_id, clean_cid),
             ).fetchone()
             if not row:
                 raise KeyError(f"Eval case '{case_id}' not found in suite '{suite_id}'.")
@@ -2064,6 +2236,8 @@ class AskWorkbenchDB:
                 "updated_at": row["eval_updated_at"] or row["case_updated_at"],
                 "case_updated_at": row["case_updated_at"],
                 "eval_updated_at": row["eval_updated_at"],
+                "archived": row["archived_at"] is not None,
+                "archived_at": row["archived_at"],
                 "has_edited_expectations": any(
                     bool(t.get("expectation_edited")) for t in merged_turns
                 ),
@@ -2133,9 +2307,22 @@ class AskWorkbenchDB:
                 """,
                 (suite_id, clean_cid),
             ).fetchone()
-            if not case_row:
-                raise KeyError(f"Eval case '{case_id}' not found in suite '{suite_id}'.")
-            canonical_cid = str(case_row["case_id"])
+            if case_row:
+                canonical_cid = str(case_row["case_id"])
+            else:
+                hist_case_row = conn.execute(
+                    """
+                    SELECT case_id
+                    FROM eval_run_results
+                    WHERE suite_id = ? AND LOWER(case_id) = LOWER(?)
+                    ORDER BY updated_at DESC
+                    LIMIT 1
+                    """,
+                    (suite_id, clean_cid),
+                ).fetchone()
+                if not hist_case_row:
+                    raise KeyError(f"Eval case '{case_id}' not found in suite '{suite_id}'.")
+                canonical_cid = str(hist_case_row["case_id"])
 
             rows = conn.execute(
                 """
@@ -2216,16 +2403,17 @@ class AskWorkbenchDB:
                     where_sql = "rr.job_id = ?"
                     params: list[Any] = [job_id]
                     if clean_case:
-                        where_sql += " AND LOWER(c.case_id) = LOWER(?)"
+                        where_sql += " AND LOWER(rr.case_id) = LOWER(?)"
                         params.append(clean_case)
                     rows = conn.execute(
                         f"""
-                        SELECT c.case_id, c.turns_json, rr.run_index, rr.status, rr.score, rr.notes, rr.result_json
+                        SELECT rr.case_id, COALESCE(c.turns_json, '[]') AS turns_json,
+                               rr.run_index, rr.status, rr.score, rr.notes, rr.result_json
                         FROM eval_run_results rr
-                        JOIN eval_cases c
+                        LEFT JOIN eval_cases c
                             ON c.suite_id = rr.suite_id AND c.case_id = rr.case_id
                         WHERE {where_sql}
-                        ORDER BY c.sort_order ASC, c.case_id ASC, rr.run_index ASC
+                        ORDER BY COALESCE(c.sort_order, 1000000000) ASC, rr.case_id ASC, rr.run_index ASC
                         """,
                         tuple(params),
                     ).fetchall()
@@ -2253,27 +2441,77 @@ class AskWorkbenchDB:
                     return out
 
                 target_run_idx = run_index if run_index is not None else 1
-                is_targeted = bool(str(run_row["case_ids_filter"] or "").strip())
-                join_kw = "JOIN" if is_targeted else "LEFT JOIN"
-                where_sql = "c.suite_id = ?"
-                params = [job_id, target_run_idx, suite_id]
-                if clean_case:
-                    where_sql += " AND LOWER(c.case_id) = LOWER(?)"
-                    params.append(clean_case)
-                rows = conn.execute(
-                    f"""
-                    SELECT c.case_id, c.turns_json, rr.status, rr.score, rr.notes, rr.result_json
-                    FROM eval_cases c
-                    {join_kw} eval_run_results rr
-                        ON rr.suite_id = c.suite_id AND rr.case_id = c.case_id
-                       AND rr.job_id = ? AND rr.run_index = ?
-                    WHERE {where_sql}
-                    ORDER BY c.sort_order ASC, c.case_id ASC
+                target_ids = parse_case_ids_filter(run_row["case_ids_filter"])
+                case_rows = conn.execute(
+                    """
+                    SELECT case_id, turns_json, archived_at
+                    FROM eval_cases
+                    WHERE suite_id = ?
+                    ORDER BY sort_order ASC, case_id ASC
                     """,
-                    tuple(params),
+                    (suite_id,),
                 ).fetchall()
+                rr_rows = conn.execute(
+                    """
+                    SELECT case_id, status, score, notes, result_json
+                    FROM eval_run_results
+                    WHERE job_id = ? AND suite_id = ? AND run_index = ?
+                    ORDER BY case_id ASC
+                    """,
+                    (job_id, suite_id, target_run_idx),
+                ).fetchall()
+
+                rr_by_lower = {str(r["case_id"]).lower(): r for r in rr_rows}
+                seen_lower: set[str] = set()
+                export_pairs: list[tuple[str, str, sqlite3.Row | None]] = []
+
+                for crow in case_rows:
+                    cid = str(crow["case_id"])
+                    low = cid.lower()
+                    seen_lower.add(low)
+                    rr = rr_by_lower.get(low)
+                    if clean_case and low != clean_case.lower():
+                        continue
+                    if rr is None:
+                        if target_ids:
+                            if cid not in target_ids:
+                                continue
+                        elif crow["archived_at"] is not None:
+                            continue
+                    export_pairs.append((cid, str(crow["turns_json"] or "[]"), rr))
+
+                for rrow in rr_rows:
+                    cid = str(rrow["case_id"])
+                    low = cid.lower()
+                    if low in seen_lower:
+                        continue
+                    if clean_case and low != clean_case.lower():
+                        continue
+                    export_pairs.append((cid, "[]", rrow))
+
+                out = []
+                for cid, turns_json_str, rr in export_pairs:
+                    case_turns = self._safe_json_list(turns_json_str)
+                    res_obj = self._safe_json_obj(rr["result_json"]) if (rr and rr["result_json"]) else None
+                    merged_turns = self._merge_case_and_result_turns(
+                        case_turns, res_obj, prefer_result_snapshot=True
+                    )
+                    st = str(rr["status"] if rr else "PENDING").upper()
+                    rev = {
+                        "status": st,
+                        "score": float(rr["score"]) if (rr and rr["score"] is not None) else 0.0,
+                        "notes": (rr["notes"] or "") if rr else "",
+                    }
+                    out.append(
+                        {
+                            "id": cid,
+                            "eval_review": rev,
+                            "turns": merged_turns,
+                        }
+                    )
+                return out
             else:
-                where_sql = "c.suite_id = ?"
+                where_sql = "c.suite_id = ? AND c.archived_at IS NULL"
                 params = [suite_id]
                 if clean_case:
                     where_sql += " AND LOWER(c.case_id) = LOWER(?)"
@@ -2331,7 +2569,7 @@ class AskWorkbenchDB:
                 """
                 SELECT case_id, turns_json
                 FROM eval_cases
-                WHERE suite_id = ?
+                WHERE suite_id = ? AND archived_at IS NULL
                 ORDER BY sort_order ASC, case_id ASC
                 """,
                 (suite_id,),
@@ -2640,18 +2878,19 @@ class AskWorkbenchDB:
                 str(r["case_id"]): {
                     "sort_order": int(r["sort_order"]),
                     "first_question": str(r["first_question"] or ""),
+                    "archived": r["archived_at"] is not None,
                 }
                 for r in conn.execute(
-                    "SELECT case_id, sort_order, first_question FROM eval_cases WHERE suite_id = ?",
+                    "SELECT case_id, sort_order, first_question, archived_at FROM eval_cases WHERE suite_id = ?",
                     (suite_id,),
                 ).fetchall()
             }
             base_rows = conn.execute(
-                "SELECT run_index, case_id, status, score, notes, updated_at FROM eval_run_results WHERE job_id = ? ORDER BY run_index ASC",
+                "SELECT run_index, case_id, status, score, notes, result_json, updated_at FROM eval_run_results WHERE job_id = ? ORDER BY run_index ASC",
                 (base_job_id,),
             ).fetchall()
             target_rows = conn.execute(
-                "SELECT run_index, case_id, status, score, notes, updated_at FROM eval_run_results WHERE job_id = ? ORDER BY run_index ASC",
+                "SELECT run_index, case_id, status, score, notes, result_json, updated_at FROM eval_run_results WHERE job_id = ? ORDER BY run_index ASC",
                 (target_job_id,),
             ).fetchall()
 
@@ -2688,9 +2927,19 @@ class AskWorkbenchDB:
                 if (b_score is not None and t_score is not None)
                 else None
             )
+            meta_info = case_meta.get(cid)
+            first_q = meta_info["first_question"] if meta_info else ""
+            if not first_q:
+                sample_row = (t_rows[-1] if t_rows else (b_rows[-1] if b_rows else None))
+                if sample_row is not None:
+                    snap_obj = self._safe_json_obj(sample_row["result_json"])
+                    snap_turns = snap_obj.get("turns") if isinstance(snap_obj.get("turns"), list) else []
+                    if snap_turns and isinstance(snap_turns[0], dict):
+                        first_q = str(snap_turns[0].get("question") or "")
             diff_item = {
                 "case_id": cid,
-                "first_question": case_meta.get(cid, {}).get("first_question", ""),
+                "first_question": first_q,
+                "archived": bool(meta_info is None or meta_info["archived"]),
                 "base_status": b_st,
                 "target_status": t_st,
                 "base_score": b_score,

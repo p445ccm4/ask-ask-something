@@ -349,6 +349,8 @@ export interface EvalCaseSummary {
   case_updated_at?: number | null;
   eval_updated_at?: number | null;
   has_edited_expectations?: boolean;
+  archived?: boolean;
+  archived_at?: number | null;
   job_id: string | null;
   runs_count?: number;
   run_pass_count?: number;
@@ -385,6 +387,8 @@ export interface EvalCaseDetail {
   case_updated_at?: number | null;
   eval_updated_at?: number | null;
   has_edited_expectations?: boolean;
+  archived?: boolean;
+  archived_at?: number | null;
   runs_count?: number;
   run_pass_count?: number;
   run_partial_count?: number;
@@ -437,6 +441,7 @@ export interface EvalPerRunStat {
 export interface EvalSummaryStats {
   job_id?: string | null;
   total_cases: number;
+  archived_cases?: number;
   evaluated_cases: number;
   pass_count: number;
   partial_count: number;
@@ -458,6 +463,14 @@ export interface EvalSummaryStats {
   updated_at?: number | null;
 }
 
+export interface EvalCasesArchiveResponse {
+  ok: boolean;
+  updated_count: number;
+  case_ids: string[];
+  archived_at?: number | null;
+  summary: EvalSummaryStats;
+}
+
 export interface EvalSuiteSummary {
   id: string;
   project_id: string;
@@ -469,6 +482,7 @@ export interface EvalSuiteSummary {
   source_xlsx_name: string | null;
   is_default: boolean;
   total_cases: number;
+  archived_cases?: number;
   evaluated_cases: number;
   pass_count: number;
   partial_count: number;
@@ -530,6 +544,7 @@ export interface EvalRunRecord {
 export interface EvalRunCompareCaseDiff {
   case_id: string;
   first_question?: string;
+  archived?: boolean;
   base_status: string;
   target_status: string;
   base_score: number | null;

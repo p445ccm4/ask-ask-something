@@ -894,14 +894,19 @@ export function CompareRunsPanel({
                               <span className="truncate font-mono text-xs font-bold text-bea-text-strong">
                                 {diff.case_id}
                               </span>
+                              {diff.archived && (
+                                <span className="tag tag-warning py-0 text-[10px]">
+                                  <span>Archived</span>
+                                </span>
+                              )}
                               {itemCat === "only_base" && (
-                                <span className="tag tag-neutral py-0 text-[9px]">
-                                  Before only
+                                <span className="tag tag-neutral py-0 text-[10px]">
+                                  <span>Before only</span>
                                 </span>
                               )}
                               {itemCat === "only_target" && (
-                                <span className="tag tag-info py-0 text-[9px]">
-                                  After only
+                                <span className="tag tag-neutral py-0 text-[10px]">
+                                  <span>After only</span>
                                 </span>
                               )}
                             </div>
@@ -984,20 +989,27 @@ export function CompareRunsPanel({
                           <span className="font-mono text-sm font-bold text-bea-text-strong">
                             {activeCaseId}
                           </span>
+                          {selectedEntry.diff.archived && (
+                            <span className="tag tag-warning py-0 text-[10px]">
+                              <span>Archived</span>
+                            </span>
+                          )}
                           {selectedEntry.category !== "only_target" && (
                             <span
                               className={`tag py-0 text-[10px] ${getStatusBadgeClass(
                                 selectedEntry.diff.base_status
                               )}`}
                             >
-                              Before: {selectedEntry.diff.base_status} (
-                              {selectedEntry.diff.base_score ?? "—"})
+                              <span>
+                                Before: {selectedEntry.diff.base_status} (
+                                {selectedEntry.diff.base_score ?? "—"})
+                              </span>
                             </span>
                           )}
                           {selectedEntry.category !== "only_base" &&
                             selectedEntry.category !== "only_target" && (
                               <ArrowRight
-                                className="size-3.5 text-bea-text-secondary"
+                                className="size-3.5 shrink-0 text-bea-text-secondary"
                                 aria-hidden="true"
                               />
                             )}
@@ -1007,8 +1019,10 @@ export function CompareRunsPanel({
                                 selectedEntry.diff.target_status
                               )}`}
                             >
-                              After: {selectedEntry.diff.target_status} (
-                              {selectedEntry.diff.target_score ?? "—"})
+                              <span>
+                                After: {selectedEntry.diff.target_status} (
+                                {selectedEntry.diff.target_score ?? "—"})
+                              </span>
                             </span>
                           )}
                         </div>
