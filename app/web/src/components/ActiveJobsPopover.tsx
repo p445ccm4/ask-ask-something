@@ -1,8 +1,8 @@
 "use client";
 
 import React, { useEffect, useRef, useState } from "react";
-import { ChevronDown, Eye, Square, User } from "lucide-react";
-import { formatRelativeTime } from "@/lib/evalFormat";
+import { ChevronDown, Eye, Square } from "lucide-react";
+import { formatRelativeTime, formatRunDisplayName } from "@/lib/evalFormat";
 import type { EvalJobMeta } from "@/lib/types";
 
 interface ActiveJobsPopoverProps {
@@ -115,8 +115,8 @@ export const ActiveJobsPopover = React.memo(function ActiveJobsPopover({
                   <div className="flex items-center justify-between gap-2">
                     <div className="flex min-w-0 items-center gap-1.5">
                       <span className="size-1.5 shrink-0 animate-pulse rounded-full bg-solar-orange" />
-                      <span className="truncate font-mono text-[11px] font-bold text-bea-text-strong">
-                        {job.job_id}
+                      <span className="truncate text-[11px] font-bold text-bea-text-strong">
+                        {formatRunDisplayName(job)}
                       </span>
                       {isWatching && (
                         <span className="tag tag-brand py-0 text-[10px]">
@@ -129,28 +129,26 @@ export const ActiveJobsPopover = React.memo(function ActiveJobsPopover({
                     </span>
                   </div>
 
-                  <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-bea-text-secondary">
-                    {job.triggered_by && (
-                      <span className="inline-flex items-center gap-1 text-bea-text-primary">
-                        <User className="size-3.5 shrink-0" aria-hidden="true" />
-                        <span>{job.triggered_by}</span>
-                      </span>
-                    )}
-                    {job.runs_requested > 1 && (
-                      <span className="font-mono">{job.runs_requested}x</span>
-                    )}
-                    {job.case_ids_filter && (
-                      <span
-                        title={job.case_ids_filter}
-                        className="max-w-[140px] truncate font-mono"
-                      >
-                        [{job.case_ids_filter}]
-                      </span>
-                    )}
-                    {job.started_at && (
-                      <span>{formatRelativeTime(job.started_at)}</span>
-                    )}
-                  </div>
+                  {(job.runs_requested > 1 ||
+                    Boolean(job.case_ids_filter) ||
+                    Boolean(job.started_at)) && (
+                    <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-bea-text-secondary">
+                      {job.runs_requested > 1 && (
+                        <span className="font-mono">{job.runs_requested}x</span>
+                      )}
+                      {job.case_ids_filter && (
+                        <span
+                          title={job.case_ids_filter}
+                          className="max-w-[140px] truncate font-mono"
+                        >
+                          [{job.case_ids_filter}]
+                        </span>
+                      )}
+                      {job.started_at && (
+                        <span>{formatRelativeTime(job.started_at)}</span>
+                      )}
+                    </div>
+                  )}
 
                   <div className="mt-2 flex items-center justify-end gap-1.5">
                     {!isWatching && (

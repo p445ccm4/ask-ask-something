@@ -8,7 +8,6 @@ import {
   CheckCircle2,
   History,
   Square,
-  User,
   X,
   XCircle,
 } from "lucide-react";
@@ -99,6 +98,8 @@ export const LiveRunBanner = React.memo(function LiveRunBanner({
     : snap.status === "cancelled"
     ? "border-bea-border bg-bea-surface-subtle"
     : "border-solar-red/40 bg-solar-red/10";
+  const displayRunName =
+    snap.runName || (snap.runNumber > 0 ? `Run ${snap.runNumber}` : "Test Run");
 
   return (
     <div
@@ -107,7 +108,7 @@ export const LiveRunBanner = React.memo(function LiveRunBanner({
       className={`shrink-0 border-b px-5 py-2 text-xs transition-colors ${toneBorder}`}
     >
       <div className="flex flex-wrap items-center justify-between gap-3">
-        {/* Left: Status + Job Meta + Progress Bar */}
+        {/* Left: Status + Run Name + Progress Bar */}
         <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-3 gap-y-1.5">
           <div className="flex items-center gap-2 font-semibold text-bea-text-strong">
             {isRunning ? (
@@ -142,21 +143,9 @@ export const LiveRunBanner = React.memo(function LiveRunBanner({
             </span>
           </div>
 
-          {snap.jobId && (
-            <span className="rounded border border-bea-border bg-bea-card px-1.5 py-0.5 font-mono text-[11px] font-semibold text-bea-text-strong">
-              {snap.jobId}
-            </span>
-          )}
-
-          {snap.triggeredBy && (
-            <span
-              title={`Triggered by ${snap.triggeredBy}`}
-              className="tag tag-neutral py-0 text-[11px] font-medium"
-            >
-              <User className="size-3.5 shrink-0" aria-hidden="true" />
-              <span>{snap.triggeredBy}</span>
-            </span>
-          )}
+          <span className="rounded border border-bea-border bg-bea-card px-1.5 py-0.5 text-[11px] font-semibold text-bea-text-strong">
+            {displayRunName}
+          </span>
 
           {isMultiRun && (
             <span className="tag tag-neutral py-0 font-mono text-[10px]">

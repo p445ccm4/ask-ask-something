@@ -7,7 +7,6 @@ import {
   ArrowRight,
   Bot,
   ExternalLink,
-  GitCommitHorizontal,
   Loader2,
   RotateCcw,
   Search,
@@ -17,7 +16,7 @@ import {
   X,
 } from "lucide-react";
 import { apiUrl } from "@/lib/basePath";
-import { formatRunDateTime } from "@/lib/evalFormat";
+import { formatRunDateTime, formatRunDisplayName } from "@/lib/evalFormat";
 import { getTurnExpectation } from "@/lib/evalTranscriptAdapter";
 import type {
   EnvName,
@@ -474,10 +473,8 @@ export function CompareRunsPanel({
             <option value="">Choose earlier run...</option>
             {completedRuns.map((r) => (
               <option key={r.job_id} value={r.job_id}>
-                {formatRunDateTime(r.started_at)} · {r.job_id} (
-                {r.runs_requested ?? 1}x
-                {r.git_sha ? ` · ${r.git_sha}` : ""} ·{" "}
-                {r.summary?.score_pct ?? "—"}%)
+                {formatRunDisplayName(r)} ({formatRunDateTime(r.started_at)} ·{" "}
+                {r.runs_requested ?? 1}x · {r.summary?.score_pct ?? "—"}%)
               </option>
             ))}
           </select>
@@ -507,10 +504,8 @@ export function CompareRunsPanel({
             <option value="">Choose newer run...</option>
             {completedRuns.map((r) => (
               <option key={r.job_id} value={r.job_id}>
-                {formatRunDateTime(r.started_at)} · {r.job_id} (
-                {r.runs_requested ?? 1}x
-                {r.git_sha ? ` · ${r.git_sha}` : ""} ·{" "}
-                {r.summary?.score_pct ?? "—"}%)
+                {formatRunDisplayName(r)} ({formatRunDateTime(r.started_at)} ·{" "}
+                {r.runs_requested ?? 1}x · {r.summary?.score_pct ?? "—"}%)
               </option>
             ))}
           </select>
@@ -600,25 +595,6 @@ export function CompareRunsPanel({
                     title={compareResult.target_run.endpoint}
                   >
                     {compareResult.target_run.endpoint || "—"}
-                  </span>
-                </span>
-
-                <span className="inline-flex items-center gap-1.5">
-                  <GitCommitHorizontal
-                    className="size-3.5 shrink-0"
-                    aria-hidden="true"
-                  />
-                  <span>{compareResult.base_run.git_sha || "no version"}</span>
-                  <ArrowRight className="size-3 shrink-0" aria-hidden="true" />
-                  <span
-                    className={
-                      (compareResult.base_run.git_sha || "") !==
-                      (compareResult.target_run.git_sha || "")
-                        ? "font-bold text-bea-text-strong"
-                        : ""
-                    }
-                  >
-                    {compareResult.target_run.git_sha || "no version"}
                   </span>
                 </span>
 

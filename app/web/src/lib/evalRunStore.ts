@@ -27,6 +27,8 @@ export interface EvalCompletedCaseNotice {
 export interface EvalRunSnapshot {
   jobId: string | null;
   suiteId: string | null;
+  runName: string;
+  runNumber: number;
   status: EvalLiveJobStatus;
   runsRequested: number;
   caseIdsFilter: string;
@@ -56,6 +58,8 @@ export interface EvalRunStore {
   setStarting: (params: {
     jobId?: string | null;
     suiteId: string;
+    runName?: string;
+    runNumber?: number;
     runsRequested?: number;
     caseIdsFilter?: string;
     triggeredBy?: string;
@@ -117,10 +121,25 @@ function computeCaseProgressByCase(
   return byCase;
 }
 
+function resolveRunNameLabel(
+  name?: string | null,
+  runNumber?: number | null,
+  fallback = ""
+): string {
+  const clean = (name || "").trim();
+  if (clean) return clean;
+  if (typeof runNumber === "number" && runNumber > 0) {
+    return `Run ${runNumber}`;
+  }
+  return fallback;
+}
+
 function emptySnapshot(): EvalRunSnapshot {
   return Object.freeze({
     jobId: null,
     suiteId: null,
+    runName: "",
+    runNumber: 0,
     status: "idle" as const,
     runsRequested: 1,
     caseIdsFilter: "",
@@ -219,6 +238,8 @@ export function createEvalRunStore(
   const setStarting: EvalRunStore["setStarting"] = ({
     jobId = null,
     suiteId,
+    runName = "",
+    runNumber = 0,
     runsRequested = 1,
     caseIdsFilter = "",
     triggeredBy = "",
@@ -228,6 +249,8 @@ export function createEvalRunStore(
     state = {
       jobId,
       suiteId,
+      runName: resolveRunNameLabel(runName, runNumber),
+      runNumber: runNumber || 0,
       status: "running",
       runsRequested: runs,
       caseIdsFilter,
@@ -259,6 +282,8 @@ export function createEvalRunStore(
       ...emptySnapshot(),
       jobId: meta.job_id,
       suiteId: meta.suite_id,
+      runName: resolveRunNameLabel(meta.name, meta.run_number),
+      runNumber: meta.run_number || 0,
       status: normalizeRunStatus(meta.status),
       runsRequested: Math.max(1, meta.runs_requested || 1),
       caseIdsFilter: meta.case_ids_filter || "",
@@ -310,9 +335,18 @@ export function createEvalRunStore(
           };
         }
         const nextStatus = normalizeRunStatus(ev.status);
+        const sameJob = state.jobId === ev.job_id;
+        const resolvedNum = ev.run_number ?? (sameJob ? state.runNumber : 0) ?? 0;
+        const resolvedName = resolveRunNameLabel(
+          ev.name,
+          resolvedNum,
+          sameJob ? state.runName : ""
+        );
         state = {
           jobId: ev.job_id,
           suiteId: ev.suite_id,
+          runName: resolvedName,
+          runNumber: resolvedNum,
           status: nextStatus,
           runsRequested: Math.max(1, ev.runs_requested || 1),
           caseIdsFilter: ev.case_ids_filter || "",

@@ -847,6 +847,7 @@ export function ProjectWorkbenchView({
 
   const handleStartEvalRun = async (req: {
     suite_id?: string;
+    name?: string;
     case_ids?: string;
     turn?: number;
     runs?: number;
@@ -874,6 +875,7 @@ export function ProjectWorkbenchView({
           body: JSON.stringify({
             env: activeEnv,
             suite_id: chosenSuiteId || undefined,
+            name: req.name?.trim() || "",
             case_ids: req.case_ids || "",
             turn: req.turn,
             runs: req.runs ?? 1,
@@ -915,6 +917,8 @@ export function ProjectWorkbenchView({
       evalRunStore.setStarting({
         jobId: newJobId,
         suiteId: chosenSuiteId,
+        runName: data.name || req.name?.trim() || "",
+        runNumber: typeof data.run_number === "number" ? data.run_number : 0,
         runsRequested: req.runs ?? 1,
         caseIdsFilter: req.case_ids || "",
         triggeredBy: data.triggered_by || req.triggered_by || "",
@@ -932,6 +936,7 @@ export function ProjectWorkbenchView({
         { scroll: false }
       );
       setStartingRun(false);
+      void loadOverview(activeProjectId, activeEnv, chosenSuiteId, newJobId);
 
       await attachToJobStream(
         newJobId,
