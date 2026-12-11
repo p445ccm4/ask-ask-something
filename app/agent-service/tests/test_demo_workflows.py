@@ -410,14 +410,18 @@ async def test_ai_assistant_xlsx_tools_bin_resolution_and_100_run_behavior_analy
         fixtures_dir=tmp_path / "fixtures",
         artifacts_dir=tmp_path / "artifacts",
     )
-    # Seed default suite with endpoint config so imported suites inherit it
+    # Configure endpoint on the dev environment (shared across suites in dev)
+    db.set_env_endpoint_config(
+        proj.id,
+        "dev",
+        {"endpoint": "http://127.0.0.1:9999/mock"},
+    )
     eval_svc.create_or_update_suite(
         proj,
         env="dev",
         name="Default Suite",
-        config={"endpoint": "http://127.0.0.1:9999/mock", "concurrency": 10},
+        config={"concurrency": 10},
         rubric_md="Check accuracy and citations.",
-        is_default=True,
     )
 
     # Simulate an uploaded chat attachment stored as <uuid>.bin + <uuid>.meta.json
@@ -468,7 +472,8 @@ async def test_ai_assistant_xlsx_tools_bin_resolution_and_100_run_behavior_analy
     new_suite_id = imported["suite_id"]
     suite_rec = db.get_suite(new_suite_id)
     assert suite_rec["source_xlsx_name"] == "Team_Random_Test_Set.xlsx"
-    assert suite_rec["config"]["endpoint"] == "http://127.0.0.1:9999/mock"
+    overview = eval_svc.get_overview(proj, env="dev", suite_id=new_suite_id)
+    assert overview["config"]["endpoint"] == "http://127.0.0.1:9999/mock"
 
     # Mock eval_runner.run_eval_batch to simulate 100 concurrent iterations with 3 distinct agent behaviors
     observed_concurrency: list[int] = []

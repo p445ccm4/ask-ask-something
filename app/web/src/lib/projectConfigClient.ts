@@ -98,8 +98,7 @@ export async function resolveEndpointTargetIfNeeded(
   };
 }
 
-function buildSuiteMetadataConfig(
-  baseConfig: Record<string, unknown>,
+function buildEnvEndpointConfig(
   resolved: { endpoint: string; sourceTarget?: string; displayName?: string },
   overrides: {
     authOverride: string;
@@ -107,92 +106,48 @@ function buildSuiteMetadataConfig(
     responseOverride: string;
   }
 ): Record<string, unknown> {
-  const nextConfig: Record<string, unknown> = {
-    ...baseConfig,
+  const cfg: Record<string, unknown> = {
     endpoint: resolved.endpoint,
-    auth: {
-      ...((baseConfig.auth as Record<string, unknown>) || {}),
-      mode: overrides.authOverride || "auto",
-    },
-    request: {
-      ...((baseConfig.request as Record<string, unknown>) || {}),
-      format: overrides.requestOverride || "auto",
-    },
-    response: {
-      ...((baseConfig.response as Record<string, unknown>) || {}),
-      mode: overrides.responseOverride || "auto",
-    },
+    auth: { mode: overrides.authOverride || "auto" },
+    request: { format: overrides.requestOverride || "auto" },
+    response: { mode: overrides.responseOverride || "auto" },
   };
   if (resolved.sourceTarget) {
-    nextConfig.source_target = resolved.sourceTarget;
-  } else {
-    delete nextConfig.source_target;
+    cfg.source_target = resolved.sourceTarget;
   }
   if (resolved.displayName) {
-    nextConfig.display_name = resolved.displayName;
-  } else {
-    delete nextConfig.display_name;
+    cfg.display_name = resolved.displayName;
   }
-  return nextConfig;
+  return cfg;
 }
 
 export async function saveProjectAndSyncSuites(
-  payload: ProjectConfigSavePayload,
-  currentActiveEnv?: EnvName
+  payload: ProjectConfigSavePayload
 ): Promise<ProjectSummary> {
-  const refEnv = currentActiveEnv || payload.active_env;
-  const { sharedSuite, envSuiteConfigs } = payload;
+  const { envEndpoints } = payload;
 
-  // Pre-resolve remote targets (e.g. Gemini Enterprise Console URLs) before saving project/suites
-  const resolvedPerEnv: Partial<
-    Record<
-      EnvName,
-      { endpoint: string; sourceTarget?: string; displayName?: string }
-    >
-  > = {};
+  // Pre-resolve remote targets (e.g. Gemini Enterprise Console URLs) before saving project
+  const envEndpointsPayload: Partial<Record<EnvName, Record<string, unknown>>> =
+    {};
   for (const env of Object.keys(payload.environments) as EnvName[]) {
-    const envCfg = envSuiteConfigs[env];
-    if (!envCfg) continue;
-    resolvedPerEnv[env] = await resolveEndpointTargetIfNeeded(
-      envCfg.endpoint,
-      envCfg.sourceTarget,
-      envCfg.displayName,
-      envCfg.resolvedEndpoint
+    const repoVal = (payload.environments[env] || "").trim();
+    if (!repoVal) continue;
+    const epCfg = envEndpoints[env];
+    if (!epCfg) continue;
+    const resolved = await resolveEndpointTargetIfNeeded(
+      epCfg.endpoint,
+      epCfg.sourceTarget,
+      epCfg.displayName,
+      epCfg.resolvedEndpoint
     );
+    envEndpointsPayload[env] = buildEnvEndpointConfig(resolved, {
+      authOverride: epCfg.authOverride,
+      requestOverride: epCfg.requestOverride,
+      responseOverride: epCfg.responseOverride,
+    });
   }
 
   const isEdit = payload.mode === "edit" && Boolean(payload.projectId);
-
-  // If editing and an environment is being unset while its suite endpoint was also cleared,
-  // clear that suite's endpoint before PATCH removes the env from project_environments.
-  if (isEdit && payload.projectId) {
-    for (const env of Object.keys(envSuiteConfigs) as EnvName[]) {
-      const repoVal = (payload.environments[env] || "").trim();
-      const envCfg = envSuiteConfigs[env];
-      if (repoVal || !envCfg?.suiteId || envCfg.endpoint.trim()) continue;
-      const clearedConfig = buildSuiteMetadataConfig(
-        envCfg.extraConfig || {},
-        { endpoint: "" },
-        {
-          authOverride: envCfg.authOverride,
-          requestOverride: envCfg.requestOverride,
-          responseOverride: envCfg.responseOverride,
-        }
-      );
-      await fetch(
-        apiUrl(
-          `/api/projects/${encodeURIComponent(
-            payload.projectId
-          )}/eval/suites/${encodeURIComponent(envCfg.suiteId)}`
-        ),
-        {
-          method: "PATCH",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ config: clearedConfig }),
-        }
-      ).catch(() => {});
-    }
-  }
 
   const requestEnvironments: Partial<Record<EnvName, string>> = isEdit
     ? {
@@ -213,128 +168,12 @@ export async function saveProjectAndSyncSuites(
       name: payload.name,
       environments: requestEnvironments,
       active_env: payload.active_env,
+      env_endpoints: envEndpointsPayload,
     }),
   });
   const data = await res.json();
   if (!res.ok) throw new Error(data.detail || "Failed to save project");
-  const savedProj = data.project as ProjectSummary;
-
-  for (const env of savedProj.configured_envs) {
-    const envCfg = envSuiteConfigs[env];
-    if (!envCfg) continue;
-
-    const resolvedEndpoint = resolvedPerEnv[env] || {
-      endpoint: envCfg.endpoint.trim(),
-      sourceTarget: envCfg.sourceTarget,
-      displayName: envCfg.displayName,
-    };
-    const shouldApplyShared =
-      sharedSuite.applyToAllEnvs || env === refEnv || env === payload.active_env;
-    const existingExtra = envCfg.extraConfig || {};
-
-    if (envCfg.suiteId) {
-      const baseWithEndpoint = buildSuiteMetadataConfig(
-        existingExtra,
-        resolvedEndpoint,
-        {
-          authOverride: envCfg.authOverride,
-          requestOverride: envCfg.requestOverride,
-          responseOverride: envCfg.responseOverride,
-        }
-      );
-
-      const nextJudge: Record<string, unknown> = {
-        ...((existingExtra.judge as Record<string, unknown>) || {}),
-        model: sharedSuite.judgeModel,
-        location: sharedSuite.judgeLocation,
-      };
-      if (sharedSuite.judgeProjectId) {
-        nextJudge.project_id = sharedSuite.judgeProjectId;
-      } else {
-        delete nextJudge.project_id;
-      }
-
-      const nextConfig: Record<string, unknown> = shouldApplyShared
-        ? {
-            ...baseWithEndpoint,
-            judge: nextJudge,
-          }
-        : baseWithEndpoint;
-
-      const patchBody: Record<string, unknown> = {
-        config: nextConfig,
-      };
-      if (env === refEnv || env === payload.active_env) {
-        patchBody.name = sharedSuite.name;
-      }
-      if (shouldApplyShared) {
-        patchBody.rubric_md = sharedSuite.rubricMd;
-      }
-
-      const sRes = await fetch(
-        apiUrl(
-          `/api/projects/${encodeURIComponent(
-            savedProj.id
-          )}/eval/suites/${encodeURIComponent(envCfg.suiteId)}`
-        ),
-        {
-          method: "PATCH",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(patchBody),
-        }
-      );
-      if (!sRes.ok) {
-        const sErr = await sRes.json().catch(() => ({}));
-        throw new Error(
-          sErr.detail || `Failed to save ${env.toUpperCase()} suite config`
-        );
-      }
-    } else if (
-      resolvedEndpoint.endpoint ||
-      ((env === payload.active_env || env === refEnv) &&
-        (sharedSuite.rubricMd.trim() || sharedSuite.name.trim()))
-    ) {
-      const createConfig = buildSuiteMetadataConfig(
-        {
-          judge: {
-            model: sharedSuite.judgeModel,
-            location: sharedSuite.judgeLocation,
-            ...(sharedSuite.judgeProjectId
-              ? { project_id: sharedSuite.judgeProjectId }
-              : {}),
-          },
-        },
-        resolvedEndpoint,
-        {
-          authOverride: envCfg.authOverride,
-          requestOverride: envCfg.requestOverride,
-          responseOverride: envCfg.responseOverride,
-        }
-      );
-      const sRes = await fetch(
-        apiUrl(`/api/projects/${encodeURIComponent(savedProj.id)}/eval/suites`),
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            env,
-            name: envCfg.suiteName || sharedSuite.name || "Default Eval Suite",
-            config: createConfig,
-            rubric_md: shouldApplyShared ? sharedSuite.rubricMd : "",
-            is_default: true,
-          }),
-        }
-      );
-      if (!sRes.ok) {
-        const sErr = await sRes.json().catch(() => ({}));
-        throw new Error(
-          sErr.detail || `Failed to create ${env.toUpperCase()} suite config`
-        );
-      }
-    }
-  }
-
-  return savedProj;
+  return data.project as ProjectSummary;
 }
 
 export async function deleteProjectById(projectId: string): Promise<void> {

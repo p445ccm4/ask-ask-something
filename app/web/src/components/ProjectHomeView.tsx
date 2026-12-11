@@ -464,7 +464,7 @@ export function ProjectHomeView() {
           activeEnv={editingProject.active_env}
           onClose={() => setEditingProject(null)}
           onSaveConfig={async (payload) => {
-            await saveProjectAndSyncSuites(payload, editingProject.active_env);
+            await saveProjectAndSyncSuites(payload);
             await reloadProjects();
           }}
           onDeleteProject={handleDeleteProject}

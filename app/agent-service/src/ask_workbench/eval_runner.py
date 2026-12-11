@@ -34,6 +34,7 @@ from .ask_workbench_db import (
     AskWorkbenchDB,
     _EVALUATED_STATUSES,
     infer_mime_type,
+    merge_env_endpoint_into_config,
     merge_expected_fields,
     normalize_attachments,
     score_from_status,
@@ -2304,7 +2305,8 @@ def load_suite_eval_config(
     resolved_db = db or (AskWorkbenchDB(db_path) if (db_path and suite_id) else None)
     if resolved_db and suite_id:
         suite = resolved_db.get_suite(suite_id)
-        user_cfg = suite.get("config") or {}
+        env_ep_cfg = resolved_db.get_env_endpoint_config(suite["project_id"], suite["env"])
+        user_cfg = merge_env_endpoint_into_config(env_ep_cfg, suite.get("config") or {})
         if isinstance(user_cfg, dict):
             for key, val in user_cfg.items():
                 if isinstance(val, dict) and isinstance(cfg.get(key), dict):
@@ -2347,7 +2349,9 @@ def load_suite_eval_config(
                 cfg[k] = v
 
     if not cfg.get("endpoint"):
-        raise ValueError("Missing endpoint URL. Configure 'endpoint' on the Eval Suite or pass --endpoint.")
+        raise ValueError(
+            "Missing endpoint URL. Configure Endpoint in Project Settings -> Environments or pass --endpoint."
+        )
 
     cfg = _apply_endpoint_autodetect(cfg)
 
@@ -2863,9 +2867,7 @@ async def run_eval_batch(
     req_cfg = config.get("request") or {}
     req_format = str(req_cfg.get("format") or "gemini-contents").lower()
     use_adk_session = req_format == "adk-reasoning-engine" and bool(req_cfg.get("create_session", True))
-    capture_sess_cfg = config.get("capture_session_state", "auto")
-    download_arts_cfg = config.get("download_artifacts", "auto")
-    should_download_artifacts = download_arts_cfg is not False and str(download_arts_cfg).lower() != "false"
+    should_download_artifacts = True
     concurrency = max(1, int(config.get("concurrency") or DEFAULT_CONCURRENCY))
     timeout_s = float(config.get("timeout_seconds") or DEFAULT_TIMEOUT_SECONDS)
     judge_model = str(judge_cfg.get("model") or DEFAULT_JUDGE_MODEL)
@@ -3174,14 +3176,6 @@ async def run_eval_batch(
                         and bool(adk_session_id)
                         and not session_error
                         and bool(turn_records)
-                        and (
-                            capture_sess_cfg is True
-                            or str(capture_sess_cfg).lower() == "true"
-                            or (
-                                str(capture_sess_cfg).lower() == "auto"
-                                and (saw_tools_or_deltas or saw_artifact_urls)
-                            )
-                        )
                     )
                     if should_fetch_session and adk_session_id:
                         sess_obj = await _get_adk_session(

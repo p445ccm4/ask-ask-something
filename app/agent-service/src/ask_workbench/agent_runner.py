@@ -302,7 +302,7 @@ def build_system_instructions(
         f"{mode_note}\n"
         f"{env_section}\n"
         "SQLITE EVAL SSOT & ZERO TARGET-REPO POLLUTION RULE:\n"
-        "- ALL Eval Suites, Eval Cases, Judge Rubrics, Endpoint Configs, Run History, Iterations, and Logs are stored centrally in the workbench SQLite database (Single Source of Truth) — NOT in `<repo>/scripts/uat/`.\n"
+        "- ALL Eval Suites, Eval Cases, Judge Rubrics, Per-Environment Endpoint Configs (`project_environments`), Run History, Iterations, and Logs are stored centrally in the workbench SQLite database (Single Source of Truth) — NOT in `<repo>/scripts/uat/`.\n"
         "- NEVER create, update, or commit `scripts/uat/*`, `.json`, `.csv`, or `.xlsx` eval files inside any target agent repository.\n"
         "- Always use the DB-backed Eval host tools (`list_eval_suites`, `get_eval_summary`, `query_eval_cases`, `get_eval_case_detail`, `inspect_xlsx_file`, `import_xlsx_suite`, `export_xlsx_suite`, `create_or_update_eval_suite`, `upsert_eval_cases`, `run_eval_check`) instead of shelling out to scripts or writing JSON files.\n"
         "- When a user attaches an Excel `.xlsx` file in chat (shown as `[Attached binary file: ... Stored at: /.../attachments/<id>.bin]`), pass that `Stored at` path directly to `inspect_xlsx_file(xlsx_path=...)` and `import_xlsx_suite(xlsx_path=...)` — the original filename, best sheet, and column mapping are resolved automatically.\n"
@@ -637,7 +637,7 @@ def build_host_tools(
         rubric_md: str | None = None,
         is_default: bool | None = None,
     ) -> dict[str, Any]:
-        """Create or update an Eval Suite's endpoint config, domain rubric, or metadata directly in SQLite (never writes to target repo). Endpoint accepts Cloud Run, Workbench/local URLs, Vertex AI Reasoning Engine resources, or Gemini Enterprise Console URLs (auth/protocol auto-detected when set to 'auto' or omitted)."""
+        """Create or update an Eval Suite's Judge config, domain rubric, or metadata directly in SQLite (never writes to target repo). Note: target agent endpoints are normally configured per-environment on the project (`Project Settings -> Environments`)."""
 
         def _run() -> dict[str, Any]:
             proj = _current_project()

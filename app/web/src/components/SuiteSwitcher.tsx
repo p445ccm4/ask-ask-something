@@ -9,7 +9,6 @@ import {
   Plus,
   Settings2,
 } from "lucide-react";
-import { detectEndpointTarget } from "@/lib/endpointTarget";
 import type { EvalActiveSuiteMeta, EvalSuiteSummary } from "@/lib/types";
 
 export interface SuiteSwitcherProps {
@@ -116,56 +115,72 @@ export function SuiteSwitcher({
             <div className="max-h-64 space-y-0.5 overflow-y-auto">
               {suites.map((s) => {
                 const isActive = s.id === currentId;
-                const epLabel = s.endpoint
-                  ? detectEndpointTarget(s.endpoint).label
-                  : "No endpoint";
                 return (
-                  <button
-                    key={s.id}
-                    type="button"
-                    role="menuitemradio"
-                    aria-checked={isActive}
-                    onClick={() => {
-                      setOpen(false);
-                      if (!isActive) {
-                        onSelectSuite(s.id);
-                      }
-                    }}
-                    className={`dropdown-item w-full items-start gap-2 px-2.5 py-2 text-left ${
-                      isActive ? "bg-bea-surface-subtle" : ""
-                    }`}
-                  >
-                    <div className="min-w-0 flex-1 space-y-0.5">
-                      <div className="flex items-center gap-1.5">
-                        <span className="truncate text-xs font-semibold text-bea-text-strong">
-                          {s.name}
-                        </span>
-                        {s.is_default && (
-                          <span className="tag tag-neutral shrink-0 py-0 text-[9px] uppercase">
-                            Default
+                  <div key={s.id} className="group relative">
+                    <button
+                      type="button"
+                      role="menuitemradio"
+                      aria-checked={isActive}
+                      onClick={() => {
+                        setOpen(false);
+                        if (!isActive) {
+                          onSelectSuite(s.id);
+                        }
+                      }}
+                      className={`dropdown-item w-full items-start gap-2 px-2.5 py-2 text-left ${
+                        isActive ? "bg-bea-surface-subtle" : ""
+                      }`}
+                    >
+                      <div className="min-w-0 flex-1 space-y-0.5">
+                        <div className="flex items-center gap-1.5">
+                          <span className="truncate text-xs font-semibold text-bea-text-strong">
+                            {s.name}
                           </span>
-                        )}
+                          {isActive && (
+                            <Check
+                              className="size-3.5 shrink-0 text-solar-red"
+                              aria-label="Active test set"
+                            />
+                          )}
+                        </div>
+                        <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 font-mono text-[10px] text-bea-text-secondary tabular-nums">
+                          <span>
+                            {s.total_cases}{" "}
+                            {s.total_cases === 1 ? "test" : "tests"}
+                          </span>
+                          {s.evaluated_cases > 0 && (
+                            <span>· {s.score_pct}%</span>
+                          )}
+                          {(s.source_xlsx_name || s.description) && (
+                            <span className="truncate">
+                              · {s.source_xlsx_name || s.description}
+                            </span>
+                          )}
+                        </div>
                       </div>
-                      <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 font-mono text-[10px] text-bea-text-secondary tabular-nums">
-                        <span>
-                          {s.total_cases}{" "}
-                          {s.total_cases === 1 ? "test" : "tests"}
-                        </span>
-                        {s.evaluated_cases > 0 && (
-                          <span>· {s.score_pct}%</span>
-                        )}
-                        <span className="truncate">
-                          · {s.source_xlsx_name || epLabel}
-                        </span>
+                    </button>
+
+                    {onOpenEditSuite && (
+                      <div className="pointer-events-none absolute top-1/2 right-1.5 flex -translate-y-1/2 items-center rounded-lg border border-bea-border/80 bg-bea-card/95 px-0.5 py-0.5 opacity-0 shadow-xs backdrop-blur-xs transition-opacity group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100 [@media(hover:none)]:pointer-events-auto [@media(hover:none)]:opacity-100">
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setOpen(false);
+                            onOpenEditSuite(s.id);
+                          }}
+                          title={`Test set settings — ${s.name}`}
+                          aria-label={`Test set settings — ${s.name}`}
+                          className="btn btn-sm btn-icon btn-ghost size-6 min-h-0 text-bea-text-secondary hover:text-bea-text-strong"
+                        >
+                          <Settings2
+                            className="size-3.5 shrink-0"
+                            aria-hidden="true"
+                          />
+                        </button>
                       </div>
-                    </div>
-                    {isActive && (
-                      <Check
-                        className="mt-0.5 size-3.5 shrink-0 text-solar-red"
-                        aria-hidden="true"
-                      />
                     )}
-                  </button>
+                  </div>
                 );
               })}
             </div>
@@ -206,26 +221,6 @@ export function SuiteSwitcher({
                 <span>Import Excel (.xlsx)...</span>
               </span>
             </button>
-
-            {currentId && onOpenEditSuite && (
-              <button
-                type="button"
-                role="menuitem"
-                onClick={() => {
-                  setOpen(false);
-                  onOpenEditSuite(currentId);
-                }}
-                className="dropdown-item w-full text-xs"
-              >
-                <span className="inline-flex items-center gap-2">
-                  <Settings2
-                    className="size-3.5 shrink-0 text-bea-text-secondary"
-                    aria-hidden="true"
-                  />
-                  <span>Test Set Settings...</span>
-                </span>
-              </button>
-            )}
           </div>
         </div>
       )}

@@ -180,7 +180,7 @@ def test_load_suite_eval_config_autodetect_and_legacy_preserve(tmp_path: Path) -
 
 @pytest.mark.asyncio
 async def test_run_eval_batch_adk_reasoning_engine_multi_turn_mock(tmp_path: Path) -> None:
-    """Verify full ADK lifecycle: create_session -> multi-turn async_stream_query -> delete_session."""
+    """Verify full ADK lifecycle: create_session -> multi-turn async_stream_query -> get_session -> delete_session."""
     calls: list[dict[str, Any]] = []
     lock = threading.Lock()
 
@@ -201,6 +201,14 @@ async def test_run_eval_batch_adk_reasoning_engine_multi_turn_mock(tmp_path: Pat
                 if method == "create_session":
                     resp = {"output": {"id": "sess-xyz-999"}}
                     data = json.dumps(resp).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                    return
+                if method == "get_session":
+                    data = json.dumps({"output": {"id": "sess-xyz-999", "state": {}}}).encode("utf-8")
                     self.send_response(200)
                     self.send_header("Content-Type", "application/json")
                     self.send_header("Content-Length", str(len(data)))
@@ -317,6 +325,7 @@ async def test_run_eval_batch_adk_reasoning_engine_multi_turn_mock(tmp_path: Pat
         "create_session",
         "async_stream_query",
         "async_stream_query",
+        "get_session",
         "delete_session",
     ]
     assert all(c["auth"] == "Bearer test-token-123" for c in calls)

@@ -63,6 +63,7 @@ export interface ProjectSummary {
   exists: boolean;
   environments: Partial<Record<EnvName, string>>;
   configured_envs: EnvName[];
+  env_endpoints?: Partial<Record<EnvName, Record<string, unknown>>>;
   env_git: Partial<Record<EnvName, EnvGitSummary>>;
   env_eval: Partial<Record<EnvName, EnvEvalBrief>>;
   branch: string | null;

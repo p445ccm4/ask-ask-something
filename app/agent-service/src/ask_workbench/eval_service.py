@@ -21,6 +21,7 @@ from .ask_workbench_db import (
     aggregate_case_iterations,
     compute_run_summary_from_rows,
     infer_mime_type,
+    merge_env_endpoint_into_config,
     merge_expected_fields,
     normalize_attachments,
     normalize_eval_review,
@@ -408,6 +409,16 @@ class EvalService:
                 )
 
         suite_name = str(cfg.get("agent_name") or "").strip() or f"{proj.name} ({target_env.upper()}) Eval"
+        if str(cfg.get("endpoint") or "").strip():
+            try:
+                self._db.set_env_endpoint_config(
+                    proj.id,
+                    target_env,
+                    cfg,
+                    only_if_empty=True,
+                )
+            except KeyError:
+                pass
         suite = self._db.upsert_suite(
             proj.id,
             target_env,
@@ -417,7 +428,6 @@ class EvalService:
             config=cfg,
             rubric_md=rubric_md,
             excel_mapping=excel_mapping,
-            is_default=True,
         )
         cases_cnt = self._db.upsert_cases(suite["id"], questions, replace_all=False)
         res_cnt = 0
@@ -438,6 +448,16 @@ class EvalService:
         existing = self._db.list_suites(proj.id, env, limit=1, offset=0)
         if existing["total"] == 0:
             self.import_legacy_from_repo(proj, env, only_if_empty=True)
+
+    def _effective_suite_config(
+        self,
+        proj_id: str,
+        env: EnvName,
+        suite: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        env_ep_cfg = self._db.get_env_endpoint_config(proj_id, env)
+        suite_cfg = suite.get("config") if isinstance(suite, dict) else {}
+        return merge_env_endpoint_into_config(env_ep_cfg, suite_cfg)
 
     # ------------------------------------------------------------------
     # Suites & Cases CRUD / Queries
@@ -494,20 +514,6 @@ class EvalService:
     ) -> dict[str, Any]:
         proj = _as_project(project_or_ws)
         target_env = self._resolve_env(proj, env)
-        resolved_cfg = config
-        resolved_rubric = rubric_md
-        if not suite_id:
-            fallback_suite = self._db.get_default_or_first_suite(proj.id, target_env)
-            if fallback_suite:
-                fb_cfg = fallback_suite.get("config") or {}
-                if resolved_cfg is None:
-                    resolved_cfg = dict(fb_cfg)
-                elif not str(resolved_cfg.get("endpoint") or "").strip() and fb_cfg:
-                    merged_cfg = dict(fb_cfg)
-                    merged_cfg.update({k: v for k, v in resolved_cfg.items() if v not in (None, "")})
-                    resolved_cfg = merged_cfg
-                if (resolved_rubric is None or not resolved_rubric.strip()) and fallback_suite.get("rubric_md"):
-                    resolved_rubric = fallback_suite.get("rubric_md")
         return self._db.upsert_suite(
             proj.id,
             target_env,
@@ -515,8 +521,8 @@ class EvalService:
             suite_id=suite_id,
             slug=slug,
             description=description,
-            config=resolved_cfg,
-            rubric_md=resolved_rubric,
+            config=config,
+            rubric_md=rubric_md,
             excel_mapping=excel_mapping,
             is_default=is_default,
         )
@@ -559,6 +565,7 @@ class EvalService:
         suites_page = self._db.list_suites(proj.id, target_env, limit=50, offset=0)
 
         if not suite:
+            env_ep_cfg = self._db.get_env_endpoint_config(proj.id, target_env)
             return {
                 "project_id": proj.id,
                 "project_name": proj.name,
@@ -571,11 +578,11 @@ class EvalService:
                 "active_suite": None,
                 "selected_job_id": None,
                 "active_jobs": [],
-                "has_config": False,
+                "has_config": bool(str(env_ep_cfg.get("endpoint") or "").strip()),
                 "has_questions": False,
                 "has_results": False,
                 "has_template_xlsx": False,
-                "config": None,
+                "config": env_ep_cfg or None,
                 "rubric_preview": "",
                 "questions_count": 0,
                 "summary": EvalSummaryStats().model_dump(),
@@ -601,7 +608,7 @@ class EvalService:
             job_id=selected_job,
         )
         runs = self._db.list_runs(suite["id"], limit=50)
-        cfg = suite.get("config") or {}
+        cfg = self._effective_suite_config(proj.id, target_env, suite)
         has_template = (self._templates_dir / f"{suite['id']}.xlsx").is_file()
         active_jobs = self._active_jobs_for_suite(suite["id"])
 
@@ -629,7 +636,7 @@ class EvalService:
             },
             "selected_job_id": selected_job,
             "active_jobs": [j.to_meta() for j in active_jobs],
-            "has_config": bool(cfg.get("endpoint")),
+            "has_config": bool(str(cfg.get("endpoint") or "").strip()),
             "has_questions": (summary_raw["total_cases"] > 0) or (int(summary_raw.get("archived_cases") or 0) > 0),
             "has_results": summary_raw["evaluated_cases"] > 0,
             "has_template_xlsx": has_template,
@@ -1072,7 +1079,12 @@ class EvalService:
         suite = await asyncio.to_thread(
             self._load_playground_suite, project_or_ws, suite_id, req.env
         )
-        cfg = suite.get("config") or {}
+        cfg = await asyncio.to_thread(
+            self._effective_suite_config,
+            suite["project_id"],
+            suite["env"],
+            suite,
+        )
         if cfg.get("endpoint"):
             runner_cfg, _ = eval_runner.load_suite_eval_config(
                 self._db, suite_id=suite["id"]
@@ -1093,9 +1105,16 @@ class EvalService:
         suite = await asyncio.to_thread(
             self._load_playground_suite, project_or_ws, suite_id, req.env
         )
-        cfg = suite.get("config") or {}
+        cfg = await asyncio.to_thread(
+            self._effective_suite_config,
+            suite["project_id"],
+            suite["env"],
+            suite,
+        )
         judge_cfg = cfg.get("judge") or {}
-        agent_name = str(cfg.get("agent_name") or suite.get("name") or "AI Agent")
+        agent_name = str(
+            cfg.get("display_name") or cfg.get("agent_name") or suite.get("name") or "AI Agent"
+        )
         domain_rubric = str(suite.get("rubric_md") or "")
         return await eval_runner.judge_conversation_turns(
             turns=req.turns,
@@ -1211,7 +1230,7 @@ class EvalService:
                 git_sha = _read_git_sha(repo_cwd)
             except Exception:
                 git_sha = ""
-            suite_cfg = suite.get("config") or {}
+            suite_cfg = self._effective_suite_config(proj.id, suite["env"], suite)
             created_run_meta = self._db.create_run(
                 job_id=created_job_id,
                 project_id=proj.id,
@@ -1404,25 +1423,14 @@ class EvalService:
             content, mapping
         )
 
-        # For new suites without explicit config/rubric, inherit endpoint config/rubric from existing default suite
-        inherited_cfg = config
-        inherited_rubric = rubric_md
-        if inherited_cfg is None or inherited_rubric is None:
-            fallback_suite = self._db.get_default_or_first_suite(proj.id, target_env)
-            if fallback_suite and not suite_id:
-                if inherited_cfg is None:
-                    inherited_cfg = fallback_suite.get("config") or {}
-                if inherited_rubric is None:
-                    inherited_rubric = fallback_suite.get("rubric_md") or ""
-
         display_name = (suite_name or "").strip() or Path(safe_name).stem
         suite = self._db.upsert_suite(
             proj.id,
             target_env,
             display_name,
             suite_id=suite_id,
-            config=inherited_cfg,
-            rubric_md=inherited_rubric,
+            config=config,
+            rubric_md=rubric_md,
             excel_mapping=resolved_cfg,
             source_xlsx_name=safe_name,
         )
@@ -1534,10 +1542,11 @@ class EvalService:
             raise FileNotFoundError(
                 f"No eval suite found in {target_env.upper()} environment of project '{proj.name}'."
             )
-        cfg = suite.get("config") or {}
+        cfg = self._effective_suite_config(proj.id, target_env, suite)
         if not str(cfg.get("endpoint") or "").strip():
             raise ValueError(
-                f"Eval suite '{suite['name']}' is missing an endpoint URL. Configure Endpoint in Suite Settings."
+                f"Environment '{target_env.upper()}' of project '{proj.name}' is missing an endpoint URL. "
+                "Configure Endpoint in Project Settings -> Environments."
             )
         summary = self._db.get_suite_summary(suite["id"])
         if summary["total_cases"] <= 0:

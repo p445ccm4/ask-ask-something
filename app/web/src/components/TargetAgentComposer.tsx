@@ -639,8 +639,9 @@ export function TargetAgentComposer({
           <div className="alert alert-warning py-2 text-xs">
             <AlertTriangle className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
             <span>
-              No target agent endpoint is configured for this suite yet. Add an
-              endpoint in Suite Settings before chatting with the target agent.
+              No target agent endpoint is configured for this environment yet. Add
+              an endpoint in Project Settings &rarr; Environments before chatting
+              with the target agent.
             </span>
           </div>
         )}

@@ -3,7 +3,6 @@
 import React, { useEffect, useMemo, useState } from "react";
 import {
   AlertTriangle,
-  Bot,
   Check,
   Loader2,
   Scale,
@@ -14,17 +13,25 @@ import {
 } from "lucide-react";
 import { DEFAULT_MODEL_OPTIONS } from "@ag-workbench/constants";
 import type { ModelOption } from "@ag-workbench/types";
-import { AgentEndpointField } from "@/components/AgentEndpointField";
 import { apiUrl } from "@/lib/basePath";
-import { extractOverrideModesFromConfig } from "@/lib/endpointTarget";
 import {
   DEFAULT_JUDGE_MODEL_ID,
   resolveJudgeModelOptions,
 } from "@/lib/judgeModels";
-import { resolveEndpointTargetIfNeeded } from "@/lib/projectConfigClient";
 import type { EnvName, EvalSuiteFull } from "@/lib/types";
 
-export type SuiteModalTab = "general" | "agent" | "judge";
+export type SuiteModalTab = "general" | "judge";
+
+const LEGACY_REMOVED_CONFIG_KEYS = [
+  "endpoint",
+  "source_target",
+  "display_name",
+  "auth",
+  "request",
+  "response",
+  "capture_session_state",
+  "download_artifacts",
+] as const;
 
 interface SuiteModalProps {
   open: boolean;
@@ -32,8 +39,6 @@ interface SuiteModalProps {
   projectId: string;
   env: EnvName;
   suiteId?: string | null;
-  defaultSuiteId?: string | null;
-  defaultConfig?: Record<string, unknown> | null;
   availableModels?: ModelOption[];
   onClose: () => void;
   onSaved: (suiteId: string) => void;
@@ -46,8 +51,6 @@ export function SuiteModal({
   projectId,
   env,
   suiteId,
-  defaultSuiteId,
-  defaultConfig,
   availableModels = DEFAULT_MODEL_OPTIONS,
   onClose,
   onSaved,
@@ -57,27 +60,14 @@ export function SuiteModal({
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
-  const [inheritedFromDefaults, setInheritedFromDefaults] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const [name, setName] = useState("");
   const [description, setDescription] = useState("");
-  const [endpoint, setEndpoint] = useState("");
-  const [resolvedEndpoint, setResolvedEndpoint] = useState("");
-  const [authOverride, setAuthOverride] = useState("auto");
-  const [requestOverride, setRequestOverride] = useState("auto");
-  const [responseOverride, setResponseOverride] = useState("auto");
-  const [sourceTarget, setSourceTarget] = useState("");
-  const [displayName, setDisplayName] = useState("");
   const [judgeModel, setJudgeModel] = useState(DEFAULT_JUDGE_MODEL_ID);
   const [judgeProjectId, setJudgeProjectId] = useState("");
   const [judgeLocation, setJudgeLocation] = useState("global");
-  const [captureSessionState, setCaptureSessionState] = useState<
-    "auto" | "true" | "false"
-  >("auto");
-  const [downloadArtifacts, setDownloadArtifacts] = useState(true);
   const [rubricMd, setRubricMd] = useState("");
-  const [isDefault, setIsDefault] = useState(false);
   const [extraConfig, setExtraConfig] = useState<Record<string, unknown>>({});
 
   const judgeModelOptions = useMemo(
@@ -90,29 +80,12 @@ export function SuiteModal({
     setActiveTab("general");
     setError(null);
     setConfirmDelete(false);
-    setInheritedFromDefaults(false);
 
-    const applyConfigFields = (cfg: Record<string, unknown>) => {
-      const overrides = extractOverrideModesFromConfig(cfg);
+    const applyJudgeConfig = (cfg: Record<string, unknown>) => {
       const judgeCfg = (cfg.judge || {}) as Record<string, unknown>;
-      setEndpoint(String(cfg.endpoint || ""));
-      setResolvedEndpoint("");
-      setAuthOverride(overrides.authOverride);
-      setRequestOverride(overrides.requestOverride);
-      setResponseOverride(overrides.responseOverride);
-      setSourceTarget(String(cfg.source_target || ""));
-      setDisplayName(String(cfg.display_name || ""));
       setJudgeModel(String(judgeCfg.model || DEFAULT_JUDGE_MODEL_ID));
       setJudgeProjectId(String(judgeCfg.project_id || ""));
       setJudgeLocation(String(judgeCfg.location || "global"));
-      setCaptureSessionState(
-        cfg.capture_session_state === true
-          ? "true"
-          : cfg.capture_session_state === false
-          ? "false"
-          : "auto"
-      );
-      setDownloadArtifacts(cfg.download_artifacts !== false);
       setExtraConfig(cfg);
     };
 
@@ -136,9 +109,8 @@ export function SuiteModal({
           const cfg = (s.config || {}) as Record<string, unknown>;
           setName(s.name || "");
           setDescription(s.description || "");
-          applyConfigFields(cfg);
+          applyJudgeConfig(cfg);
           setRubricMd(s.rubric_md || "");
-          setIsDefault(Boolean(s.is_default));
         })
         .catch((err) => {
           if (active) setError(err instanceof Error ? err.message : String(err));
@@ -153,50 +125,10 @@ export function SuiteModal({
 
     setName("");
     setDescription("");
-    setIsDefault(false);
     setRubricMd("");
-    if (defaultConfig && Object.keys(defaultConfig).length > 0) {
-      applyConfigFields(defaultConfig);
-      setInheritedFromDefaults(true);
-    } else {
-      applyConfigFields({});
-    }
-
-    if (defaultSuiteId && projectId) {
-      let active = true;
-      setLoading(true);
-      fetch(
-        apiUrl(
-          `/api/projects/${encodeURIComponent(projectId)}/eval/suites/${encodeURIComponent(
-            defaultSuiteId
-          )}`
-        )
-      )
-        .then(async (res) => {
-          const data = await res.json();
-          if (!res.ok) return null;
-          return data.suite as EvalSuiteFull;
-        })
-        .then((s) => {
-          if (!active || !s) return;
-          const cfg = (s.config || {}) as Record<string, unknown>;
-          if (Object.keys(cfg).length > 0 || s.rubric_md) {
-            applyConfigFields(cfg);
-            setRubricMd(s.rubric_md || "");
-            setInheritedFromDefaults(true);
-          }
-        })
-        .catch(() => {})
-        .finally(() => {
-          if (active) setLoading(false);
-        });
-      return () => {
-        active = false;
-      };
-    }
-
+    applyJudgeConfig({});
     setLoading(false);
-  }, [open, mode, suiteId, defaultSuiteId, defaultConfig, projectId]);
+  }, [open, mode, suiteId, projectId]);
 
   useEffect(() => {
     if (!open) return;
@@ -219,12 +151,6 @@ export function SuiteModal({
     setSaving(true);
     setError(null);
     try {
-      const resolved = await resolveEndpointTargetIfNeeded(
-        endpoint,
-        sourceTarget,
-        displayName,
-        resolvedEndpoint || undefined
-      );
       const nextJudge: Record<string, unknown> = {
         ...((extraConfig.judge as Record<string, unknown>) || {}),
         model: judgeModel.trim() || DEFAULT_JUDGE_MODEL_ID,
@@ -236,40 +162,15 @@ export function SuiteModal({
         delete nextJudge.project_id;
       }
 
+      const cleanedExtra: Record<string, unknown> = { ...extraConfig };
+      for (const k of LEGACY_REMOVED_CONFIG_KEYS) {
+        delete cleanedExtra[k];
+      }
+
       const nextConfig: Record<string, unknown> = {
-        ...extraConfig,
-        endpoint: resolved.endpoint,
-        auth: {
-          ...((extraConfig.auth as Record<string, unknown>) || {}),
-          mode: authOverride || "auto",
-        },
-        request: {
-          ...((extraConfig.request as Record<string, unknown>) || {}),
-          format: requestOverride || "auto",
-        },
-        response: {
-          ...((extraConfig.response as Record<string, unknown>) || {}),
-          mode: responseOverride || "auto",
-        },
+        ...cleanedExtra,
         judge: nextJudge,
-        capture_session_state:
-          captureSessionState === "true"
-            ? true
-            : captureSessionState === "false"
-            ? false
-            : "auto",
-        download_artifacts: downloadArtifacts,
       };
-      if (resolved.sourceTarget) {
-        nextConfig.source_target = resolved.sourceTarget;
-      } else {
-        delete nextConfig.source_target;
-      }
-      if (resolved.displayName) {
-        nextConfig.display_name = resolved.displayName;
-      } else {
-        delete nextConfig.display_name;
-      }
 
       const isEdit = mode === "edit" && Boolean(suiteId);
       const url = isEdit
@@ -288,7 +189,6 @@ export function SuiteModal({
           description: description.trim(),
           config: nextConfig,
           rubric_md: rubricMd,
-          is_default: isDefault,
         }),
       });
       const data = await res.json();
@@ -337,11 +237,6 @@ export function SuiteModal({
       icon: <SlidersHorizontal className="size-4 shrink-0" aria-hidden="true" />,
     },
     {
-      id: "agent",
-      label: "Agent & Execution",
-      icon: <Bot className="size-4 shrink-0" aria-hidden="true" />,
-    },
-    {
       id: "judge",
       label: "Judge & Grading",
       icon: <Scale className="size-4 shrink-0" aria-hidden="true" />,
@@ -381,7 +276,7 @@ export function SuiteModal({
                 {env.toUpperCase()})
               </h3>
               <p className="text-xs text-bea-text-secondary">
-                Stored centrally in SQLite DB — zero files written to target repo.
+                Configure test set identity, AI Judge model, and grading rules.
               </p>
             </div>
           </div>
@@ -472,18 +367,12 @@ export function SuiteModal({
               <div className="min-h-0 flex-1 overflow-y-auto p-5">
                 {activeTab === "general" && (
                   <div className="space-y-5">
-                    {mode === "create" && inheritedFromDefaults && (
-                      <div className="rounded-lg border border-bea-border bg-bea-surface-subtle px-3 py-2 text-[11px] text-bea-text-secondary">
-                        Pre-filled with {env.toUpperCase()} environment defaults (agent endpoint, AI judge model, and grading rules). Customize across tabs if this test set targets a different setup.
-                      </div>
-                    )}
-
                     <section>
                       <h4 className="text-sm font-semibold text-bea-text-strong">
                         Test Set Details
                       </h4>
                       <p className="mt-0.5 text-xs text-bea-text-secondary">
-                        Identify this test set and choose whether it is the default for {env.toUpperCase()}.
+                        Identify this test set in {env.toUpperCase()}.
                       </p>
 
                       <div className="mt-3 space-y-3.5">
@@ -513,108 +402,6 @@ export function SuiteModal({
                             className="input input-sm"
                           />
                         </div>
-
-                        <label className="flex cursor-pointer items-center gap-2 pt-1 text-xs font-semibold text-bea-text-strong">
-                          <input
-                            type="checkbox"
-                            checked={isDefault}
-                            onChange={(e) => setIsDefault(e.target.checked)}
-                            className="checkbox"
-                          />
-                          <span>
-                            Set as default test set for {env.toUpperCase()}
-                          </span>
-                        </label>
-                      </div>
-                    </section>
-                  </div>
-                )}
-
-                {activeTab === "agent" && (
-                  <div className="space-y-5">
-                    <section>
-                      <AgentEndpointField
-                        label="Agent Endpoint"
-                        value={endpoint}
-                        authOverride={authOverride}
-                        requestOverride={requestOverride}
-                        responseOverride={responseOverride}
-                        sourceTarget={sourceTarget}
-                        displayName={displayName}
-                        onChangeValue={(nextValue) => {
-                          const changed =
-                            nextValue.trim() !== endpoint.trim();
-                          setEndpoint(nextValue);
-                          if (changed) {
-                            setResolvedEndpoint("");
-                            setSourceTarget("");
-                            setDisplayName("");
-                          }
-                        }}
-                        onChangeOverrides={(next) => {
-                          setAuthOverride(next.authOverride);
-                          setRequestOverride(next.requestOverride);
-                          setResponseOverride(next.responseOverride);
-                        }}
-                        onResolvedRemote={(resolved) => {
-                          setResolvedEndpoint(resolved.normalized_endpoint);
-                          setSourceTarget(
-                            resolved.raw_target &&
-                              resolved.raw_target.trim() !==
-                                resolved.normalized_endpoint.trim()
-                              ? resolved.raw_target
-                              : ""
-                          );
-                          setDisplayName(resolved.display_name || "");
-                        }}
-                      />
-                    </section>
-
-                    <section className="border-t border-bea-border pt-4">
-                      <h4 className="text-sm font-semibold text-bea-text-strong">
-                        Session &amp; Artifact Capture
-                      </h4>
-                      <p className="mt-0.5 text-xs text-bea-text-secondary">
-                        Control ADK state snapshots and output artifact inspection during runs.
-                      </p>
-
-                      <div className="mt-3 space-y-3 rounded-xl border border-bea-border bg-bea-surface-subtle p-3.5">
-                        <div>
-                          <label className="mb-1 block text-xs font-semibold text-bea-text-strong">
-                            ADK Session State Capture
-                          </label>
-                          <select
-                            value={captureSessionState}
-                            onChange={(e) =>
-                              setCaptureSessionState(
-                                e.target.value as "auto" | "true" | "false"
-                              )
-                            }
-                            className="select select-sm"
-                          >
-                            <option value="auto">
-                              Auto (capture when tools or artifacts occur)
-                            </option>
-                            <option value="true">
-                              Always capture session state
-                            </option>
-                            <option value="false">Disabled</option>
-                          </select>
-                        </div>
-
-                        <label className="flex cursor-pointer items-center gap-2 text-xs font-semibold text-bea-text-strong">
-                          <input
-                            type="checkbox"
-                            checked={downloadArtifacts}
-                            onChange={(e) =>
-                              setDownloadArtifacts(e.target.checked)
-                            }
-                            className="checkbox"
-                          />
-                          <span>
-                            Download &amp; inspect output artifacts (.pptx / .html / images)
-                          </span>
-                        </label>
                       </div>
                     </section>
                   </div>

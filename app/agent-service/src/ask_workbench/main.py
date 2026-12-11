@@ -60,6 +60,7 @@ class CreateProjectRequest(BaseModel):
     name: str
     environments: dict[str, str | None] = Field(default_factory=dict)
     active_env: EnvName | None = None
+    env_endpoints: dict[str, dict[str, Any] | None] | None = None
     # Optional convenience fields
     path: str | None = None
     uat_path: str | None = None
@@ -70,6 +71,7 @@ class UpdateProjectRequest(BaseModel):
     name: str | None = None
     environments: dict[str, str | None] | None = None
     active_env: EnvName | None = None
+    env_endpoints: dict[str, dict[str, Any] | None] | None = None
 
 
 class UpsertSuiteRequest(BaseModel):
@@ -354,6 +356,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 name=req.name,
                 environments=envs,
                 active_env=req.active_env or req.env,
+                env_endpoints=req.env_endpoints,
             )
             for env in entry.configured_envs:
                 eval_service.ensure_env_seeded(entry, env)
@@ -381,6 +384,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 name=req.name,
                 environments=req.environments,
                 active_env=req.active_env,
+                env_endpoints=req.env_endpoints,
             )
             for env in entry.configured_envs:
                 eval_service.ensure_env_seeded(entry, env)

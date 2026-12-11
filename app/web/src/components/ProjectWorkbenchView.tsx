@@ -67,6 +67,7 @@ import type {
   EvalCaseSummary,
   EvalJobSseEvent,
   EvalOverview,
+  ProjectSummary,
   WorkspaceGitInfo,
 } from "@/lib/types";
 
@@ -268,7 +269,9 @@ export function ProjectWorkbenchView({
   const [gitLoading, setGitLoading] = useState(false);
   const [gitDeployOpen, setGitDeployOpen] = useState(false);
 
-  const [configModalOpen, setConfigModalOpen] = useState(false);
+  const [editingProject, setEditingProject] = useState<ProjectSummary | null>(
+    null
+  );
   const [suiteModalState, setSuiteModalState] = useState<{
     open: boolean;
     mode: "create" | "edit";
@@ -629,8 +632,11 @@ export function ProjectWorkbenchView({
   };
 
   const handleSaveProjectConfig = async (payload: ProjectConfigSavePayload) => {
-    const savedProj = await saveProjectAndSyncSuites(payload, activeEnv);
+    const savedProj = await saveProjectAndSyncSuites(payload);
     await reloadProjects();
+    if (savedProj.id !== activeProjectIdRef.current) {
+      return;
+    }
     const nextEnv = savedProj.configured_envs.includes(activeEnv)
       ? activeEnv
       : savedProj.active_env;
@@ -662,7 +668,9 @@ export function ProjectWorkbenchView({
       writeStoredProjectId("");
     }
     await reloadProjects();
-    router.replace(getHomePickerHref());
+    if (projectId === activeProjectIdRef.current) {
+      router.replace(getHomePickerHref());
+    }
   };
 
   const attachToJobStream = useCallback(
@@ -1094,7 +1102,7 @@ export function ProjectWorkbenchView({
         hostVersion={wb.health?.host_version ?? hostVersion}
         onSelectProject={handleSelectProject}
         onSelectEnv={handleSelectEnv}
-        onOpenConfig={() => setConfigModalOpen(true)}
+        onOpenConfig={(proj) => setEditingProject(proj)}
         onOpenGitDeploy={() => {
           if (activeProject) void loadAllGitDiffs(activeProject);
           setGitDeployOpen(true);
@@ -1310,15 +1318,17 @@ export function ProjectWorkbenchView({
             </div>
           )}
 
-          {configModalOpen && (
+          {editingProject && (
             <ProjectConfigModal
-              open={configModalOpen}
+              open={Boolean(editingProject)}
               mode="edit"
-              project={activeProject}
-              activeEnv={activeEnv}
-              activeSuiteId={activeSuiteId}
-              availableModels={wb.availableModels}
-              onClose={() => setConfigModalOpen(false)}
+              project={editingProject}
+              activeEnv={
+                editingProject.id === activeProject.id
+                  ? activeEnv
+                  : editingProject.active_env || "dev"
+              }
+              onClose={() => setEditingProject(null)}
               onSaveConfig={handleSaveProjectConfig}
               onDeleteProject={handleDeleteProject}
             />
@@ -1331,12 +1341,6 @@ export function ProjectWorkbenchView({
               projectId={activeProject.id}
               env={activeEnv}
               suiteId={suiteModalState.suiteId}
-              defaultSuiteId={
-                overview?.suites.find((s) => s.is_default)?.id ||
-                overview?.active_suite?.id ||
-                null
-              }
-              defaultConfig={overview?.config || null}
               availableModels={wb.availableModels}
               onClose={() =>
                 setSuiteModalState((prev) => ({ ...prev, open: false }))

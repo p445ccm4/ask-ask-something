@@ -189,7 +189,14 @@ def test_fastapi_endpoints_projects_eval_xlsx_and_workbench(tmp_path: Path) -> N
     imp_data = imp.json()
     assert imp_data["imported_cases"] == 1
     excel_suite_id = imp_data["suite"]["id"]
-    assert imp_data["suite"]["config"]["endpoint"] == "https://example.run.app/chat"
+    assert imp_data["suite"]["config"] == {}
+    ov_imp = client.get(
+        f"/projects/{pid}/eval/overview",
+        params={"env": "dev", "suite_id": excel_suite_id},
+    )
+    assert ov_imp.status_code == 200
+    assert ov_imp.json()["has_config"] is True
+    assert ov_imp.json()["config"]["endpoint"] == "https://example.run.app/chat"
     assert not (dev_repo / "hr_eval.xlsx").exists()
 
     # Export CSV and updated XLSX

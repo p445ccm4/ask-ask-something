@@ -1,7 +1,6 @@
 "use client";
 
 import React, { useEffect } from "react";
-import type { ModelOption } from "@ag-workbench/types";
 import {
   ProjectConfigForm,
   type ProjectConfigSavePayload,
@@ -15,8 +14,6 @@ export interface ProjectConfigModalProps {
   mode?: "create" | "edit";
   project?: ProjectSummary | null;
   activeEnv: EnvName;
-  activeSuiteId?: string;
-  availableModels?: ModelOption[];
   onClose: () => void;
   onSaveConfig: (payload: ProjectConfigSavePayload) => Promise<void>;
   onDeleteProject?: (projectId: string) => Promise<void>;
@@ -27,8 +24,6 @@ export function ProjectConfigModal({
   mode = "edit",
   project,
   activeEnv,
-  activeSuiteId,
-  availableModels,
   onClose,
   onSaveConfig,
   onDeleteProject,
@@ -60,8 +55,6 @@ export function ProjectConfigModal({
         mode={mode}
         project={project}
         activeEnv={activeEnv}
-        activeSuiteId={activeSuiteId}
-        availableModels={availableModels}
         onClose={onClose}
         onSaveConfig={onSaveConfig}
         onDeleteProject={onDeleteProject}

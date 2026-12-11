@@ -218,26 +218,27 @@ def test_compare_runs_subset_classification_and_run_statuses(tmp_path: Path) -> 
     assert [x["case_id"] for x in cmp_res["only_in_target"]] == ["C_ONLY_TARGET"]
 
 
-def test_create_suite_inherits_env_defaults(tmp_path: Path) -> None:
-    _db, svc, proj = _make_service(tmp_path)
+def test_create_suite_does_not_inherit_other_suite_config(tmp_path: Path) -> None:
+    db, svc, proj = _make_service(tmp_path)
+    db.set_env_endpoint_config(proj.id, "dev", {"endpoint": "http://localhost:8000/chat"})
     first = svc.create_or_update_suite(
         proj,
         "dev",
         name="Primary Suite",
-        config={"endpoint": "http://localhost:8000/chat", "judge": {"model": "gemini-2.5-pro"}},
+        config={"judge": {"model": "gemini-2.5-pro"}},
         rubric_md="Always cite policy.",
-        is_default=True,
     )
     second = svc.create_or_update_suite(
         proj,
         "dev",
         name="Secondary Smoke Suite",
-        config={"endpoint": ""},
+        config={},
     )
     assert second["id"] != first["id"]
-    assert second["config"]["endpoint"] == "http://localhost:8000/chat"
-    assert second["config"]["judge"]["model"] == "gemini-2.5-pro"
-    assert second["rubric_md"] == "Always cite policy."
+    assert second["config"].get("judge") is None
+    assert second["rubric_md"] == ""
+    overview = svc.get_overview(proj, "dev", suite_id=second["id"])
+    assert overview["config"]["endpoint"] == "http://localhost:8000/chat"
 
 
 def test_editing_turn_prompt_invalidates_latest_results_and_preserves_snapshots(

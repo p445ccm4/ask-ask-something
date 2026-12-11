@@ -39,6 +39,7 @@ class ProjectEntry(BaseModel):
     name: str
     active_env: EnvName = "dev"
     environments: dict[str, str] = Field(default_factory=dict)
+    env_endpoints: dict[str, dict[str, Any]] = Field(default_factory=dict)
 
     @property
     def path(self) -> str:
@@ -110,6 +111,7 @@ class ProjectSummary(BaseModel):
     path: str
     exists: bool = True
     environments: dict[str, str] = Field(default_factory=dict)
+    env_endpoints: dict[str, dict[str, Any]] = Field(default_factory=dict)
     configured_envs: list[EnvName] = Field(default_factory=list)
     env_git: dict[str, EnvGitSummary] = Field(default_factory=dict)
     env_eval: dict[str, EnvEvalBrief] = Field(default_factory=dict)
@@ -340,6 +342,7 @@ class ProjectRegistry:
             name=row["name"],
             active_env=row["active_env"],
             environments=row["environments"],
+            env_endpoints=row.get("env_endpoints") or {},
         )
 
     def _validate_env_paths(
@@ -377,6 +380,7 @@ class ProjectRegistry:
         *,
         active_env: str | None = None,
         project_id: str | None = None,
+        env_endpoints: dict[str, dict[str, Any] | None] | None = None,
     ) -> ProjectEntry:
         clean_envs = self._validate_env_paths(environments)
         if not clean_envs:
@@ -387,6 +391,8 @@ class ProjectRegistry:
         # If an existing project has the exact same set of configured paths, return/merge cleanly
         for existing in self.list_entries():
             if existing.environments == clean_envs:
+                if env_endpoints is not None:
+                    return self.update_project(existing.id, env_endpoints=env_endpoints)
                 return existing
 
         chosen_active = active_env if active_env in clean_envs else None
@@ -395,11 +401,19 @@ class ProjectRegistry:
                 e for e in VALID_ENVS if e in clean_envs
             )
         fallback_name = name.strip() or Path(clean_envs[chosen_active]).name
+        clean_endpoints: dict[str, dict[str, Any]] | None = None
+        if env_endpoints is not None:
+            clean_endpoints = {
+                env: dict(env_endpoints[env] or {})
+                for env in clean_envs
+                if env in env_endpoints and isinstance(env_endpoints[env], dict)
+            }
         created = self._db.create_project(
             name=fallback_name,
             environments=clean_envs,
             project_id=project_id,
             active_env=chosen_active,
+            env_endpoints=clean_endpoints,
         )
         return self._row_to_entry(created)
 
@@ -410,6 +424,7 @@ class ProjectRegistry:
         name: str | None = None,
         environments: dict[str, str | None] | None = None,
         active_env: str | None = None,
+        env_endpoints: dict[str, dict[str, Any] | None] | None = None,
     ) -> ProjectEntry:
         validated_envs: dict[str, str | None] | None = None
         if environments is not None:
@@ -431,6 +446,7 @@ class ProjectRegistry:
             name=name,
             environments=validated_envs,
             active_env=active_env,
+            env_endpoints=env_endpoints,
         )
         return self._row_to_entry(updated)
 
@@ -458,6 +474,8 @@ class ProjectRegistry:
                 remote_url=git_info.remote_url,
             )
 
+            ep_cfg = entry.env_endpoints.get(env) or {}
+            env_ep_url = str(ep_cfg.get("endpoint") or "").strip() or None
             suites_page = self._db.list_suites(entry.id, env, limit=1, offset=0)
             suite_count = int(suites_page["total"])
             if suites_page["suites"]:
@@ -466,7 +484,7 @@ class ProjectRegistry:
                     suite_count=suite_count,
                     default_suite_id=top["id"],
                     default_suite_name=top["name"],
-                    endpoint=top.get("endpoint") or None,
+                    endpoint=env_ep_url or top.get("endpoint") or None,
                     total_cases=top["total_cases"],
                     evaluated_cases=top["evaluated_cases"],
                     pass_count=top["pass_count"],
@@ -475,7 +493,10 @@ class ProjectRegistry:
                     score_pct=top["score_pct"],
                 )
             else:
-                env_eval[env] = EnvEvalBrief(suite_count=0)
+                env_eval[env] = EnvEvalBrief(
+                    suite_count=0,
+                    endpoint=env_ep_url,
+                )
 
         active_git = env_git.get(entry.active_env)
         active_path = entry.path
@@ -486,6 +507,7 @@ class ProjectRegistry:
             path=active_path,
             exists=bool(active_git.exists) if active_git else Path(active_path).is_dir(),
             environments=dict(entry.environments),
+            env_endpoints=dict(entry.env_endpoints),
             configured_envs=entry.configured_envs,
             env_git=env_git,
             env_eval=env_eval,
