@@ -7,8 +7,10 @@ import {
   GitCommitHorizontal,
   History,
   Pin,
+  Scale,
   X,
 } from "lucide-react";
+import { EvalMarkdown } from "@/components/EvalMarkdown";
 import { apiUrl } from "@/lib/basePath";
 import { formatRelativeTime, formatRunDateTime } from "@/lib/evalFormat";
 import type {
@@ -168,7 +170,14 @@ export function CaseEvalHistoryModal({
                     <th>Run</th>
                     <th>Date &amp; Time</th>
                     <th>Status &amp; Score</th>
-                    <th>AI Review</th>
+                    <th aria-label="AI Review">
+                      <span
+                        title="AI Review"
+                        className="inline-flex items-center"
+                      >
+                        <Scale className="size-3.5 shrink-0" aria-hidden="true" />
+                      </span>
+                    </th>
                     <th aria-label="Open snapshot" className="w-10" />
                   </tr>
                 </thead>
@@ -180,11 +189,17 @@ export function CaseEvalHistoryModal({
                       <tr
                         key={row.job_id}
                         tabIndex={0}
-                        onClick={() => {
+                        onClick={(e) => {
+                          if ((e.target as HTMLElement).closest("a, button")) {
+                            return;
+                          }
                           onSelectSnapshot(row.job_id);
                           onClose();
                         }}
                         onKeyDown={(e) => {
+                          if ((e.target as HTMLElement).closest("a, button")) {
+                            return;
+                          }
                           if (e.key === "Enter" || e.key === " ") {
                             e.preventDefault();
                             onSelectSnapshot(row.job_id);
@@ -244,9 +259,17 @@ export function CaseEvalHistoryModal({
                         </td>
 
                         <td className="max-w-xs text-xs text-bea-text-secondary">
-                          <div className="line-clamp-2">
-                            {row.notes || "—"}
-                          </div>
+                          {row.notes ? (
+                            <EvalMarkdown
+                              content={row.notes}
+                              caseNotes
+                              compact
+                              clamped
+                              className="text-xs text-bea-text-secondary"
+                            />
+                          ) : (
+                            "—"
+                          )}
                         </td>
 
                         <td className="text-right">

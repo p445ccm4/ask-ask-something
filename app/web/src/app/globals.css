@@ -742,3 +742,120 @@
   }
 }
 
+/* Standard BEA Markdown Container + Compact Eval Variant */
+.prose-bea {
+  font-size: 0.9375rem;
+  line-height: 1.65;
+  color: var(--bea-text-primary);
+}
+.prose-bea > * + * {
+  margin-top: 0.75rem;
+}
+.prose-bea h1,
+.prose-bea h2,
+.prose-bea h3 {
+  color: var(--bea-text-strong);
+  font-weight: 700;
+  margin-top: 1.25rem;
+}
+.prose-bea h1 { font-size: 1.375rem; }
+.prose-bea h2 {
+  font-size: 1.125rem;
+  border-bottom: 1px solid var(--bea-border-light);
+  padding-bottom: 0.25rem;
+}
+.prose-bea h3 { font-size: 1rem; }
+.prose-bea ul { list-style: disc; padding-left: 1.375rem; }
+.prose-bea ol { list-style: decimal; padding-left: 1.375rem; }
+.prose-bea a {
+  color: var(--bea-hyperlink-blue);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.eval-markdown-compact {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.eval-markdown-compact > div {
+  font-size: inherit;
+  line-height: 1.5;
+  color: inherit;
+}
+.eval-markdown-compact > div > * + * {
+  margin-top: 0.375rem;
+}
+.eval-markdown-compact h1,
+.eval-markdown-compact h2,
+.eval-markdown-compact h3 {
+  margin-top: 0.5rem;
+  margin-bottom: 0.25rem;
+  font-size: 1em;
+  font-weight: 700;
+  line-height: 1.35;
+  color: var(--bea-text-strong);
+}
+.eval-markdown-compact h1:first-child,
+.eval-markdown-compact h2:first-child,
+.eval-markdown-compact h3:first-child {
+  margin-top: 0;
+}
+.eval-markdown-compact p {
+  line-height: 1.5;
+}
+.eval-markdown-compact ul,
+.eval-markdown-compact ol {
+  padding-left: 1.125rem;
+}
+.eval-markdown-compact ul > li + li,
+.eval-markdown-compact ol > li + li {
+  margin-top: 0.125rem;
+}
+.eval-markdown-compact li {
+  line-height: 1.45;
+}
+.eval-markdown-compact code {
+  font-size: 0.9em;
+  padding: 0.0625rem 0.25rem;
+  overflow-wrap: anywhere;
+}
+.eval-markdown-compact pre {
+  margin-top: 0.375rem;
+  margin-bottom: 0.375rem;
+  font-size: 0.7rem;
+}
+.eval-markdown-compact pre code {
+  padding: 0;
+  font-size: inherit;
+}
+.eval-markdown-compact blockquote {
+  margin-top: 0.375rem;
+  margin-bottom: 0.375rem;
+  padding: 0.25rem 0.5rem;
+}
+.eval-markdown-compact table {
+  font-size: 0.7rem;
+}
+.eval-markdown-compact th,
+.eval-markdown-compact td {
+  padding: 0.25rem 0.5rem;
+}
+.eval-markdown-compact a {
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+.eval-markdown-compact hr {
+  margin-top: 0.5rem;
+  margin-bottom: 0.5rem;
+}
+
+.eval-markdown-clamped {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+}
+.eval-markdown-clamped > div > * + * {
+  margin-top: 0.125rem;
+}
+

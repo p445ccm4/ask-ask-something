@@ -349,3 +349,46 @@ export function prepareEvalMarkdown(markdown: string): string {
   flushPlain();
   return chunks.join("\n");
 }
+
+const AGGREGATED_CASE_NOTES_RE =
+  /^(Passed\s+\d+\/\d+\s+turns\.)\s+(Turn\s+\d+:[\s\S]*)$/;
+const TURN_NOTE_SPLIT_RE = /\s*\|\s*(?=Turn\s+\d+:)/;
+const TURN_NOTE_PREFIX_RE = /^(Turn\s+\d+:)\s*([\s\S]*)$/;
+
+function formatTurnNoteListItem(segment: string): string {
+  const m = segment.trim().match(TURN_NOTE_PREFIX_RE);
+  if (!m) return `- ${segment.trim()}`;
+  const body = m[2].trim();
+  return body ? `- **${m[1]}** ${body}` : `- **${m[1]}**`;
+}
+
+/**
+ * Formats aggregated case-level AI Review notes (`Passed X/Y turns. Turn 1: ... | Turn 2: ...`)
+ * into structured Markdown before applying `prepareEvalMarkdown` URL/math normalization.
+ */
+export function prepareCaseReviewMarkdown(notes: string): string {
+  if (!notes) return notes;
+
+  const trimmed = notes.trim();
+  const aggMatch = trimmed.match(AGGREGATED_CASE_NOTES_RE);
+  if (aggMatch) {
+    const summary = aggMatch[1];
+    const items = aggMatch[2]
+      .split(TURN_NOTE_SPLIT_RE)
+      .map((part) => part.trim())
+      .filter(Boolean)
+      .map(formatTurnNoteListItem);
+    return prepareEvalMarkdown(`${summary}\n\n${items.join("\n")}`);
+  }
+
+  if (TURN_NOTE_SPLIT_RE.test(trimmed)) {
+    const items = trimmed
+      .split(TURN_NOTE_SPLIT_RE)
+      .map((part) => part.trim())
+      .filter(Boolean)
+      .map(formatTurnNoteListItem);
+    return prepareEvalMarkdown(items.join("\n"));
+  }
+
+  return prepareEvalMarkdown(notes);
+}

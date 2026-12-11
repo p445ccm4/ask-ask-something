@@ -10,12 +10,14 @@ import {
   GitCommitHorizontal,
   Loader2,
   RotateCcw,
+  Scale,
   Search,
   Sparkles,
   User,
   Wrench,
   X,
 } from "lucide-react";
+import { EvalMarkdown } from "@/components/EvalMarkdown";
 import { apiUrl } from "@/lib/basePath";
 import { formatRunDateTime } from "@/lib/evalFormat";
 import { getTurnExpectation } from "@/lib/evalTranscriptAdapter";
@@ -221,11 +223,19 @@ function AgentChatResponseBubble({
 
       {/* AI Review inside bubble footer */}
       {notes && (
-        <div className="mt-auto rounded-lg border border-dotted border-bea-border-strong/70 bg-bea-surface-subtle/80 p-2.5 text-[11px] leading-relaxed text-bea-text-primary">
-          <div className="mb-0.5 text-[10px] font-bold tracking-wide text-bea-text-secondary uppercase">
-            AI Review
-          </div>
-          <div>{notes}</div>
+        <div className="mt-auto flex items-start gap-2 rounded-lg border border-dotted border-bea-border-strong/70 bg-bea-surface-subtle/80 p-2.5 text-[11px] leading-relaxed text-bea-text-primary">
+          <span
+            title="AI Review"
+            aria-label="AI Review"
+            className="mt-0.5 inline-flex shrink-0 items-center text-bea-text-secondary"
+          >
+            <Scale className="size-3.5 shrink-0" aria-hidden="true" />
+          </span>
+          <EvalMarkdown
+            content={notes}
+            compact
+            className="min-w-0 flex-1 text-[11px] text-bea-text-primary"
+          />
         </div>
       )}
     </div>
@@ -1103,20 +1113,44 @@ export function CompareRunsPanel({
                       selectedEntry.diff.target_notes) && (
                       <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
                         <div className="rounded-lg border border-dotted border-bea-border-strong bg-bea-surface-subtle p-2.5 text-xs">
-                          <div className="mb-1 text-[10px] font-bold tracking-wide text-bea-text-secondary uppercase">
-                            Before · AI Review
+                          <div
+                            title="Before · AI Review"
+                            aria-label="Before · AI Review"
+                            className="mb-1 inline-flex items-center gap-1.5 text-[10px] font-bold tracking-wide text-bea-text-secondary uppercase"
+                          >
+                            <Scale className="size-3.5 shrink-0" aria-hidden="true" />
+                            <span>Before</span>
                           </div>
-                          <div className="text-bea-text-primary">
-                            {selectedEntry.diff.base_notes || "—"}
-                          </div>
+                          {selectedEntry.diff.base_notes ? (
+                            <EvalMarkdown
+                              content={selectedEntry.diff.base_notes}
+                              caseNotes
+                              compact
+                              className="text-xs text-bea-text-primary"
+                            />
+                          ) : (
+                            <div className="text-bea-text-primary">—</div>
+                          )}
                         </div>
                         <div className="rounded-lg border border-dotted border-bea-border-strong bg-bea-surface-subtle p-2.5 text-xs">
-                          <div className="mb-1 text-[10px] font-bold tracking-wide text-bea-text-secondary uppercase">
-                            After · AI Review
+                          <div
+                            title="After · AI Review"
+                            aria-label="After · AI Review"
+                            className="mb-1 inline-flex items-center gap-1.5 text-[10px] font-bold tracking-wide text-bea-text-secondary uppercase"
+                          >
+                            <Scale className="size-3.5 shrink-0" aria-hidden="true" />
+                            <span>After</span>
                           </div>
-                          <div className="text-bea-text-primary">
-                            {selectedEntry.diff.target_notes || "—"}
-                          </div>
+                          {selectedEntry.diff.target_notes ? (
+                            <EvalMarkdown
+                              content={selectedEntry.diff.target_notes}
+                              caseNotes
+                              compact
+                              className="text-xs text-bea-text-primary"
+                            />
+                          ) : (
+                            <div className="text-bea-text-primary">—</div>
+                          )}
                         </div>
                       </div>
                     )}
@@ -1172,13 +1206,15 @@ export function CompareRunsPanel({
                                 </div>
 
                                 {expectation && (
-                                  <div className="w-full max-w-[min(90%,42rem)] rounded-lg border border-dotted border-bea-border-strong bg-bea-surface-subtle/90 px-3 py-1.5 text-[11px] leading-relaxed text-bea-text-secondary">
-                                    <span className="font-bold text-bea-text-strong uppercase">
-                                      Expected:{" "}
+                                  <div className="flex w-full max-w-[min(90%,42rem)] items-start gap-2 rounded-lg border border-dotted border-bea-border-strong bg-bea-surface-subtle/90 px-3 py-1.5 text-[11px] leading-relaxed text-bea-text-secondary">
+                                    <span className="mt-0.5 shrink-0 font-bold text-bea-text-strong uppercase">
+                                      Expected:
                                     </span>
-                                    <span className="whitespace-pre-wrap text-bea-text-primary">
-                                      {expectation}
-                                    </span>
+                                    <EvalMarkdown
+                                      content={expectation}
+                                      compact
+                                      className="min-w-0 flex-1 text-[11px] text-bea-text-primary"
+                                    />
                                   </div>
                                 )}
                               </div>

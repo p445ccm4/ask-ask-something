@@ -13,6 +13,7 @@ import {
   X,
   XCircle,
 } from "lucide-react";
+import { EvalMarkdown } from "@/components/EvalMarkdown";
 import { formatScoreUnit } from "@/lib/caseScoreDisplay";
 import { resolveExpectationEditTransition } from "@/lib/expectationEditState";
 import type { EvalReview } from "@/lib/types";
@@ -263,33 +264,50 @@ export const ExpectationCommentCard = React.memo(function ExpectationCommentCard
             )}
           </div>
         ) : editable && onChangeExpectation ? (
-          <button
-            type="button"
-            onClick={() => setEditing(true)}
+          <div
+            role="button"
+            tabIndex={0}
+            onClick={(e) => {
+              if ((e.target as HTMLElement).closest("a, button")) return;
+              setEditing(true);
+            }}
+            onKeyDown={(e) => {
+              if ((e.target as HTMLElement).closest("a, button")) return;
+              if (e.key === "Enter" || e.key === " ") {
+                e.preventDefault();
+                setEditing(true);
+              }
+            }}
             title="Click to edit expected answer"
-            className="group/exp -mx-1.5 -my-0.5 block w-[calc(100%+0.75rem)] cursor-pointer rounded-md border border-transparent px-1.5 py-0.5 text-left transition-colors hover:border-bea-border hover:bg-bea-surface-subtle"
+            className="group/exp -mx-1.5 -my-0.5 block w-[calc(100%+0.75rem)] cursor-pointer rounded-md border border-transparent px-1.5 py-0.5 text-left transition-colors hover:border-bea-border hover:bg-bea-surface-subtle focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-solar-red"
           >
             <div className="flex items-start justify-between gap-1.5">
-              <p className="min-w-0 flex-1 text-xs font-medium leading-relaxed whitespace-pre-wrap break-words text-bea-text-strong">
-                {trimmed || (
-                  <span className="font-normal italic text-bea-text-secondary">
-                    No expectation specified
-                  </span>
-                )}
-              </p>
+              {trimmed ? (
+                <EvalMarkdown
+                  content={trimmed}
+                  compact
+                  className="min-w-0 flex-1 text-xs font-medium text-bea-text-strong"
+                />
+              ) : (
+                <p className="min-w-0 flex-1 text-xs font-normal italic leading-relaxed text-bea-text-secondary">
+                  No expectation specified
+                </p>
+              )}
               <Pencil
                 className="mt-0.5 size-3 shrink-0 text-bea-text-secondary opacity-0 transition-opacity group-hover/exp:opacity-100 group-focus-visible/exp:opacity-100"
                 aria-hidden="true"
               />
             </div>
-          </button>
+          </div>
+        ) : trimmed ? (
+          <EvalMarkdown
+            content={trimmed}
+            compact
+            className="text-xs font-medium text-bea-text-strong"
+          />
         ) : (
-          <p className="text-xs font-medium leading-relaxed whitespace-pre-wrap break-words text-bea-text-strong">
-            {trimmed || (
-              <span className="font-normal italic text-bea-text-secondary">
-                No expectation specified
-              </span>
-            )}
+          <p className="text-xs font-normal italic leading-relaxed text-bea-text-secondary">
+            No expectation specified
           </p>
         )}
       </div>
@@ -302,10 +320,13 @@ export const ExpectationCommentCard = React.memo(function ExpectationCommentCard
           }`}
         >
           <div className="flex min-h-[20px] items-center justify-between gap-2">
-            <div className="inline-flex min-w-0 items-center gap-1.5 text-xs font-semibold text-bea-text-secondary">
+            <span
+              title="AI Review"
+              aria-label="AI Review"
+              className="inline-flex shrink-0 items-center text-bea-text-secondary"
+            >
               <Scale className="size-3.5 shrink-0" aria-hidden="true" />
-              <span>AI Review</span>
-            </div>
+            </span>
 
             {hasEvaluatedStatus && (
               <span
@@ -324,9 +345,11 @@ export const ExpectationCommentCard = React.memo(function ExpectationCommentCard
           </div>
 
           {review?.notes && (
-            <div className="text-[11px] leading-relaxed break-words text-bea-text-secondary">
-              {review.notes}
-            </div>
+            <EvalMarkdown
+              content={review.notes}
+              compact
+              className="text-[11px] text-bea-text-secondary"
+            />
           )}
 
           {isStaleResult && (

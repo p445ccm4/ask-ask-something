@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { prepareEvalMarkdown } from "./evalMarkdown.ts";
+import {
+  prepareCaseReviewMarkdown,
+  prepareEvalMarkdown,
+} from "./evalMarkdown.ts";
 
 test("prepareEvalMarkdown isolates bare URLs inside CJK punctuation and trailing prose", () => {
   const input =
@@ -71,5 +74,29 @@ test("prepareEvalMarkdown promotes standalone $$...$$ lines to paragraph-separat
       "",
       "*根據《僱傭條例》...",
     ].join("\n")
+  );
+});
+
+test("prepareCaseReviewMarkdown formats aggregated multi-turn AI Review notes as bullet points", () => {
+  const input =
+    "Passed 1/3 turns. Turn 2: Missing `search_hr` call（詳見http://example.com/hr）。 | Turn 3: Cited wrong fee.";
+  assert.equal(
+    prepareCaseReviewMarkdown(input),
+    [
+      "Passed 1/3 turns.",
+      "",
+      "- **Turn 2:** Missing `search_hr` call（詳見<http://example.com/hr>）。",
+      "- **Turn 3:** Cited wrong fee.",
+    ].join("\n")
+  );
+
+  assert.equal(
+    prepareCaseReviewMarkdown("All 2/2 turns passed."),
+    "All 2/2 turns passed."
+  );
+
+  assert.equal(
+    prepareCaseReviewMarkdown("Expected A | B without turn prefix"),
+    "Expected A | B without turn prefix"
   );
 });

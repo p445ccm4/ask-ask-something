@@ -58,6 +58,7 @@ import {
   EvalArtifactPreview,
   resolveArtifactWebUrl,
 } from "@/components/EvalArtifactPreview";
+import { EvalMarkdown } from "@/components/EvalMarkdown";
 import {
   EvalTranscriptCanvas,
   TRANSCRIPT_FLOATING_ACTION_BTN_CLASS,
@@ -4766,11 +4767,9 @@ export function EvalDashboard({
           )}
         </div>
 
-        {/* Morphed Draft Hero Row 2: Errors / AI Review Summary */}
+        {/* Morphed Draft Hero Row 2: Errors */}
         {activeDraft &&
-          (activeDraft.error ||
-            (promptError && !editingPromptKey) ||
-            activeDraft.review) && (
+          (activeDraft.error || (promptError && !editingPromptKey)) && (
             <div className="mt-2 space-y-1.5 border-t border-bea-border/70 pt-2">
               {promptError && !editingPromptKey && (
                 <div className="alert alert-danger items-start gap-3 py-1.5 text-xs">
@@ -4814,307 +4813,202 @@ export function EvalDashboard({
                   </button>
                 </div>
               )}
-
-              {activeDraft.review && (
-                <div className="flex flex-wrap items-center gap-1.5 text-xs leading-snug text-bea-text-primary">
-                  {renderStatusSemanticIcon(activeDraft.review.status, "size-3.5")}
-                  <span className="font-semibold text-bea-text-strong">
-                    AI Review{activeDraft.review.notes ? ":" : ""}
-                  </span>
-                  {activeDraft.review.notes ? (
-                    <span className="min-w-0 text-bea-text-primary">
-                      {activeDraft.review.notes}
-                    </span>
-                  ) : (
-                    <span className="font-medium text-bea-text-secondary">
-                      {activeDraft.review.status || "PENDING"}
-                    </span>
-                  )}
-                </div>
-              )}
             </div>
           )}
 
-        {/* Morphed Case Hero Row 2: Iteration Tabs (R1/R2/...) & Clamped AI Review */}
+        {/* Morphed Case Hero Row 2: Iteration Tabs (R1/R2/...) */}
         {isCaseHeroActive &&
           displayCaseDetail &&
-          (activeIterations.length > 1 ||
-            displayCaseDetail.eval_review?.notes ||
-            activeIteration?.eval_review?.notes) &&
+          activeIterations.length > 1 &&
           (() => {
-            const activeNotes = activeIteration?.eval_review?.notes || "";
-            const overallNotes = displayCaseDetail.eval_review?.notes || "";
-            const totalNotesLen =
-              (activeIterations.length > 1 ? activeNotes.length : 0) +
-              overallNotes.length;
-            const canToggleNotes = totalNotesLen > 160;
+            const totalIters = activeIterations.length;
+            const passIters = activeIterations.filter(
+              (it) => (it.eval_review?.status || "").toUpperCase() === "PASS"
+            );
+            const partialIters = activeIterations.filter(
+              (it) =>
+                (it.eval_review?.status || "").toUpperCase() === "PARTIAL"
+            );
+            const failIters = activeIterations.filter(
+              (it) => (it.eval_review?.status || "").toUpperCase() === "FAIL"
+            );
+            const filteredIterations =
+              iterStatusFilter === "ALL"
+                ? activeIterations
+                : activeIterations.filter(
+                    (it) =>
+                      (it.eval_review?.status || "").toUpperCase() ===
+                      iterStatusFilter
+                  );
+            const visibleIterations =
+              filteredIterations.length > 0
+                ? filteredIterations
+                : activeIterations;
+            const applyIterFilter = (
+              nextFilter: "ALL" | "PASS" | "PARTIAL" | "FAIL"
+            ) => {
+              setIterStatusFilter(nextFilter);
+              if (nextFilter !== "ALL") {
+                const firstMatch = activeIterations.find(
+                  (it) =>
+                    (it.eval_review?.status || "").toUpperCase() === nextFilter
+                );
+                if (firstMatch) {
+                  selectIterRun(firstMatch.run_index);
+                }
+              }
+            };
             return (
               <div className="mt-2 space-y-1.5 border-t border-bea-border/70 pt-2">
-                {activeIterations.length > 1 &&
-                  (() => {
-                    const totalIters = activeIterations.length;
-                    const passIters = activeIterations.filter(
-                      (it) =>
-                        (it.eval_review?.status || "").toUpperCase() === "PASS"
-                    );
-                    const partialIters = activeIterations.filter(
-                      (it) =>
-                        (it.eval_review?.status || "").toUpperCase() ===
-                        "PARTIAL"
-                    );
-                    const failIters = activeIterations.filter(
-                      (it) =>
-                        (it.eval_review?.status || "").toUpperCase() === "FAIL"
-                    );
-                    const filteredIterations =
-                      iterStatusFilter === "ALL"
-                        ? activeIterations
-                        : activeIterations.filter(
-                            (it) =>
-                              (it.eval_review?.status || "").toUpperCase() ===
-                              iterStatusFilter
-                          );
-                    const visibleIterations =
-                      filteredIterations.length > 0
-                        ? filteredIterations
-                        : activeIterations;
-                    const applyIterFilter = (
-                      nextFilter: "ALL" | "PASS" | "PARTIAL" | "FAIL"
-                    ) => {
-                      setIterStatusFilter(nextFilter);
-                      if (nextFilter !== "ALL") {
-                        const firstMatch = activeIterations.find(
-                          (it) =>
-                            (it.eval_review?.status || "").toUpperCase() ===
-                            nextFilter
-                        );
-                        if (firstMatch) {
-                          selectIterRun(firstMatch.run_index);
-                        }
-                      }
-                    };
-                    return (
-                      <div className="space-y-1.5">
-                        {totalIters > 12 && (
-                          <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
-                            <div className="flex flex-wrap items-center gap-1">
-                              <button
-                                type="button"
-                                onClick={() => applyIterFilter("ALL")}
-                                className={`btn btn-sm h-6 min-h-0 px-2 font-mono text-[10px] ${
-                                  iterStatusFilter === "ALL"
-                                    ? "btn-primary"
-                                    : "btn-secondary"
-                                }`}
-                              >
-                                All ({totalIters})
-                              </button>
-                              {passIters.length > 0 && (
-                                <button
-                                  type="button"
-                                  onClick={() => applyIterFilter("PASS")}
-                                  className={`btn btn-sm h-6 min-h-0 px-2 font-mono text-[10px] ${
-                                    iterStatusFilter === "PASS"
-                                      ? "btn-primary"
-                                      : "btn-secondary"
-                                  }`}
-                                >
-                                  PASS ({passIters.length} ·{" "}
-                                  {Math.round(
-                                    (passIters.length / totalIters) * 100
-                                  )}
-                                  %)
-                                </button>
-                              )}
-                              {partialIters.length > 0 && (
-                                <button
-                                  type="button"
-                                  onClick={() => applyIterFilter("PARTIAL")}
-                                  className={`btn btn-sm h-6 min-h-0 px-2 font-mono text-[10px] ${
-                                    iterStatusFilter === "PARTIAL"
-                                      ? "btn-primary"
-                                      : "btn-secondary"
-                                  }`}
-                                >
-                                  PARTIAL ({partialIters.length} ·{" "}
-                                  {Math.round(
-                                    (partialIters.length / totalIters) * 100
-                                  )}
-                                  %)
-                                </button>
-                              )}
-                              {failIters.length > 0 && (
-                                <button
-                                  type="button"
-                                  onClick={() => applyIterFilter("FAIL")}
-                                  className={`btn btn-sm h-6 min-h-0 px-2 font-mono text-[10px] ${
-                                    iterStatusFilter === "FAIL"
-                                      ? "btn-primary"
-                                      : "btn-secondary"
-                                  }`}
-                                >
-                                  FAIL ({failIters.length} ·{" "}
-                                  {Math.round(
-                                    (failIters.length / totalIters) * 100
-                                  )}
-                                  %)
-                                </button>
-                              )}
-                            </div>
-                            <label className="inline-flex items-center gap-1.5 font-mono text-[10px] text-bea-text-secondary">
-                              <span>Jump:</span>
-                              <select
-                                aria-label="Jump to iteration"
-                                value={activeIteration?.run_index ?? 1}
-                                onChange={(e) =>
-                                  selectIterRun(Number(e.target.value))
-                                }
-                                className="input input-sm h-6 min-h-0 w-auto py-0 pr-6 pl-2 font-mono text-[11px]"
-                              >
-                                {activeIterations.map((it) => {
-                                  const st = (
-                                    it.eval_review?.status || "PENDING"
-                                  ).toUpperCase();
-                                  return (
-                                    <option
-                                      key={it.run_index}
-                                      value={it.run_index}
-                                    >
-                                      R{it.run_index} · {st}
-                                      {typeof it.eval_review?.score === "number"
-                                        ? ` (${it.eval_review.score})`
-                                        : ""}
-                                    </option>
-                                  );
-                                })}
-                              </select>
-                            </label>
-                          </div>
-                        )}
-                        <div
-                          role="tablist"
-                          aria-label="Case iterations"
-                          className="tabs-list max-w-full flex-nowrap gap-1 overflow-x-auto pb-1"
-                        >
-                          {visibleIterations.map((it) => {
-                            const itStatus = (
-                              it.eval_review?.status || "PENDING"
-                            ).toUpperCase();
-                            const isLiveIter =
-                              Boolean(it.live_stage) && itStatus === "PENDING";
-                            const isCurrent =
-                              (activeIteration?.run_index ?? 1) ===
-                              it.run_index;
-                            const iterBadge = isLiveIter
-                              ? it.live_stage === "running_turn"
-                                ? it.total_turns
-                                  ? `T${it.current_turn || 1}/${it.total_turns}`
-                                  : `T${it.current_turn || 1}`
-                                : it.live_stage === "judging"
-                                ? "Judging"
-                                : "Live"
-                              : null;
-                            return (
-                              <button
-                                key={it.run_index}
-                                type="button"
-                                role="tab"
-                                aria-selected={isCurrent}
-                                onClick={() => selectIterRun(it.run_index)}
-                                title={`Run #${it.run_index}: ${
-                                  isLiveIter ? iterBadge : itStatus
-                                }${
-                                  !isLiveIter &&
-                                  typeof it.eval_review?.score === "number"
-                                    ? ` (${it.eval_review.score})`
-                                    : ""
-                                }`}
-                                className="tab-item shrink-0 px-2.5 py-1 font-mono text-xs"
-                              >
-                                <span
-                                  className={`size-1.5 shrink-0 rounded-full ${
-                                    isLiveIter
-                                      ? "animate-pulse bg-solar-orange"
-                                      : getStatusDotClass(itStatus)
-                                  }`}
-                                />
-                                <span>R{it.run_index}</span>
-                                {iterBadge ? (
-                                  <span className="text-[10px] font-semibold text-solar-orange">
-                                    {iterBadge}
-                                  </span>
-                                ) : (
-                                  typeof it.eval_review?.score === "number" && (
-                                    <span className="text-[11px] opacity-75">
-                                      {it.eval_review.score}
-                                    </span>
-                                  )
-                                )}
-                              </button>
-                            );
-                          })}
-                        </div>
-                      </div>
-                    );
-                  })()}
-
-                {(activeNotes || overallNotes) && (
-                  <div className="flex items-start justify-between gap-2 text-xs leading-snug text-bea-text-primary">
-                    <div
-                      className={`min-w-0 flex-1 space-y-0.5 ${
-                        judgeSummaryExpanded ? "" : "line-clamp-2"
-                      }`}
-                    >
-                      {activeIterations.length > 1 && activeIteration ? (
-                        <>
-                          {activeNotes && (
-                            <p>
-                              <span className="font-semibold text-bea-text-strong">
-                                Run #{activeIteration.run_index} AI Review (
-                                {activeIteration.eval_review?.status || "PENDING"}
-                                {typeof activeIteration.eval_review?.score ===
-                                "number"
-                                  ? ` · ${activeIteration.eval_review.score}`
-                                  : ""}
-                                ):{" "}
-                              </span>
-                              {activeNotes}
-                            </p>
-                          )}
-                          {overallNotes &&
-                            overallNotes !== activeNotes && (
-                              <p className="text-bea-text-secondary">
-                                <span className="font-semibold text-bea-text-strong">
-                                  Overall AI Review:{" "}
-                                </span>
-                                {overallNotes}
-                              </p>
-                            )}
-                        </>
-                      ) : (
-                        overallNotes && (
-                          <p>
-                            <span className="font-semibold text-bea-text-strong">
-                              AI Review:{" "}
-                            </span>
-                            {overallNotes}
-                          </p>
-                        )
-                      )}
-                    </div>
-                    {canToggleNotes && (
+                {totalIters > 12 && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                    <div className="flex flex-wrap items-center gap-1">
                       <button
                         type="button"
-                        onClick={() =>
-                          setJudgeSummaryExpanded((prev) => !prev)
-                        }
-                        className="shrink-0 cursor-pointer text-[11px] font-semibold text-solar-red hover:underline"
+                        onClick={() => applyIterFilter("ALL")}
+                        className={`btn btn-sm h-6 min-h-0 px-2 font-mono text-[10px] ${
+                          iterStatusFilter === "ALL"
+                            ? "btn-primary"
+                            : "btn-secondary"
+                        }`}
                       >
-                        {judgeSummaryExpanded ? "Show less" : "Show more"}
+                        All ({totalIters})
                       </button>
-                    )}
+                      {passIters.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => applyIterFilter("PASS")}
+                          className={`btn btn-sm h-6 min-h-0 px-2 font-mono text-[10px] ${
+                            iterStatusFilter === "PASS"
+                              ? "btn-primary"
+                              : "btn-secondary"
+                          }`}
+                        >
+                          PASS ({passIters.length} ·{" "}
+                          {Math.round((passIters.length / totalIters) * 100)}%)
+                        </button>
+                      )}
+                      {partialIters.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => applyIterFilter("PARTIAL")}
+                          className={`btn btn-sm h-6 min-h-0 px-2 font-mono text-[10px] ${
+                            iterStatusFilter === "PARTIAL"
+                              ? "btn-primary"
+                              : "btn-secondary"
+                          }`}
+                        >
+                          PARTIAL ({partialIters.length} ·{" "}
+                          {Math.round(
+                            (partialIters.length / totalIters) * 100
+                          )}
+                          %)
+                        </button>
+                      )}
+                      {failIters.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => applyIterFilter("FAIL")}
+                          className={`btn btn-sm h-6 min-h-0 px-2 font-mono text-[10px] ${
+                            iterStatusFilter === "FAIL"
+                              ? "btn-primary"
+                              : "btn-secondary"
+                          }`}
+                        >
+                          FAIL ({failIters.length} ·{" "}
+                          {Math.round((failIters.length / totalIters) * 100)}%)
+                        </button>
+                      )}
+                    </div>
+                    <label className="inline-flex items-center gap-1.5 font-mono text-[10px] text-bea-text-secondary">
+                      <span>Jump:</span>
+                      <select
+                        aria-label="Jump to iteration"
+                        value={activeIteration?.run_index ?? 1}
+                        onChange={(e) =>
+                          selectIterRun(Number(e.target.value))
+                        }
+                        className="input input-sm h-6 min-h-0 w-auto py-0 pr-6 pl-2 font-mono text-[11px]"
+                      >
+                        {activeIterations.map((it) => {
+                          const st = (
+                            it.eval_review?.status || "PENDING"
+                          ).toUpperCase();
+                          return (
+                            <option key={it.run_index} value={it.run_index}>
+                              R{it.run_index} · {st}
+                              {typeof it.eval_review?.score === "number"
+                                ? ` (${it.eval_review.score})`
+                                : ""}
+                            </option>
+                          );
+                        })}
+                      </select>
+                    </label>
                   </div>
                 )}
+                <div
+                  role="tablist"
+                  aria-label="Case iterations"
+                  className="tabs-list max-w-full flex-nowrap gap-1 overflow-x-auto pb-1"
+                >
+                  {visibleIterations.map((it) => {
+                    const itStatus = (
+                      it.eval_review?.status || "PENDING"
+                    ).toUpperCase();
+                    const isLiveIter =
+                      Boolean(it.live_stage) && itStatus === "PENDING";
+                    const isCurrent =
+                      (activeIteration?.run_index ?? 1) === it.run_index;
+                    const iterBadge = isLiveIter
+                      ? it.live_stage === "running_turn"
+                        ? it.total_turns
+                          ? `T${it.current_turn || 1}/${it.total_turns}`
+                          : `T${it.current_turn || 1}`
+                        : it.live_stage === "judging"
+                        ? "Judging"
+                        : "Live"
+                      : null;
+                    return (
+                      <button
+                        key={it.run_index}
+                        type="button"
+                        role="tab"
+                        aria-selected={isCurrent}
+                        onClick={() => selectIterRun(it.run_index)}
+                        title={`Run #${it.run_index}: ${
+                          isLiveIter ? iterBadge : itStatus
+                        }${
+                          !isLiveIter &&
+                          typeof it.eval_review?.score === "number"
+                            ? ` (${it.eval_review.score})`
+                            : ""
+                        }`}
+                        className="tab-item shrink-0 px-2.5 py-1 font-mono text-xs"
+                      >
+                        <span
+                          className={`size-1.5 shrink-0 rounded-full ${
+                            isLiveIter
+                              ? "animate-pulse bg-solar-orange"
+                              : getStatusDotClass(itStatus)
+                          }`}
+                        />
+                        <span>R{it.run_index}</span>
+                        {iterBadge ? (
+                          <span className="text-[10px] font-semibold text-solar-orange">
+                            {iterBadge}
+                          </span>
+                        ) : (
+                          typeof it.eval_review?.score === "number" && (
+                            <span className="text-[11px] opacity-75">
+                              {it.eval_review.score}
+                            </span>
+                          )
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
             );
           })()}
@@ -6053,6 +5947,66 @@ export function EvalDashboard({
             </div>
           ) : activeDraft ? (
             <>
+              {/* Draft Case-level AI Review Strip (spans main transcript area only) */}
+              {activeDraft.review &&
+                (() => {
+                  const draftNotes = activeDraft.review.notes || "";
+                  const canToggleDraftNotes =
+                    draftNotes.length > 140 ||
+                    draftNotes.includes("\n") ||
+                    /\s\|\sTurn\s+\d+:/.test(draftNotes);
+                  return (
+                    <div
+                      className={`shrink-0 border-b border-bea-border bg-bea-surface-subtle/60 py-2 transition-[padding] duration-200 ease-out motion-reduce:transition-none ${
+                        sidebarCollapsed ? "pr-4 pl-12" : "px-4"
+                      }`}
+                    >
+                      <div className="flex items-start gap-2 text-xs leading-snug text-bea-text-primary">
+                        <span
+                          title="AI Review"
+                          aria-label="AI Review"
+                          className="mt-0.5 inline-flex shrink-0 items-center text-bea-text-secondary"
+                        >
+                          <Scale
+                            className="size-3.5 shrink-0"
+                            aria-hidden="true"
+                          />
+                        </span>
+                        {renderStatusSemanticIcon(
+                          activeDraft.review.status,
+                          "mt-0.5 size-3.5"
+                        )}
+                        <div className="min-w-0 flex-1">
+                          {draftNotes ? (
+                            <EvalMarkdown
+                              content={draftNotes}
+                              caseNotes
+                              compact
+                              clamped={!judgeSummaryExpanded}
+                              className="text-xs text-bea-text-primary"
+                            />
+                          ) : (
+                            <span className="font-medium text-bea-text-secondary">
+                              {activeDraft.review.status || "PENDING"}
+                            </span>
+                          )}
+                        </div>
+                        {canToggleDraftNotes && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setJudgeSummaryExpanded((prev) => !prev)
+                            }
+                            className="shrink-0 cursor-pointer text-[11px] font-semibold text-solar-red hover:underline"
+                          >
+                            {judgeSummaryExpanded ? "Show less" : "Show more"}
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })()}
+
               {/* Live Draft Transcript + Left Margin Expectations */}
               <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
                 <EvalTranscriptCanvas
@@ -6181,7 +6135,11 @@ export function EvalDashboard({
           ) : (
             <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
               {displayCaseDetail.archived && (
-                <div className="border-b border-bea-border bg-bea-canvas px-4 py-2.5">
+                <div
+                  className={`border-b border-bea-border bg-bea-canvas py-2.5 transition-[padding] duration-200 ease-out motion-reduce:transition-none ${
+                    sidebarCollapsed ? "pr-4 pl-12" : "px-4"
+                  }`}
+                >
                   <div className="alert alert-warning items-center justify-between gap-3 py-2 text-xs">
                     <div className="flex min-w-0 items-center gap-2">
                       <Archive className="size-4 shrink-0" aria-hidden="true" />
@@ -6219,6 +6177,111 @@ export function EvalDashboard({
                   </div>
                 </div>
               )}
+
+              {/* Saved Case-level AI Review Strip (spans main transcript area only) */}
+              {(activeIteration?.eval_review?.notes ||
+                displayCaseDetail.eval_review?.notes) &&
+                (() => {
+                  const activeNotes = activeIteration?.eval_review?.notes || "";
+                  const overallNotes =
+                    displayCaseDetail.eval_review?.notes || "";
+                  const hasMultiIters = activeIterations.length > 1;
+                  const showRunNotes = Boolean(hasMultiIters && activeNotes);
+                  const showOverallNotes = Boolean(
+                    overallNotes && (!hasMultiIters || overallNotes !== activeNotes)
+                  );
+                  const totalNotesLen =
+                    (hasMultiIters ? activeNotes.length : 0) +
+                    overallNotes.length;
+                  const canToggleNotes =
+                    totalNotesLen > 140 ||
+                    activeNotes.includes("\n") ||
+                    overallNotes.includes("\n") ||
+                    /\s\|\sTurn\s+\d+:/.test(activeNotes) ||
+                    /\s\|\sTurn\s+\d+:/.test(overallNotes);
+                  if (!showRunNotes && !showOverallNotes) return null;
+                  return (
+                    <div
+                      className={`shrink-0 border-b border-bea-border bg-bea-surface-subtle/60 py-2 transition-[padding] duration-200 ease-out motion-reduce:transition-none ${
+                        sidebarCollapsed ? "pr-4 pl-12" : "px-4"
+                      }`}
+                    >
+                      <div className="flex items-start gap-2 text-xs leading-snug text-bea-text-primary">
+                        <span
+                          title="AI Review"
+                          aria-label="AI Review"
+                          className="mt-0.5 inline-flex shrink-0 items-center text-bea-text-secondary"
+                        >
+                          <Scale
+                            className="size-3.5 shrink-0"
+                            aria-hidden="true"
+                          />
+                        </span>
+                        <div className="min-w-0 flex-1 space-y-1.5">
+                          {showRunNotes && activeIteration && (
+                            <div className="space-y-0.5">
+                              <div className="flex flex-wrap items-center gap-1.5 font-mono text-[11px] font-semibold text-bea-text-strong">
+                                {renderStatusSemanticIcon(
+                                  activeIteration.eval_review?.status,
+                                  "size-3.5"
+                                )}
+                                <span>
+                                  R{activeIteration.run_index} (
+                                  {activeIteration.eval_review?.status ||
+                                    "PENDING"}
+                                  {typeof activeIteration.eval_review?.score ===
+                                  "number"
+                                    ? ` · ${activeIteration.eval_review.score}`
+                                    : ""}
+                                  )
+                                </span>
+                              </div>
+                              <EvalMarkdown
+                                content={activeNotes}
+                                caseNotes
+                                compact
+                                clamped={!judgeSummaryExpanded}
+                                className="text-xs text-bea-text-primary"
+                              />
+                            </div>
+                          )}
+                          {showOverallNotes && (
+                            <div className="space-y-0.5">
+                              {hasMultiIters && (
+                                <div className="text-[11px] font-semibold text-bea-text-secondary">
+                                  Overall
+                                </div>
+                              )}
+                              <EvalMarkdown
+                                content={overallNotes}
+                                caseNotes
+                                compact
+                                clamped={!judgeSummaryExpanded}
+                                className={`text-xs ${
+                                  hasMultiIters
+                                    ? "text-bea-text-secondary"
+                                    : "text-bea-text-primary"
+                                }`}
+                              />
+                            </div>
+                          )}
+                        </div>
+                        {canToggleNotes && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setJudgeSummaryExpanded((prev) => !prev)
+                            }
+                            className="shrink-0 cursor-pointer text-[11px] font-semibold text-solar-red hover:underline"
+                          >
+                            {judgeSummaryExpanded ? "Show less" : "Show more"}
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })()}
+
               <EvalTranscriptCanvas
                 conversationKey={`case:${displayCaseDetail.id}:${activeIteration?.run_index ?? "latest"}`}
                 messages={caseTranscript.messages}

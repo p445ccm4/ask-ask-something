@@ -9,9 +9,11 @@ import {
   GitCommitHorizontal,
   History,
   Loader2,
+  Scale,
   Search,
   X,
 } from "lucide-react";
+import { EvalMarkdown } from "@/components/EvalMarkdown";
 import { apiUrl } from "@/lib/basePath";
 import { sanitizeFilenamePart, triggerTextFileDownload } from "@/lib/caseExport";
 import { formatRelativeTime, formatRunDateTime } from "@/lib/evalFormat";
@@ -454,11 +456,22 @@ export function RunResultsDetail({
               filteredCases.map((c) => {
                 const st = (c.status || "PENDING").toUpperCase();
                 return (
-                  <button
+                  <div
                     key={c.id}
-                    type="button"
-                    onClick={() => onJumpToCaseSnapshot(c.id, activeRun.job_id)}
-                    className="flex w-full cursor-pointer flex-col gap-1.5 rounded-xl border border-bea-border bg-bea-card p-3 text-left transition hover:border-bea-border-strong hover:bg-bea-surface-subtle/50"
+                    role="button"
+                    tabIndex={0}
+                    onClick={(e) => {
+                      if ((e.target as HTMLElement).closest("a, button")) return;
+                      onJumpToCaseSnapshot(c.id, activeRun.job_id);
+                    }}
+                    onKeyDown={(e) => {
+                      if ((e.target as HTMLElement).closest("a, button")) return;
+                      if (e.key === "Enter" || e.key === " ") {
+                        e.preventDefault();
+                        onJumpToCaseSnapshot(c.id, activeRun.job_id);
+                      }
+                    }}
+                    className="flex w-full cursor-pointer flex-col gap-1.5 rounded-xl border border-bea-border bg-bea-card p-3 text-left transition hover:border-bea-border-strong hover:bg-bea-surface-subtle/50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-solar-red"
                   >
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="flex min-w-0 items-center gap-2">
@@ -508,14 +521,23 @@ export function RunResultsDetail({
                     )}
 
                     {c.notes && (
-                      <div className="rounded-md border border-dotted border-bea-border-strong/70 bg-bea-surface-subtle/75 px-2.5 py-1.5 text-[11px] leading-relaxed text-bea-text-secondary">
-                        <span className="font-semibold text-bea-text-strong">
-                          AI Review:{" "}
+                      <div className="flex items-start gap-2 rounded-md border border-dotted border-bea-border-strong/70 bg-bea-surface-subtle/75 px-2.5 py-1.5 text-[11px] leading-relaxed text-bea-text-secondary">
+                        <span
+                          title="AI Review"
+                          aria-label="AI Review"
+                          className="mt-0.5 inline-flex shrink-0 items-center text-bea-text-secondary"
+                        >
+                          <Scale className="size-3.5 shrink-0" aria-hidden="true" />
                         </span>
-                        <span>{c.notes}</span>
+                        <EvalMarkdown
+                          content={c.notes}
+                          caseNotes
+                          compact
+                          className="min-w-0 flex-1 text-[11px] text-bea-text-secondary"
+                        />
                       </div>
                     )}
-                  </button>
+                  </div>
                 );
               })
             )}
