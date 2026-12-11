@@ -71,12 +71,24 @@ export function getNewProjectHref(): string {
   return "/new";
 }
 
+export function parseRunIndexParam(
+  raw: string | null | undefined
+): number | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) return null;
+  const n = Number(trimmed);
+  return Number.isSafeInteger(n) && n >= 1 ? n : null;
+}
+
 export function getProjectHref(
   projectId: string,
   opts?: {
     env?: string | null;
     suiteId?: string | null;
     jobId?: string | null;
+    caseId?: string | null;
+    runIndex?: number | null;
   }
 ): string {
   const trimmed = projectId.trim();
@@ -95,6 +107,17 @@ export function getProjectHref(
   const jobId = (opts?.jobId || "").trim();
   if (jobId) {
     params.set("job", jobId);
+  }
+  const caseId = (opts?.caseId || "").trim();
+  if (caseId) {
+    params.set("case", caseId);
+    if (
+      typeof opts?.runIndex === "number" &&
+      Number.isInteger(opts.runIndex) &&
+      opts.runIndex >= 1
+    ) {
+      params.set("run", String(opts.runIndex));
+    }
   }
 
   const qs = params.toString();

@@ -48,10 +48,15 @@ import {
   saveProjectAndSyncSuites,
 } from "@/lib/projectConfigClient";
 import {
+  readStoredWidgetOpen,
+  writeStoredWidgetOpen,
+} from "@/lib/evalDashboardStorage";
+import {
   buildProjectDocumentTitle,
   getHomePickerHref,
   getNewProjectHref,
   getProjectHref,
+  parseRunIndexParam,
   readStoredProjectId,
   resolveActiveProjectId,
   resolveProjectEnv,
@@ -226,6 +231,8 @@ export function ProjectWorkbenchView({
   const rawEnvParam = searchParams.get("env");
   const rawSuiteParam = (searchParams.get("suite") || "").trim();
   const rawJobParam = (searchParams.get("job") || "").trim();
+  const rawCaseParam = (searchParams.get("case") || "").trim();
+  const rawRunParam = parseRunIndexParam(searchParams.get("run"));
 
   const activeEnv: EnvName = useMemo(() => {
     if (!activeProject) return "dev";
@@ -247,9 +254,12 @@ export function ProjectWorkbenchView({
   activeSuiteIdRef.current = activeSuiteId;
   const selectedJobIdRef = useRef<string>("");
   selectedJobIdRef.current = selectedJobId;
+  const selectedCaseIdRef = useRef<string>("");
+  selectedCaseIdRef.current = rawCaseParam;
+  const selectedRunIndexRef = useRef<number | null>(null);
+  selectedRunIndexRef.current = rawRunParam;
 
   const [overview, setOverview] = useState<EvalOverview | null>(null);
-  const [overviewLoading, setOverviewLoading] = useState(false);
   const [overviewVersion, setOverviewVersion] = useState(0);
 
   const [gitInfoByEnv, setGitInfoByEnv] = useState<
@@ -284,6 +294,7 @@ export function ProjectWorkbenchView({
 
   const [widgetOpen, setWidgetOpen] = useState(false);
   const [widgetMounted, setWidgetMounted] = useState(false);
+  const [hydratedWidgetProjectId, setHydratedWidgetProjectId] = useState("");
   const [widgetSize, setWidgetSize] = useState<WidgetSize>("compact");
   const [loadedCases, setLoadedCases] = useState<EvalCaseSummary[]>([]);
   const [composerInsertRequest, setComposerInsertRequest] =
@@ -306,6 +317,28 @@ export function ProjectWorkbenchView({
       // ignore storage errors
     }
   }, []);
+
+  useEffect(() => {
+    if (!activeProjectId) {
+      setWidgetOpen(false);
+      setWidgetMounted(false);
+      setHydratedWidgetProjectId("");
+      return;
+    }
+    const storedOpen = readStoredWidgetOpen(activeProjectId);
+    setWidgetOpen(storedOpen);
+    if (storedOpen) {
+      setWidgetMounted(true);
+    }
+    setHydratedWidgetProjectId(activeProjectId);
+  }, [activeProjectId]);
+
+  useEffect(() => {
+    if (!activeProjectId || hydratedWidgetProjectId !== activeProjectId) {
+      return;
+    }
+    writeStoredWidgetOpen(activeProjectId, widgetOpen);
+  }, [activeProjectId, hydratedWidgetProjectId, widgetOpen]);
 
   const handleToggleWidgetSize = useCallback(() => {
     setWidgetSize((prev) => {
@@ -340,11 +373,22 @@ export function ProjectWorkbenchView({
           env: activeEnv,
           suiteId: rawSuiteParam || undefined,
           jobId: rawJobParam || undefined,
+          caseId: rawCaseParam || undefined,
+          runIndex: rawRunParam ?? undefined,
         }),
         { scroll: false }
       );
     }
-  }, [activeProject, activeEnv, rawEnvParam, rawSuiteParam, rawJobParam, router]);
+  }, [
+    activeProject,
+    activeEnv,
+    rawEnvParam,
+    rawSuiteParam,
+    rawJobParam,
+    rawCaseParam,
+    rawRunParam,
+    router,
+  ]);
 
   // Sync browser tab title with active project
   useEffect(() => {
@@ -354,7 +398,6 @@ export function ProjectWorkbenchView({
   const loadOverview = useCallback(
     async (projId: string, env: EnvName, suiteId?: string, jobId?: string) => {
       if (!projId) return;
-      setOverviewLoading(true);
       try {
         const params = new URLSearchParams({ env });
         if (suiteId && suiteId.trim()) params.set("suite_id", suiteId.trim());
@@ -379,8 +422,8 @@ export function ProjectWorkbenchView({
           }
           setOverviewVersion((v) => v + 1);
         }
-      } finally {
-        setOverviewLoading(false);
+      } catch {
+        // ignore transient overview fetch errors
       }
     },
     [evalRunStore]
@@ -471,11 +514,13 @@ export function ProjectWorkbenchView({
             setOverviewSuiteId(liveJob.suite_id);
           }
           evalRunStore.seedFromMeta(liveJob);
+          selectedRunIndexRef.current = null;
           router.replace(
             getProjectHref(currProjId, {
               env: targetEnv,
               suiteId: liveJob.suite_id || activeSuiteIdRef.current || undefined,
               jobId: liveJob.job_id,
+              caseId: selectedCaseIdRef.current || undefined,
             }),
             { scroll: false }
           );
@@ -524,11 +569,22 @@ export function ProjectWorkbenchView({
           const nextEnv = sync.env || activeEnvRef.current;
           const nextSuiteId = sync.suiteId || activeSuiteIdRef.current;
           const nextJobId = sync.jobId || "";
+          const sameScope =
+            nextEnv === activeEnvRef.current &&
+            nextSuiteId === activeSuiteIdRef.current;
+          const preservedCase = sameScope
+            ? selectedCaseIdRef.current || undefined
+            : undefined;
+          if (!sameScope) {
+            selectedCaseIdRef.current = "";
+          }
+          selectedRunIndexRef.current = null;
           router.replace(
             getProjectHref(currProjId, {
               env: nextEnv,
               suiteId: nextSuiteId || undefined,
               jobId: nextJobId || undefined,
+              caseId: preservedCase,
             }),
             { scroll: false }
           );
@@ -559,6 +615,8 @@ export function ProjectWorkbenchView({
 
   const handleSelectEnv = (env: EnvName) => {
     if (!activeProjectId) return;
+    selectedCaseIdRef.current = "";
+    selectedRunIndexRef.current = null;
     router.replace(getProjectHref(activeProjectId, { env }), { scroll: false });
     // Persist active_env on project so agent tools default to this env too
     fetch(apiUrl(`/api/projects/${encodeURIComponent(activeProjectId)}`), {
@@ -576,10 +634,19 @@ export function ProjectWorkbenchView({
     const nextEnv = savedProj.configured_envs.includes(activeEnv)
       ? activeEnv
       : savedProj.active_env;
+    const sameEnv = nextEnv === activeEnv;
+    const preservedCase = sameEnv
+      ? selectedCaseIdRef.current || undefined
+      : undefined;
+    if (!sameEnv) {
+      selectedCaseIdRef.current = "";
+    }
+    selectedRunIndexRef.current = null;
     router.replace(
       getProjectHref(savedProj.id, {
         env: nextEnv,
         suiteId: activeSuiteIdRef.current || undefined,
+        caseId: preservedCase,
       }),
       { scroll: false }
     );
@@ -590,6 +657,7 @@ export function ProjectWorkbenchView({
   const handleDeleteProject = async (projectId: string) => {
     await deleteProjectById(projectId);
     clearWorkspaceSessionStorage(projectId);
+    writeStoredWidgetOpen(projectId, false);
     if (readStoredProjectId() === projectId) {
       writeStoredProjectId("");
     }
@@ -853,11 +921,13 @@ export function ProjectWorkbenchView({
         totalCases: estimatedCases,
       });
 
+      selectedRunIndexRef.current = null;
       router.replace(
         getProjectHref(activeProjectId, {
           env: activeEnv,
           suiteId: chosenSuiteId || undefined,
           jobId: newJobId,
+          caseId: selectedCaseIdRef.current || undefined,
         }),
         { scroll: false }
       );
@@ -934,6 +1004,8 @@ export function ProjectWorkbenchView({
         mention.identifier &&
         activeProjectIdRef.current
       ) {
+        selectedCaseIdRef.current = "";
+        selectedRunIndexRef.current = null;
         router.replace(
           getProjectHref(activeProjectIdRef.current, {
             env: activeEnvRef.current,
@@ -942,6 +1014,33 @@ export function ProjectWorkbenchView({
           { scroll: false }
         );
       }
+    },
+    [router]
+  );
+
+  const handleUrlCaseChange = useCallback(
+    (
+      nextCaseId: string,
+      nextRunIndex: number | null,
+      suiteIdOverride?: string
+    ) => {
+      const projId = activeProjectIdRef.current;
+      if (!projId) return;
+      const cleanCase = nextCaseId.trim();
+      const cleanRun = cleanCase ? nextRunIndex : null;
+      selectedCaseIdRef.current = cleanCase;
+      selectedRunIndexRef.current = cleanRun;
+      const nextSuite = (suiteIdOverride ?? activeSuiteIdRef.current).trim();
+      router.replace(
+        getProjectHref(projId, {
+          env: activeEnvRef.current,
+          suiteId: nextSuite || undefined,
+          jobId: selectedJobIdRef.current || undefined,
+          caseId: cleanCase || undefined,
+          runIndex: cleanRun ?? undefined,
+        }),
+        { scroll: false }
+      );
     },
     [router]
   );
@@ -1053,14 +1152,18 @@ export function ProjectWorkbenchView({
             activeSuiteId={activeSuiteId}
             selectedJobId={selectedJobId}
             activeJobId={activeJobId}
+            urlCaseId={rawCaseParam}
+            urlRunIndex={rawRunParam}
             overview={overview}
             overviewVersion={overviewVersion}
-            loading={overviewLoading}
             evalRunStore={evalRunStore}
             isEvalRunning={evalRunning}
             isStartingRun={startingRun}
             onSelectSuite={(sid) => {
               pendingNavJobIdRef.current = "";
+              selectedJobIdRef.current = "";
+              selectedCaseIdRef.current = "";
+              selectedRunIndexRef.current = null;
               router.replace(
                 getProjectHref(activeProject.id, {
                   env: activeEnv,
@@ -1071,15 +1174,19 @@ export function ProjectWorkbenchView({
             }}
             onSelectJobId={(jid) => {
               pendingNavJobIdRef.current = "";
+              selectedJobIdRef.current = jid;
+              selectedRunIndexRef.current = null;
               router.replace(
                 getProjectHref(activeProject.id, {
                   env: activeEnv,
                   suiteId: activeSuiteId || undefined,
                   jobId: jid || undefined,
+                  caseId: selectedCaseIdRef.current || undefined,
                 }),
                 { scroll: false }
               );
             }}
+            onUrlCaseChange={handleUrlCaseChange}
             onRefresh={() => {
               void loadOverview(
                 activeProject.id,
