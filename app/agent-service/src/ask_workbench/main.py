@@ -50,6 +50,51 @@ from .workspaces import ProjectEntry, ProjectRegistry, inspect_workspace_git
 
 logger = logging.getLogger(__name__)
 
+_EVAL_SSE_KEEPALIVE = ": keepalive\n\n"
+_EVAL_SSE_KEEPALIVE_INTERVAL_SECONDS = 8.0
+_EVAL_SSE_HEADERS = {
+    "Cache-Control": "no-cache, no-store, no-transform",
+    "Connection": "keep-alive",
+    "X-Accel-Buffering": "no",
+}
+
+
+async def iter_eval_job_sse_chunks(
+    eval_service: EvalService,
+    job_id: str,
+    *,
+    keepalive_interval: float = _EVAL_SSE_KEEPALIVE_INTERVAL_SECONDS,
+) -> AsyncIterator[str]:
+    ev_iter = eval_service.stream_job(job_id).__aiter__()
+    pending_next: asyncio.Task[dict[str, Any]] | None = None
+    try:
+        while True:
+            if pending_next is None:
+                pending_next = asyncio.create_task(ev_iter.__anext__())
+            done, _ = await asyncio.wait(
+                {pending_next},
+                timeout=keepalive_interval if keepalive_interval > 0 else None,
+            )
+            if not done:
+                yield _EVAL_SSE_KEEPALIVE
+                continue
+            task = pending_next
+            pending_next = None
+            try:
+                ev = task.result()
+            except StopAsyncIteration:
+                break
+            yield sse_format(ev)
+    finally:
+        if pending_next is not None and not pending_next.done():
+            pending_next.cancel()
+            with contextlib.suppress(asyncio.CancelledError, StopAsyncIteration, Exception):
+                await pending_next
+        aclose = getattr(ev_iter, "aclose", None)
+        if callable(aclose):
+            with contextlib.suppress(Exception):
+                await aclose()
+
 
 class ResolveEndpointRequest(BaseModel):
     target: str = ""
@@ -1062,14 +1107,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
-        async def _gen():
-            async for ev in eval_service.stream_job(job_id):
-                yield sse_format(ev)
-
         return StreamingResponse(
-            _gen(),
+            iter_eval_job_sse_chunks(eval_service, job_id),
             media_type="text/event-stream",
-            headers={"Cache-Control": "no-cache, no-transform", "X-Accel-Buffering": "no"},
+            headers=_EVAL_SSE_HEADERS,
         )
 
     @app.post("/eval/jobs/{job_id}/cancel")

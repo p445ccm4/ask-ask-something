@@ -149,7 +149,8 @@ export interface LiveCaseActivityInfo {
 export function getLiveCaseActivityInfo(
   liveSnapshot: EvalRunSnapshot,
   caseId: string,
-  progress: EvalCaseProgress | null | undefined
+  progress: EvalCaseProgress | null | undefined,
+  fallbackTurns?: readonly EvalTurnResult[]
 ): LiveCaseActivityInfo {
   if (!progress) {
     return {
@@ -165,13 +166,27 @@ export function getLiveCaseActivityInfo(
     caseId,
     progress.run_index
   );
-  const turns = tMap
+  const turns: EvalLiveTurnState[] = tMap
     ? Object.values(tMap).sort((a, b) => a.turn - b.turn)
-    : [];
+    : (fallbackTurns || []).map((t) => ({
+        case_id: caseId,
+        run_index: progress.run_index,
+        turn: t.turn,
+        question: t.question,
+        text: t.raw_response?.text || "",
+        sources: t.raw_response?.sources || [],
+        tool_events: t.raw_response?.tool_events || [],
+        eval_review: t.eval_review ?? null,
+        streaming: Boolean(t.streaming),
+        reviewing: Boolean(t.reviewing),
+      }));
   const reviewingTurnsCount = turns.filter((t) => Boolean(t.reviewing)).length;
 
   const activeTurn =
     (progress.current_turn && tMap ? tMap[progress.current_turn] : undefined) ??
+    (progress.current_turn
+      ? turns.find((t) => t.turn === progress.current_turn)
+      : undefined) ??
     turns.find((t) => t.streaming) ??
     turns[turns.length - 1];
 
@@ -245,6 +260,13 @@ export function getLiveSummaryOrFallback(
   if (liveSnapshot.summary) {
     return liveSnapshot.summary;
   }
+  if (
+    overviewSummary?.job_id &&
+    liveSnapshot.jobId &&
+    overviewSummary.job_id === liveSnapshot.jobId
+  ) {
+    return overviewSummary;
+  }
   // Initial starting state before SSE snapshot arrives: show clean zeroed stats
   // instead of flashing the prior completed run's metrics.
   const totalCases =
@@ -272,6 +294,117 @@ export function getLiveSummaryOrFallback(
     failing_ids: [],
     updated_at: null,
   };
+}
+
+export function deriveLiveProgressFromDetail(
+  detail: EvalCaseDetail | null | undefined,
+  selectedIterRun: number | null,
+  liveStatus: string,
+  totalCasesHint = 0,
+  runsRequestedHint = 1
+): EvalCaseProgress | null {
+  if (!detail || (liveStatus || "").toLowerCase() !== "running") {
+    return null;
+  }
+  const iters = detail.iterations || [];
+  const activeIter =
+    selectedIterRun !== null
+      ? iters.find((it) => it.run_index === selectedIterRun) || iters[0] || null
+      : iters[0] || null;
+  const turns = activeIter?.turns || detail.turns || [];
+  const streamingTurn = turns.find((t) => Boolean(t.streaming));
+  const reviewingTurn = turns.find((t) => Boolean(t.reviewing));
+  const iterStatus = (
+    activeIter?.status ||
+    detail.eval_review?.status ||
+    "PENDING"
+  ).toUpperCase();
+  const hasActiveStage = Boolean(activeIter?.live_stage);
+  const isAlreadyFinal =
+    (iterStatus === "PASS" || iterStatus === "PARTIAL" || iterStatus === "FAIL") &&
+    !hasActiveStage &&
+    !streamingTurn &&
+    !reviewingTurn;
+  if (isAlreadyFinal) {
+    return null;
+  }
+
+  const runIndex = activeIter?.run_index || 1;
+  const totalRuns = Math.max(1, runsRequestedHint || iters.length || 1);
+  const totalTurns =
+    activeIter?.total_turns ?? detail.turn_count ?? (turns.length || null);
+  const startedAt = activeIter?.started_at ?? null;
+
+  if (activeIter?.live_stage) {
+    return {
+      case_id: detail.id,
+      run_index: runIndex,
+      total_runs: totalRuns,
+      case_index: Math.max(0, (detail.sort_order || 1) - 1),
+      total_cases: totalCasesHint,
+      stage: activeIter.live_stage,
+      current_turn: activeIter.current_turn ?? streamingTurn?.turn ?? null,
+      total_turns: totalTurns,
+      started_at: startedAt,
+    };
+  }
+
+  if (streamingTurn) {
+    return {
+      case_id: detail.id,
+      run_index: runIndex,
+      total_runs: totalRuns,
+      case_index: Math.max(0, (detail.sort_order || 1) - 1),
+      total_cases: totalCasesHint,
+      stage: "running_turn",
+      current_turn: streamingTurn.turn,
+      total_turns: totalTurns,
+      started_at: startedAt,
+    };
+  }
+
+  if (reviewingTurn) {
+    return {
+      case_id: detail.id,
+      run_index: runIndex,
+      total_runs: totalRuns,
+      case_index: Math.max(0, (detail.sort_order || 1) - 1),
+      total_cases: totalCasesHint,
+      stage: "judging",
+      current_turn: reviewingTurn.turn,
+      total_turns: totalTurns,
+      started_at: startedAt,
+    };
+  }
+
+  return null;
+}
+
+export function applySelectedCaseFallbackProgress(
+  cases: readonly LiveMergedEvalCaseSummary[],
+  selectedCaseId: string,
+  fallbackProgress: EvalCaseProgress | null | undefined,
+  isViewingLiveRun: boolean
+): LiveMergedEvalCaseSummary[] {
+  if (!isViewingLiveRun || !selectedCaseId || !fallbackProgress) {
+    return cases as LiveMergedEvalCaseSummary[];
+  }
+  const targetLower = selectedCaseId.toLowerCase();
+  let changed = false;
+  const next = cases.map((c) => {
+    if (c.id.toLowerCase() !== targetLower) {
+      return c;
+    }
+    if (c.liveProgress || (c.status || "PENDING").toUpperCase() !== "PENDING") {
+      return c;
+    }
+    changed = true;
+    return {
+      ...c,
+      liveProgress: fallbackProgress,
+    };
+  });
+  return changed ? next : (cases as LiveMergedEvalCaseSummary[]);
 }
 
 export function mergeLiveCases(
@@ -337,10 +470,11 @@ export function mergeLiveCases(
       };
     }
 
-    if (liveProgress) {
+    const effectiveProgress = liveProgress ?? c.live_progress ?? null;
+    if (effectiveProgress) {
       return {
         ...c,
-        liveProgress,
+        liveProgress: effectiveProgress,
       };
     }
 

@@ -825,3 +825,145 @@ async def test_run_eval_batch_cancels_in_flight_judge_tasks_on_cancellation(
 
     assert judge_cancelled is True
 
+
+@pytest.mark.asyncio
+async def test_eval_service_overlays_live_progress_on_overview_and_query_cases_preserving_started_at(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    proj, service = _setup_env(tmp_path, project_id="proj-live-list")
+    db = service.db
+    suite = db.upsert_suite(
+        proj.id,
+        "dev",
+        "List Live Overlay Suite",
+        config={"endpoint": "https://agent.invalid/chat"},
+        is_default=True,
+    )
+    db.upsert_cases(
+        suite["id"],
+        [
+            {"id": "SCEN-01", "turns": [{"question": "Q1?", "expected_answer": "A1"}]},
+            {"id": "SCEN-02", "turns": [{"question": "Q2?", "expected_answer": "A2"}, {"question": "Q2b?", "expected_answer": "A2b"}]},
+        ],
+        replace_all=True,
+    )
+
+    mid_run = asyncio.Event()
+    finish_run = asyncio.Event()
+
+    async def fake_run_eval_batch(
+        *,
+        db: AskWorkbenchDB | None = None,
+        suite_id: str | None = None,
+        job_id: str | None = None,
+        on_case_complete: Any = None,
+        on_progress: Any = None,
+        on_turn_event: Any = None,
+        **kwargs: Any,
+    ) -> list[dict[str, Any]]:
+        on_progress(
+            {
+                "case_id": "SCEN-02",
+                "run_index": 1,
+                "total_runs": 1,
+                "case_index": 1,
+                "total_cases": 2,
+                "stage": "started",
+                "current_turn": 0,
+                "total_turns": 2,
+                "started_at": 1234.5,
+            }
+        )
+        # Subsequent stage update intentionally omits started_at
+        on_progress(
+            {
+                "case_id": "SCEN-02",
+                "run_index": 1,
+                "total_runs": 1,
+                "case_index": 1,
+                "total_cases": 2,
+                "stage": "running_turn",
+                "current_turn": 2,
+                "total_turns": 2,
+            }
+        )
+        on_turn_event(
+            {
+                "type": "turn_started",
+                "case_id": "SCEN-02",
+                "run_index": 1,
+                "turn": 2,
+                "total_turns": 2,
+                "question": "Q2b?",
+            }
+        )
+        mid_run.set()
+        await finish_run.wait()
+
+        rec2 = {
+            "id": "SCEN-02",
+            "eval_review": {"status": "PASS", "score": 1.0, "notes": "Done"},
+            "turns": [],
+        }
+        if db and suite_id and job_id:
+            db.record_case_result(suite_id=suite_id, case_id="SCEN-02", record=rec2, job_id=job_id, run_index=1)
+        on_case_complete(1, rec2)
+        return [rec2]
+
+    monkeypatch.setattr(eval_runner, "run_eval_batch", fake_run_eval_batch)
+
+    job = await service.start_run_job(proj, EvalRunRequest(suite_id=suite["id"]))
+    await mid_run.wait()
+
+    # Case detail iteration must retain initial started_at=1234.5
+    detail = service.get_case_detail(proj, "SCEN-02", "dev", suite_id=suite["id"], job_id=job.job_id)
+    it1 = detail["case"]["iterations"][0]
+    assert it1["live_stage"] == "running_turn"
+    assert it1["started_at"] == 1234.5
+
+    # get_overview & query_cases for this live job_id must include live_progress on SCEN-02 and not on SCEN-01
+    overview = service.get_overview(proj, "dev", suite_id=suite["id"], job_id=job.job_id)
+    ov_by_id = {c["id"]: c for c in overview["cases"]}
+    assert ov_by_id["SCEN-02"]["live_progress"]["stage"] == "running_turn"
+    assert ov_by_id["SCEN-02"]["live_progress"]["current_turn"] == 2
+    assert ov_by_id["SCEN-02"]["live_progress"]["started_at"] == 1234.5
+    assert ov_by_id["SCEN-01"].get("live_progress") is None
+
+    queried = service.query_cases(proj, "dev", suite_id=suite["id"], job_id=job.job_id)
+    q_by_id = {c["id"]: c for c in queried["cases"]}
+    assert q_by_id["SCEN-02"]["live_progress"]["stage"] == "running_turn"
+    assert q_by_id["SCEN-01"].get("live_progress") is None
+
+    finish_run.set()
+    if job._task is not None:
+        await job._task
+
+    after_q = service.query_cases(proj, "dev", suite_id=suite["id"], job_id=job.job_id)
+    after_by_id = {c["id"]: c for c in after_q["cases"]}
+    assert after_by_id["SCEN-02"].get("live_progress") is None
+
+
+@pytest.mark.asyncio
+async def test_iter_eval_job_sse_chunks_emits_keepalive_and_forwards_done() -> None:
+    from ask_workbench.main import iter_eval_job_sse_chunks
+
+    class _FakeEvalService:
+        async def stream_job(self, job_id: str):
+            yield {"type": "snapshot", "job_id": job_id}
+            await asyncio.sleep(0.08)
+            yield {"type": "done", "status": "completed", "exit_code": 0}
+
+    chunks: list[str] = []
+    async for chunk in iter_eval_job_sse_chunks(
+        _FakeEvalService(),  # type: ignore[arg-type]
+        "eval_ka",
+        keepalive_interval=0.02,
+    ):
+        chunks.append(chunk)
+
+    assert any('"type": "snapshot"' in c for c in chunks)
+    assert any(c == ": keepalive\n\n" for c in chunks)
+    assert any('"type": "done"' in c for c in chunks)
+
+

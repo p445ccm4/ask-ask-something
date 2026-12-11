@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { createEvalRunStore } from "./evalRunStore.ts";
 import {
+  applySelectedCaseFallbackProgress,
+  deriveLiveProgressFromDetail,
   formatCaseProgressBadge,
   getLiveCaseActivityInfo,
   getLiveCaseProgressPct,
@@ -422,5 +424,207 @@ test("mergeLiveCaseDetail strips stale prior-job answers when inspecting a Queue
   assert.equal(queuedDetail?.iterations?.length, 0);
   store.dispose();
 });
+
+test("mergeLiveCases picks up backend REST live_progress fallback when SSE caseProgressByCase is empty", () => {
+  const store = createEvalRunStore({ flushMs: 0 });
+  store.setStarting({
+    jobId: "eval_rest",
+    suiteId: "suite_1",
+    runsRequested: 1,
+    totalCases: 2,
+  });
+
+  const restProg = {
+    case_id: "SCEN-02",
+    run_index: 1,
+    total_runs: 1,
+    case_index: 1,
+    total_cases: 2,
+    stage: "running_turn",
+    current_turn: 2,
+    total_turns: 4,
+    started_at: 1700,
+  };
+
+  const cases = [
+    {
+      id: "SCEN-01",
+      sort_order: 1,
+      first_question: "Q1",
+      turn_count: 3,
+      tags: [],
+      status: "PENDING",
+      score: null,
+      notes: "",
+      updated_at: null,
+      job_id: "eval_old",
+      live_progress: { ...restProg, case_id: "SCEN-01" },
+    },
+    {
+      id: "SCEN-02",
+      sort_order: 2,
+      first_question: "Q2",
+      turn_count: 4,
+      tags: [],
+      status: "PENDING",
+      score: null,
+      notes: "",
+      updated_at: null,
+      job_id: "eval_rest",
+      live_progress: restProg,
+    },
+  ];
+
+  const merged = mergeLiveCases(cases, store.getSnapshot(), true);
+  // Stale prior job case must not leak old live_progress
+  assert.equal(merged[0].liveProgress ?? null, null);
+  // Current job's REST live_progress must surface on sidebar card
+  assert.equal(merged[1].liveProgress?.stage, "running_turn");
+  assert.equal(merged[1].liveProgress?.current_turn, 2);
+
+  // If overview.summary already belongs to eval_rest, preserve it instead of flashing zeros
+  const liveOverviewSummary = getLiveSummaryOrFallback(
+    store.getSnapshot(),
+    {
+      job_id: "eval_rest",
+      total_cases: 2,
+      evaluated_cases: 1,
+      pass_count: 1,
+      partial_count: 0,
+      fail_count: 0,
+      total_score: 1,
+      score_pct: 100,
+      failing_ids: [],
+    },
+    true
+  );
+  assert.equal(liveOverviewSummary?.evaluated_cases, 1);
+  assert.equal(liveOverviewSummary?.pass_count, 1);
+  store.dispose();
+});
+
+test("deriveLiveProgressFromDetail & applySelectedCaseFallbackProgress prevent Queued vs Streaming split-brain", () => {
+  const detail = {
+    id: "SCEN-02",
+    suite_id: "suite_1",
+    sort_order: 2,
+    turn_count: 4,
+    tags: [],
+    eval_review: { status: "PENDING", score: 0, notes: "" },
+    job_id: "eval_530f",
+    updated_at: null,
+    turns: [],
+    iterations: [
+      {
+        run_index: 1,
+        status: "PENDING",
+        score: 0,
+        notes: "",
+        eval_review: { status: "PENDING", score: 0, notes: "" },
+        live_stage: null,
+        current_turn: null,
+        total_turns: 4,
+        started_at: 1800,
+        turns: [
+          {
+            turn: 1,
+            question: "Turn 1",
+            expected: "Exp 1",
+            streaming: false,
+            reviewing: true,
+            raw_response: { text: "Storyline done", sources: [] },
+          },
+          {
+            turn: 2,
+            question: "Turn 2",
+            expected: "Exp 2",
+            streaming: true,
+            reviewing: false,
+            raw_response: { text: "", sources: [] },
+          },
+        ],
+      },
+    ],
+  };
+
+  // Non-live view -> null
+  assert.equal(deriveLiveProgressFromDetail(detail, 1, "idle", 2), null);
+
+  // Live running view -> derives running_turn at turn 2 from active turn states even when live_stage is omitted
+  const derived = deriveLiveProgressFromDetail(detail, 1, "running", 8);
+  assert.ok(derived);
+  assert.equal(derived.case_id, "SCEN-02");
+  assert.equal(derived.run_index, 1);
+  assert.equal(derived.stage, "running_turn");
+  assert.equal(derived.current_turn, 2);
+  assert.equal(derived.total_turns, 4);
+  assert.equal(derived.started_at, 1800);
+
+  // Apply fallback to sidebar cards so SCEN-02 cannot show Queued while detail is Streaming
+  const baseCases = [
+    {
+      id: "SCEN-01",
+      sort_order: 1,
+      first_question: "Q1",
+      turn_count: 3,
+      tags: [],
+      status: "PENDING",
+      score: null,
+      notes: "",
+      updated_at: null,
+      job_id: "eval_530f",
+    },
+    {
+      id: "SCEN-02",
+      sort_order: 2,
+      first_question: "Q2",
+      turn_count: 4,
+      tags: [],
+      status: "PENDING",
+      score: null,
+      notes: "",
+      updated_at: null,
+      job_id: "eval_530f",
+    },
+  ];
+  const synced = applySelectedCaseFallbackProgress(
+    baseCases,
+    "SCEN-02",
+    derived,
+    true
+  );
+  assert.equal(synced[0].liveProgress ?? null, null);
+  assert.equal(synced[1].liveProgress?.stage, "running_turn");
+  assert.equal(synced[1].liveProgress?.current_turn, 2);
+
+  // When only reviewing turns remain (streaming=false, reviewing=true), derive judging stage
+  const reviewingDetail = {
+    ...detail,
+    iterations: [
+      {
+        ...detail.iterations[0],
+        turns: [
+          {
+            turn: 1,
+            question: "Turn 1",
+            expected: "Exp 1",
+            streaming: false,
+            reviewing: true,
+            raw_response: { text: "Done", sources: [] },
+          },
+        ],
+      },
+    ],
+  };
+  const derivedReview = deriveLiveProgressFromDetail(
+    reviewingDetail,
+    1,
+    "running",
+    8
+  );
+  assert.equal(derivedReview?.stage, "judging");
+  assert.equal(derivedReview?.current_turn, 1);
+});
+
 
 
