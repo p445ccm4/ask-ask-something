@@ -18,6 +18,7 @@ import {
   Check,
   CheckCircle2,
   ChevronDown,
+  ChevronUp,
   Clock,
   Download,
   FileCode2,
@@ -243,6 +244,14 @@ function getBubbleToneClass(status?: string): string {
     return "border-solar-red/45 border-l-4 border-l-solar-red bg-solar-red/[0.04]";
   }
   return "border-bea-border bg-bea-card";
+}
+
+function getReviewBannerStripeClass(status?: string): string {
+  const s = (status || "PENDING").toUpperCase();
+  if (s === "PASS") return "border-l-bea-emerald";
+  if (s === "PARTIAL") return "border-l-solar-orange";
+  if (s === "FAIL") return "border-l-solar-red";
+  return "border-l-bea-border-strong";
 }
 
 function getSidebarCardToneClass(
@@ -6256,39 +6265,36 @@ export function EvalDashboard({
               {activeDraft.review &&
                 (() => {
                   const draftNotes = activeDraft.review.notes || "";
+                  if (!draftNotes) return null;
+                  if (activeDraft.turns.length <= 1 && showCommentsColumn) {
+                    return null;
+                  }
                   const canToggleDraftNotes =
                     draftNotes.length > 140 ||
                     draftNotes.includes("\n") ||
                     /\s\|\sTurn\s+\d+:/.test(draftNotes);
                   return (
                     <div
-                      className={`shrink-0 border-b border-bea-border bg-bea-surface-subtle/60 py-2 transition-[padding] duration-200 ease-out motion-reduce:transition-none ${
+                      className={`shrink-0 border-b border-bea-border bg-bea-card py-2 transition-[padding] duration-200 ease-out motion-reduce:transition-none ${
                         sidebarCollapsed ? "pr-4 pl-12" : "px-4"
                       }`}
                     >
-                      <div className="flex items-start gap-2 text-xs leading-snug text-bea-text-primary">
-                        <span
-                          title="AI Review"
-                          aria-label="AI Review"
-                          className="mt-0.5 inline-flex shrink-0 items-center text-bea-text-secondary"
-                        >
-                          <Scale
-                            className="size-3.5 shrink-0"
-                            aria-hidden="true"
-                          />
-                        </span>
-                        {renderStatusSemanticIcon(
-                          activeDraft.review.status,
-                          "mt-0.5 size-3.5"
-                        )}
-                        <div
-                          className={`min-w-0 flex-1 ${
-                            judgeSummaryExpanded
-                              ? "max-h-60 overflow-y-auto pr-1"
-                              : ""
-                          }`}
-                        >
-                          {draftNotes ? (
+                      <div
+                        className={`rounded-lg border border-bea-border border-l-[3px] bg-bea-surface-subtle px-3 py-2 ${getReviewBannerStripeClass(
+                          activeDraft.review.status
+                        )}`}
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="min-w-0 flex-1 space-y-1">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="inline-flex items-center gap-1.5 text-xs font-semibold leading-none text-bea-text-strong">
+                                <Scale
+                                  className="size-3.5 shrink-0 text-bea-text-secondary"
+                                  aria-hidden="true"
+                                />
+                                <span>AI Review</span>
+                              </span>
+                            </div>
                             <EvalMarkdown
                               content={draftNotes}
                               caseNotes
@@ -6296,23 +6302,40 @@ export function EvalDashboard({
                               clamped={!judgeSummaryExpanded}
                               className="text-xs text-bea-text-primary"
                             />
-                          ) : (
-                            <span className="font-medium text-bea-text-secondary">
-                              {activeDraft.review.status || "PENDING"}
-                            </span>
+                          </div>
+                          {canToggleDraftNotes && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setJudgeSummaryExpanded((prev) => !prev)
+                              }
+                              aria-expanded={judgeSummaryExpanded}
+                              aria-label={
+                                judgeSummaryExpanded
+                                  ? "Collapse AI Review"
+                                  : "Expand AI Review"
+                              }
+                              title={
+                                judgeSummaryExpanded
+                                  ? "Collapse AI Review"
+                                  : "Expand AI Review"
+                              }
+                              className="btn btn-sm btn-icon btn-ghost shrink-0 text-bea-text-secondary hover:text-bea-text-strong"
+                            >
+                              {judgeSummaryExpanded ? (
+                                <ChevronUp
+                                  className="size-3.5 shrink-0"
+                                  aria-hidden="true"
+                                />
+                              ) : (
+                                <ChevronDown
+                                  className="size-3.5 shrink-0"
+                                  aria-hidden="true"
+                                />
+                              )}
+                            </button>
                           )}
                         </div>
-                        {canToggleDraftNotes && (
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setJudgeSummaryExpanded((prev) => !prev)
-                            }
-                            className="shrink-0 cursor-pointer text-[11px] font-semibold text-solar-red hover:underline"
-                          >
-                            {judgeSummaryExpanded ? "Show less" : "Show more"}
-                          </button>
-                        )}
                       </div>
                     </div>
                   );
@@ -6497,6 +6520,13 @@ export function EvalDashboard({
                   const overallNotes =
                     displayCaseDetail.eval_review?.notes || "";
                   const hasMultiIters = activeIterations.length > 1;
+                  if (
+                    !hasMultiIters &&
+                    visibleTurns.length <= 1 &&
+                    showCommentsColumn
+                  ) {
+                    return null;
+                  }
                   const showRunNotes = Boolean(hasMultiIters && activeNotes);
                   const showOverallNotes = Boolean(
                     overallNotes && (!hasMultiIters || overallNotes !== activeNotes)
@@ -6511,89 +6541,113 @@ export function EvalDashboard({
                     /\s\|\sTurn\s+\d+:/.test(activeNotes) ||
                     /\s\|\sTurn\s+\d+:/.test(overallNotes);
                   if (!showRunNotes && !showOverallNotes) return null;
+                  const bannerStatus =
+                    (hasMultiIters
+                      ? activeIteration?.eval_review?.status
+                      : undefined) || displayCaseDetail.eval_review?.status;
                   return (
                     <div
-                      className={`shrink-0 border-b border-bea-border bg-bea-surface-subtle/60 py-2 transition-[padding] duration-200 ease-out motion-reduce:transition-none ${
+                      className={`shrink-0 border-b border-bea-border bg-bea-card py-2 transition-[padding] duration-200 ease-out motion-reduce:transition-none ${
                         sidebarCollapsed ? "pr-4 pl-12" : "px-4"
                       }`}
                     >
-                      <div className="flex items-start gap-2 text-xs leading-snug text-bea-text-primary">
-                        <span
-                          title="AI Review"
-                          aria-label="AI Review"
-                          className="mt-0.5 inline-flex shrink-0 items-center text-bea-text-secondary"
-                        >
-                          <Scale
-                            className="size-3.5 shrink-0"
-                            aria-hidden="true"
-                          />
-                        </span>
-                        <div
-                          className={`min-w-0 flex-1 space-y-1.5 ${
-                            judgeSummaryExpanded
-                              ? "max-h-60 overflow-y-auto pr-1"
-                              : ""
-                          }`}
-                        >
-                          {showRunNotes && activeIteration && (
-                            <div className="space-y-0.5">
-                              <div className="flex flex-wrap items-center gap-1.5 font-mono text-[11px] font-semibold text-bea-text-strong">
-                                {renderStatusSemanticIcon(
-                                  activeIteration.eval_review?.status,
-                                  "size-3.5"
-                                )}
-                                <span>
-                                  R{activeIteration.run_index} (
-                                  {activeIteration.eval_review?.status ||
-                                    "PENDING"}
-                                  {typeof activeIteration.eval_review?.score ===
-                                  "number"
-                                    ? ` · ${activeIteration.eval_review.score}`
-                                    : ""}
-                                  )
-                                </span>
-                              </div>
-                              <EvalMarkdown
-                                content={activeNotes}
-                                caseNotes
-                                compact
-                                clamped={!judgeSummaryExpanded}
-                                className="text-xs text-bea-text-primary"
-                              />
+                      <div
+                        className={`rounded-lg border border-bea-border border-l-[3px] bg-bea-surface-subtle px-3 py-2 ${getReviewBannerStripeClass(
+                          bannerStatus
+                        )}`}
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="min-w-0 flex-1 space-y-1.5">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="inline-flex items-center gap-1.5 text-xs font-semibold leading-none text-bea-text-strong">
+                                <Scale
+                                  className="size-3.5 shrink-0 text-bea-text-secondary"
+                                  aria-hidden="true"
+                                />
+                                <span>AI Review</span>
+                              </span>
                             </div>
-                          )}
-                          {showOverallNotes && (
-                            <div className="space-y-0.5">
-                              {hasMultiIters && (
-                                <div className="text-[11px] font-semibold text-bea-text-secondary">
-                                  Overall
+                            {showRunNotes && activeIteration && (
+                              <div className="space-y-1">
+                                <div className="flex flex-wrap items-center gap-1.5 font-mono text-[11px] font-semibold text-bea-text-strong">
+                                  {renderStatusSemanticIcon(
+                                    activeIteration.eval_review?.status,
+                                    "size-3.5"
+                                  )}
+                                  <span>
+                                    R{activeIteration.run_index} (
+                                    {activeIteration.eval_review?.status ||
+                                      "PENDING"}
+                                    {typeof activeIteration.eval_review
+                                      ?.score === "number"
+                                      ? ` · ${activeIteration.eval_review.score}`
+                                      : ""}
+                                    )
+                                  </span>
                                 </div>
+                                <EvalMarkdown
+                                  content={activeNotes}
+                                  caseNotes
+                                  compact
+                                  clamped={!judgeSummaryExpanded}
+                                  className="text-xs text-bea-text-primary"
+                                />
+                              </div>
+                            )}
+                            {showOverallNotes && (
+                              <div className="space-y-0.5">
+                                {hasMultiIters && (
+                                  <div className="text-[11px] font-semibold text-bea-text-secondary">
+                                    Overall
+                                  </div>
+                                )}
+                                <EvalMarkdown
+                                  content={overallNotes}
+                                  caseNotes
+                                  compact
+                                  clamped={!judgeSummaryExpanded}
+                                  className={`text-xs ${
+                                    hasMultiIters
+                                      ? "text-bea-text-secondary"
+                                      : "text-bea-text-primary"
+                                  }`}
+                                />
+                              </div>
+                            )}
+                          </div>
+                          {canToggleNotes && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setJudgeSummaryExpanded((prev) => !prev)
+                              }
+                              aria-expanded={judgeSummaryExpanded}
+                              aria-label={
+                                judgeSummaryExpanded
+                                  ? "Collapse AI Review"
+                                  : "Expand AI Review"
+                              }
+                              title={
+                                judgeSummaryExpanded
+                                  ? "Collapse AI Review"
+                                  : "Expand AI Review"
+                              }
+                              className="btn btn-sm btn-icon btn-ghost shrink-0 text-bea-text-secondary hover:text-bea-text-strong"
+                            >
+                              {judgeSummaryExpanded ? (
+                                <ChevronUp
+                                  className="size-3.5 shrink-0"
+                                  aria-hidden="true"
+                                />
+                              ) : (
+                                <ChevronDown
+                                  className="size-3.5 shrink-0"
+                                  aria-hidden="true"
+                                />
                               )}
-                              <EvalMarkdown
-                                content={overallNotes}
-                                caseNotes
-                                compact
-                                clamped={!judgeSummaryExpanded}
-                                className={`text-xs ${
-                                  hasMultiIters
-                                    ? "text-bea-text-secondary"
-                                    : "text-bea-text-primary"
-                                }`}
-                              />
-                            </div>
+                            </button>
                           )}
                         </div>
-                        {canToggleNotes && (
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setJudgeSummaryExpanded((prev) => !prev)
-                            }
-                            className="shrink-0 cursor-pointer text-[11px] font-semibold text-solar-red hover:underline"
-                          >
-                            {judgeSummaryExpanded ? "Show less" : "Show more"}
-                          </button>
-                        )}
                       </div>
                     </div>
                   );

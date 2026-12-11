@@ -850,7 +850,7 @@
 }
 
 .eval-markdown-clamped {
-  max-height: 2.5rem;
+  max-height: 2.25rem;
   overflow: hidden;
 }
 .eval-markdown-clamped > div > * + * {

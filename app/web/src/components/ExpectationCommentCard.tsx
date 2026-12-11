@@ -353,12 +353,9 @@ export const ExpectationCommentCard = React.memo(function ExpectationCommentCard
               } ${isStaleResult ? "opacity-70" : ""}`}
             >
               <div className="flex min-h-[20px] items-center justify-between gap-2">
-                <span
-                  title="AI Review"
-                  aria-label="AI Review"
-                  className="inline-flex shrink-0 items-center text-bea-text-secondary"
-                >
+                <span className="inline-flex shrink-0 items-center gap-1.5 text-xs font-semibold leading-none text-bea-text-secondary">
                   <Scale className="size-3.5 shrink-0" aria-hidden="true" />
+                  <span>AI Review</span>
                 </span>
 
                 {isReviewing ? (

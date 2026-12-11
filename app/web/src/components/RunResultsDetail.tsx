@@ -522,19 +522,26 @@ export function RunResultsDetail({
                     )}
 
                     {c.notes && (
-                      <div className="flex items-start gap-2 rounded-md border border-dotted border-bea-border-strong/70 bg-bea-surface-subtle/75 px-2.5 py-1.5 text-[11px] leading-relaxed text-bea-text-secondary">
-                        <span
-                          title="AI Review"
-                          aria-label="AI Review"
-                          className="mt-0.5 inline-flex shrink-0 items-center text-bea-text-secondary"
-                        >
-                          <Scale className="size-3.5 shrink-0" aria-hidden="true" />
-                        </span>
+                      <div
+                        className={`space-y-1 rounded-lg border border-bea-border border-l-[3px] bg-bea-surface-subtle px-3 py-2 text-xs text-bea-text-secondary ${
+                          st === "PASS"
+                            ? "border-l-bea-emerald"
+                            : st === "PARTIAL"
+                            ? "border-l-solar-orange"
+                            : st === "FAIL"
+                            ? "border-l-solar-red"
+                            : "border-l-bea-border-strong"
+                        }`}
+                      >
+                        <div className="inline-flex items-center gap-1.5 text-xs font-semibold leading-none text-bea-text-strong">
+                          <Scale className="size-3.5 shrink-0 text-bea-text-secondary" aria-hidden="true" />
+                          <span>AI Review</span>
+                        </div>
                         <EvalMarkdown
                           content={c.notes}
                           caseNotes
                           compact
-                          className="min-w-0 flex-1 text-[11px] text-bea-text-secondary"
+                          className="min-w-0 text-xs text-bea-text-secondary"
                         />
                       </div>
                     )}
