@@ -64,6 +64,8 @@ import {
 } from "@/components/EvalTranscriptCanvas";
 import { ExpectationCommentCard } from "@/components/ExpectationCommentCard";
 import { LatestRunSummaryPane } from "@/components/LatestRunSummaryPane";
+import { LiveCaseStageStepper } from "@/components/LiveCaseStageStepper";
+import { LiveElapsedTimer } from "@/components/LiveElapsedTimer";
 import { LiveRunBanner } from "@/components/LiveRunBanner";
 import { RunResultsDetail } from "@/components/RunResultsDetail";
 import { SuiteSwitcher } from "@/components/SuiteSwitcher";
@@ -117,6 +119,7 @@ import {
 } from "@/lib/evalTranscriptAdapter";
 import {
   formatCaseProgressBadge,
+  getLiveCaseActivityInfo,
   getLiveSummaryOrFallback,
   mergeLiveCaseDetail,
   mergeLiveCases,
@@ -1233,6 +1236,29 @@ export function EvalDashboard({
     return () => clearTimeout(t);
   }, [isViewingLiveRun, selectedCaseId, liveSnapshot.lastCompletedCase]);
 
+  const [recentlyCompletedCase, setRecentlyCompletedCase] = useState<{
+    caseId: string;
+    status: string;
+  } | null>(null);
+
+  useEffect(() => {
+    if (!isViewingLiveRun || !liveSnapshot.lastCompletedCase) return;
+    const { caseId } = liveSnapshot.lastCompletedCase;
+    const status =
+      liveSnapshot.caseResultsById[caseId]?.case_summary?.status || "PASS";
+    setRecentlyCompletedCase({ caseId, status });
+    const t = window.setTimeout(() => {
+      setRecentlyCompletedCase((prev) =>
+        prev?.caseId === caseId ? null : prev
+      );
+    }, 900);
+    return () => window.clearTimeout(t);
+  }, [
+    isViewingLiveRun,
+    liveSnapshot.lastCompletedCase,
+    liveSnapshot.caseResultsById,
+  ]);
+
   const openRunHistoryModal = useCallback(
     (tab: "logs" | "compare" = "logs") => {
       setHistoryTab(tab);
@@ -1882,6 +1908,7 @@ export function EvalDashboard({
           expectationEdited={Boolean(turn.expectation_edited)}
           editable={false}
           review={turn.eval_review}
+          reviewing={Boolean(turn.reviewing)}
         />
       );
     },
@@ -1905,8 +1932,12 @@ export function EvalDashboard({
       const isTurnStreaming = "streaming" in turn && Boolean(turn.streaming);
       const rawSt = (trRev?.status || "PENDING").toUpperCase();
       const st = rawSt === "PENDING_REVIEW" ? "PENDING" : rawSt;
-      const botToneClass = isTurnStreaming
-        ? "animate-pulse text-solar-orange"
+      const hasEvaluatedStatus =
+        st === "PASS" || st === "PARTIAL" || st === "FAIL";
+      const isTurnReviewing =
+        !isTurnStreaming && Boolean(turn.reviewing) && !hasEvaluatedStatus;
+      const botToneClass = isTurnStreaming || isTurnReviewing
+        ? "text-solar-orange"
         : !showCommentsColumn
         ? st === "PASS"
           ? "text-bea-emerald"
@@ -1923,12 +1954,23 @@ export function EvalDashboard({
             aria-hidden="true"
           />
           <span className="font-semibold text-bea-text-strong">Assistant</span>
-          {isTurnStreaming && (
+          {isTurnStreaming ? (
             <span className="inline-flex items-center gap-1 text-[11px] font-medium text-solar-orange">
-              <span className="size-1.5 animate-pulse rounded-full bg-solar-orange" />
+              <Loader2
+                className="size-3 shrink-0 animate-spin motion-reduce:animate-none"
+                aria-hidden="true"
+              />
               <span>Streaming</span>
             </span>
-          )}
+          ) : isTurnReviewing ? (
+            <span className="inline-flex items-center gap-1 text-[11px] font-medium text-solar-orange">
+              <Loader2
+                className="size-3 shrink-0 animate-spin motion-reduce:animate-none"
+                aria-hidden="true"
+              />
+              <span>AI Reviewing...</span>
+            </span>
+          ) : null}
         </>
       );
     },
@@ -1953,6 +1995,17 @@ export function EvalDashboard({
       const rawSt = (trRev?.status || "PENDING").toUpperCase();
       const st = rawSt === "PENDING_REVIEW" ? "PENDING" : rawSt;
       if (!st || (isTurnStreaming && st === "PENDING")) return null;
+      if (!isTurnStreaming && Boolean(turn.reviewing) && st === "PENDING") {
+        return (
+          <span className="inline-flex items-center gap-1 text-xs leading-none font-medium text-solar-orange">
+            <Loader2
+              className="size-3.5 shrink-0 animate-spin motion-reduce:animate-none"
+              aria-hidden="true"
+            />
+            <span>AI Reviewing...</span>
+          </span>
+        );
+      }
       const hasEvaluatedStatus =
         st === "PASS" || st === "PARTIAL" || st === "FAIL";
       const formattedScore =
@@ -4404,10 +4457,10 @@ export function EvalDashboard({
                       </span>
                     )}
                     {isViewingLiveRun && activeCaseSummary?.liveProgress && (
-                      <span className="tag tag-neutral py-0 font-mono text-[10px] font-normal">
-                        <span
+                      <span className="inline-flex items-center gap-1.5 font-mono text-[11px] leading-none font-semibold text-solar-orange">
+                        <Loader2
                           aria-hidden="true"
-                          className="size-1.5 shrink-0 animate-pulse rounded-full bg-solar-orange"
+                          className="size-3.5 shrink-0 animate-spin motion-reduce:animate-none"
                         />
                         <span>
                           {formatCaseProgressBadge(
@@ -5834,6 +5887,21 @@ export function EvalDashboard({
                         !liveProg &&
                         (c.status || "PENDING").toUpperCase() === "PENDING" &&
                         liveSnapshot.status === "running";
+                      const activity = liveProg
+                        ? getLiveCaseActivityInfo(liveSnapshot, c.id, liveProg)
+                        : null;
+                      const isRecentlyCompleted =
+                        isViewingLiveRun &&
+                        recentlyCompletedCase?.caseId.toLowerCase() ===
+                          c.id.toLowerCase();
+                      const completionFlashClass = isRecentlyCompleted
+                        ? recentlyCompletedCase!.status.toUpperCase() === "PASS"
+                          ? "ag-animate-step-done"
+                          : recentlyCompletedCase!.status.toUpperCase() ===
+                            "FAIL"
+                          ? "ag-animate-step-error"
+                          : "ag-animate-pill-fade"
+                        : "";
                       const multiRunTotal =
                         isViewingLiveRun && liveSnapshot.runsRequested > 1
                           ? liveSnapshot.runsRequested
@@ -5869,30 +5937,40 @@ export function EvalDashboard({
                             isSelected,
                             Boolean(liveProg),
                             false
-                          )} ${isArchivedCase && !isSelected ? "border-dashed opacity-90" : ""}`}
+                          )} ${completionFlashClass} ${
+                            isArchivedCase && !isSelected
+                              ? "border-dashed opacity-90"
+                              : ""
+                          }`}
                         >
                           <div className="flex items-center justify-between gap-2">
                             <div className="flex min-w-0 items-center gap-1.5">
                               <div className="relative flex size-4 shrink-0 items-center justify-center">
-                                <span
-                                  aria-hidden="true"
-                                  title={
-                                    liveProg
-                                      ? `Running: ${liveBadge}`
-                                      : `Status: ${c.status || "PENDING"}`
-                                  }
-                                  className={`size-2 shrink-0 rounded-full transition-opacity ${
-                                    liveProg
-                                      ? "animate-pulse bg-solar-orange"
-                                      : getStatusDotClass(c.status)
-                                  } ${
-                                    showCheckboxAndActions
-                                      ? isChecked
-                                        ? "opacity-0"
-                                        : "opacity-100 group-hover/case-card:opacity-0 group-focus-visible/case-card:opacity-0 group-focus-within/case-card:opacity-0 [@media(hover:none)]:opacity-0"
-                                      : "opacity-100"
-                                  }`}
-                                />
+                                {liveProg ? (
+                                  <Loader2
+                                    aria-hidden="true"
+                                    className="size-3.5 shrink-0 animate-spin text-solar-orange motion-reduce:animate-none"
+                                  />
+                                ) : isQueuedLive ? (
+                                  <Clock
+                                    aria-hidden="true"
+                                    className="size-3.5 shrink-0 text-bea-text-secondary"
+                                  />
+                                ) : (
+                                  <span
+                                    aria-hidden="true"
+                                    title={`Status: ${c.status || "PENDING"}`}
+                                    className={`size-2 shrink-0 rounded-full transition-opacity ${getStatusDotClass(
+                                      c.status
+                                    )} ${
+                                      showCheckboxAndActions
+                                        ? isChecked
+                                          ? "opacity-0"
+                                          : "opacity-100 group-hover/case-card:opacity-0 group-focus-visible/case-card:opacity-0 group-focus-within/case-card:opacity-0 [@media(hover:none)]:opacity-0"
+                                        : "opacity-100"
+                                    }`}
+                                  />
+                                )}
                                 {showCheckboxAndActions && (
                                   <label
                                     onClick={(e) => e.stopPropagation()}
@@ -5925,12 +6003,12 @@ export function EvalDashboard({
                                 </span>
                               )}
                               {liveBadge ? (
-                                <span className="tag tag-neutral shrink-0 py-0 font-mono text-[10px] font-normal">
-                                  <span>{liveBadge}</span>
+                                <span className="shrink-0 font-mono text-[11px] leading-none font-semibold text-solar-orange">
+                                  {liveBadge}
                                 </span>
                               ) : isQueuedLive ? (
-                                <span className="tag tag-neutral shrink-0 py-0 text-[10px] font-normal">
-                                  <span>Queued</span>
+                                <span className="shrink-0 text-[11px] leading-none font-medium text-bea-text-secondary">
+                                  Queued
                                 </span>
                               ) : multiRunTotal > 1 && (c.runs_count || 0) > 0 ? (
                                 <span className="shrink-0 font-mono text-[10px] text-bea-text-secondary tabular-nums">
@@ -5938,27 +6016,53 @@ export function EvalDashboard({
                                 </span>
                               ) : null}
                             </div>
-                            <span
-                              className={`shrink-0 font-mono text-sm font-extrabold tabular-nums ${getCaseScoreToneClass(
-                                c.score,
-                                c.status
-                              )}`}
-                            >
-                              {typeof c.score === "number" ? c.score : "—"}
-                            </span>
+                            {liveProg && typeof c.score !== "number" ? (
+                              <LiveElapsedTimer
+                                startedAt={activity?.startedAt}
+                                active
+                                className="shrink-0 font-mono text-[11px] font-semibold text-bea-text-secondary tabular-nums"
+                              />
+                            ) : (
+                              <span
+                                className={`shrink-0 font-mono text-sm font-extrabold tabular-nums ${getCaseScoreToneClass(
+                                  c.score,
+                                  c.status
+                                )}`}
+                              >
+                                {typeof c.score === "number" ? c.score : "—"}
+                              </span>
+                            )}
                           </div>
 
                           <div className="line-clamp-2 text-xs leading-snug font-medium text-bea-text-strong">
                             {c.first_question || "(No question)"}
                           </div>
 
+                          {liveProg && activity && (
+                            <div className="h-0.5 w-full overflow-hidden rounded bg-bea-border/70">
+                              <div
+                                className="h-full rounded bg-solar-orange transition-[width] duration-300 ease-out motion-reduce:transition-none"
+                                style={{ width: `${activity.pct}%` }}
+                              />
+                            </div>
+                          )}
+
                           <div className="flex items-center justify-between gap-2 text-[11px] text-bea-text-secondary">
                             <span className="shrink-0">
-                              {c.turn_count} {c.turn_count === 1 ? "turn" : "turns"}
+                              {c.turn_count}{" "}
+                              {c.turn_count === 1 ? "turn" : "turns"}
                             </span>
-                            {c.notes && (
+                            {liveProg && activity?.subtitle ? (
+                              <span className="truncate font-medium text-bea-text-primary">
+                                {activity.subtitle}
+                              </span>
+                            ) : c.notes ? (
                               <span className="truncate">{c.notes}</span>
-                            )}
+                            ) : isQueuedLive ? (
+                              <span className="truncate">
+                                Waiting in queue...
+                              </span>
+                            ) : null}
                           </div>
                           {((!effectiveJobId &&
                             (c.job_id ||
@@ -6494,6 +6598,43 @@ export function EvalDashboard({
                     </div>
                   );
                 })()}
+
+              {isViewingLiveRun && activeCaseSummary?.liveProgress ? (
+                <LiveCaseStageStepper
+                  progress={activeCaseSummary.liveProgress}
+                  turns={visibleTurns}
+                  totalTurns={
+                    activeCaseSummary.liveProgress.total_turns || caseTurnCount
+                  }
+                  sidebarCollapsed={sidebarCollapsed}
+                />
+              ) : isViewingLiveRun &&
+                liveSnapshot.status === "running" &&
+                !activeCaseSummary?.liveProgress &&
+                (activeCaseSummary?.status || "PENDING").toUpperCase() ===
+                  "PENDING" ? (
+                <div
+                  role="status"
+                  aria-live="polite"
+                  className={`flex shrink-0 items-center justify-between gap-3 border-b border-bea-border bg-bea-surface-subtle/75 py-2 text-xs text-bea-text-secondary transition-[padding] duration-200 ease-out motion-reduce:transition-none ${
+                    sidebarCollapsed ? "pr-4 pl-12" : "px-4"
+                  }`}
+                >
+                  <div className="flex min-w-0 items-center gap-2">
+                    <Clock
+                      className="size-3.5 shrink-0 text-bea-text-secondary"
+                      aria-hidden="true"
+                    />
+                    <span className="font-semibold text-bea-text-strong">
+                      Queued
+                    </span>
+                    <span className="truncate">
+                      Waiting for an active test slot. Live turns and AI review
+                      will stream here automatically.
+                    </span>
+                  </div>
+                </div>
+              ) : null}
 
               <EvalTranscriptCanvas
                 conversationKey={`case:${displayCaseDetail.id}:${activeIteration?.run_index ?? "latest"}`}

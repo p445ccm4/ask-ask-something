@@ -754,6 +754,7 @@ class EvalService:
                                 or {"status": "PENDING", "score": 0.0, "notes": ""}
                             ),
                             "streaming": bool(live_t.get("streaming")),
+                            "reviewing": bool(live_t.get("reviewing")),
                         }
                     )
                 else:
@@ -785,6 +786,7 @@ class EvalService:
                             or {"status": "PENDING", "score": 0.0, "notes": ""}
                         ),
                         "streaming": bool(live_t.get("streaming")),
+                        "reviewing": bool(live_t.get("reviewing")),
                     }
                 )
 
@@ -1897,6 +1899,7 @@ class EvalService:
                     "tool_events": [],
                     "sources": [],
                     "streaming": True,
+                    "reviewing": False,
                 }
                 if job._subscribers:
                     job.publish(
@@ -1917,12 +1920,13 @@ class EvalService:
                 pending_deltas.pop((cid, r_idx, t_num), None)
                 entry = turn_map.setdefault(
                     t_num,
-                    {"turn": t_num, "text": "", "tool_events": [], "sources": [], "streaming": True},
+                    {"turn": t_num, "text": "", "tool_events": [], "sources": [], "streaming": True, "reviewing": False},
                 )
                 entry["text"] = ""
                 entry["tool_events"] = []
                 entry["sources"] = []
                 entry["streaming"] = True
+                entry["reviewing"] = False
                 if job._subscribers:
                     job.publish(
                         {
@@ -1937,7 +1941,7 @@ class EvalService:
                 if delta:
                     entry = turn_map.setdefault(
                         t_num,
-                        {"turn": t_num, "text": "", "tool_events": [], "sources": [], "streaming": True},
+                        {"turn": t_num, "text": "", "tool_events": [], "sources": [], "streaming": True, "reviewing": False},
                     )
                     entry["text"] = f"{entry.get('text', '')}{delta}"
                     if job._subscribers:
@@ -1947,7 +1951,7 @@ class EvalService:
                 if tev is not None:
                     entry = turn_map.setdefault(
                         t_num,
-                        {"turn": t_num, "text": "", "tool_events": [], "sources": [], "streaming": True},
+                        {"turn": t_num, "text": "", "tool_events": [], "sources": [], "streaming": True, "reviewing": False},
                     )
                     entry.setdefault("tool_events", []).append(tev)
                     if job._subscribers:
@@ -1964,7 +1968,7 @@ class EvalService:
                 srcs = list(ev.get("sources") or [])
                 entry = turn_map.setdefault(
                     t_num,
-                    {"turn": t_num, "text": "", "tool_events": [], "sources": [], "streaming": True},
+                    {"turn": t_num, "text": "", "tool_events": [], "sources": [], "streaming": True, "reviewing": False},
                 )
                 entry["sources"] = srcs
                 if job._subscribers:
@@ -1998,6 +2002,7 @@ class EvalService:
                             }
                         )
                 prev_entry = turn_map.get(t_num) or {}
+                is_reviewing = bool(ev.get("reviewing"))
                 turn_map[t_num] = {
                     **prev_entry,
                     "turn": t_num,
@@ -2018,6 +2023,7 @@ class EvalService:
                     "error": raw_r.get("error"),
                     "eval_review": tr.get("eval_review"),
                     "streaming": False,
+                    "reviewing": is_reviewing,
                 }
                 if job._subscribers:
                     job.publish(
@@ -2031,6 +2037,39 @@ class EvalService:
                             "tool_events": turn_map[t_num]["tool_events"],
                             "error": turn_map[t_num].get("error"),
                             "eval_review": turn_map[t_num].get("eval_review"),
+                            "reviewing": is_reviewing,
+                        }
+                    )
+            elif ev_type == "turn_review_started":
+                entry = turn_map.setdefault(
+                    t_num,
+                    {"turn": t_num, "text": "", "tool_events": [], "sources": [], "streaming": False},
+                )
+                entry["reviewing"] = True
+                if job._subscribers:
+                    job.publish(
+                        {
+                            "type": "turn_review_started",
+                            "case_id": cid,
+                            "run_index": r_idx,
+                            "turn": t_num,
+                        }
+                    )
+            elif ev_type == "turn_reviewed":
+                entry = turn_map.setdefault(
+                    t_num,
+                    {"turn": t_num, "text": "", "tool_events": [], "sources": [], "streaming": False},
+                )
+                entry["eval_review"] = ev.get("eval_review")
+                entry["reviewing"] = False
+                if job._subscribers:
+                    job.publish(
+                        {
+                            "type": "turn_reviewed",
+                            "case_id": cid,
+                            "run_index": r_idx,
+                            "turn": t_num,
+                            "eval_review": entry["eval_review"],
                         }
                     )
 

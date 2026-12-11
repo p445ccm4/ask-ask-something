@@ -462,3 +462,366 @@ async def test_stream_job_reconnect_replays_live_snapshot_and_case_detail_overla
     assert text_buf == "Partial answer!"
     assert replayed_events[-1]["type"] == "done"
     assert replayed_events[-1]["status"] == "completed"
+
+
+@pytest.mark.asyncio
+async def test_run_eval_batch_overlapping_per_turn_review_and_adk_final_hold(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    db = AskWorkbenchDB(tmp_path / "workbench.db")
+    created = db.create_project("OverlapProj", {"dev": str(tmp_path)}, project_id="proj-overlap")
+    suite = db.upsert_suite(
+        created["id"],
+        "dev",
+        "Overlap Suite",
+        config={
+            "endpoint": "https://agent.invalid/adk",
+            "request": {"format": "adk-reasoning-engine", "create_session": True},
+        },
+        is_default=True,
+    )
+    db.upsert_cases(
+        suite["id"],
+        [
+            {
+                "id": "C-MULTI",
+                "turns": [
+                    {"question": "Turn 1?", "expected_answer": "Ans 1"},
+                    {"question": "Turn 2?", "expected_answer": "Ans 2"},
+                ],
+            }
+        ],
+        replace_all=True,
+    )
+
+    turn1_judge_started = asyncio.Event()
+    turn2_judge_saw_session_summary = False
+    timeline: list[str] = []
+
+    async def fake_build_auth(*args: Any, **kwargs: Any) -> dict[str, str]:
+        return {}
+
+    async def fake_get_judge_client(*args: Any, **kwargs: Any) -> object:
+        return object()
+
+    async def fake_create_session(*args: Any, **kwargs: Any) -> str:
+        timeline.append("create_session")
+        return "sess-123"
+
+    async def fake_get_session(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        timeline.append("get_session")
+        return {"state": {"exported_presentations": [{"filename": "deck.pptx", "verification_receipt": {"ok": True}}]}}
+
+    async def fake_delete_session(*args: Any, **kwargs: Any) -> None:
+        timeline.append("delete_session")
+
+    async def fake_execute_turn(
+        *,
+        question: str,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        if question == "Turn 1?":
+            timeline.append("exec_turn_1")
+            return {"raw_response": {"text": "Ans 1", "sources": []}}
+        timeline.append("exec_turn_2_start")
+        # Wait to prove Turn 1 judge starts while Turn 2 is executing!
+        await asyncio.wait_for(turn1_judge_started.wait(), timeout=2.0)
+        timeline.append("exec_turn_2_end")
+        return {"raw_response": {"text": "Ans 2", "sources": []}}
+
+    async def fake_evaluate_turn_result(
+        *,
+        record: dict[str, Any],
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        nonlocal turn2_judge_saw_session_summary
+        t_num = int(record.get("turn") or 0)
+        timeline.append(f"judge_start_t{t_num}")
+        if t_num == 1:
+            turn1_judge_started.set()
+            await asyncio.sleep(0.02)
+            timeline.append("judge_end_t1")
+            return {"status": "PASS", "score": 1.0, "notes": "T1 good"}
+        turn2_judge_saw_session_summary = bool(
+            (record.get("raw_response") or {}).get("session_state_summary")
+        )
+        timeline.append("judge_end_t2")
+        return {"status": "PASS", "score": 1.0, "notes": "T2 good with receipt"}
+
+    monkeypatch.setattr(eval_runner, "_build_auth_headers_async", fake_build_auth)
+    monkeypatch.setattr(eval_runner, "_get_judge_client_async", fake_get_judge_client)
+    monkeypatch.setattr(eval_runner, "_create_adk_session", fake_create_session)
+    monkeypatch.setattr(eval_runner, "_get_adk_session", fake_get_session)
+    monkeypatch.setattr(eval_runner, "_delete_adk_session", fake_delete_session)
+    monkeypatch.setattr(eval_runner, "execute_turn", fake_execute_turn)
+    monkeypatch.setattr(eval_runner, "evaluate_turn_result", fake_evaluate_turn_result)
+
+    progress_events: list[dict[str, Any]] = []
+    turn_events: list[dict[str, Any]] = []
+
+    results = await eval_runner.run_eval_batch(
+        config={
+            "endpoint": "https://agent.invalid/adk",
+            "request": {"format": "adk-reasoning-engine", "create_session": True},
+        },
+        evaluate=True,
+        db=db,
+        suite_id=suite["id"],
+        fixtures_dir=tmp_path / "fixtures",
+        artifacts_dir=tmp_path / "artifacts",
+        on_progress=progress_events.append,
+        on_turn_event=turn_events.append,
+    )
+
+    assert len(results) == 1
+    assert results[0]["eval_review"]["status"] == "PASS"
+    assert turn2_judge_saw_session_summary is True
+
+    # Verify overlapping timing: judge_start_t1 occurred before exec_turn_2_end,
+    # while judge_start_t2 waited until after get_session.
+    assert timeline.index("judge_start_t1") < timeline.index("exec_turn_2_end")
+    assert timeline.index("get_session") < timeline.index("judge_start_t2")
+
+    stages = [ev["stage"] for ev in progress_events]
+    assert stages == [
+        "started",
+        "creating_session",
+        "running_turn",
+        "running_turn",
+        "inspecting_artifacts",
+        "judging",
+    ]
+
+    t1_comp = next(
+        ev for ev in turn_events if ev["type"] == "turn_completed" and ev["turn"] == 1
+    )
+    t2_comp = next(
+        ev for ev in turn_events if ev["type"] == "turn_completed" and ev["turn"] == 2
+    )
+    assert t1_comp["reviewing"] is True
+    assert t2_comp["reviewing"] is False
+
+    ev_pairs = [(ev["type"], ev.get("turn")) for ev in turn_events]
+    assert ("turn_review_started", 2) in ev_pairs
+    assert ("turn_reviewed", 1) in ev_pairs
+    assert ("turn_reviewed", 2) in ev_pairs
+
+
+@pytest.mark.asyncio
+async def test_eval_service_streams_turn_review_events_and_reconnect_snapshot(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    proj, service = _setup_env(tmp_path, project_id="proj-review-sse")
+    db = service.db
+    suite = db.upsert_suite(
+        proj.id,
+        "dev",
+        "Review SSE Suite",
+        config={"endpoint": "https://agent.invalid/chat"},
+        is_default=True,
+    )
+    db.upsert_cases(
+        suite["id"],
+        [{"id": "C-REV", "turns": [{"question": "Q1?", "expected_answer": "A1"}]}],
+        replace_all=True,
+    )
+
+    mid_review_reached = asyncio.Event()
+    finish_review = asyncio.Event()
+
+    async def fake_run_eval_batch(
+        *,
+        db: AskWorkbenchDB | None = None,
+        suite_id: str | None = None,
+        job_id: str | None = None,
+        on_case_complete: Any = None,
+        on_progress: Any = None,
+        on_turn_event: Any = None,
+        **kwargs: Any,
+    ) -> list[dict[str, Any]]:
+        on_progress(
+            {
+                "case_id": "C-REV",
+                "run_index": 1,
+                "total_runs": 1,
+                "case_index": 1,
+                "total_cases": 1,
+                "stage": "running_turn",
+                "current_turn": 1,
+                "total_turns": 1,
+            }
+        )
+        on_turn_event(
+            {
+                "type": "turn_started",
+                "case_id": "C-REV",
+                "run_index": 1,
+                "turn": 1,
+                "total_turns": 1,
+                "question": "Q1?",
+                "expected": "A1",
+            }
+        )
+        turn_rec = {
+            "turn": 1,
+            "question": "Q1?",
+            "expected": "A1",
+            "raw_response": {"text": "A1", "sources": []},
+            "eval_review": {"status": "PENDING_REVIEW", "score": 0.0, "notes": ""},
+        }
+        on_turn_event(
+            {
+                "type": "turn_completed",
+                "case_id": "C-REV",
+                "run_index": 1,
+                "turn": 1,
+                "turn_record": turn_rec,
+                "reviewing": False,
+            }
+        )
+        on_progress(
+            {
+                "case_id": "C-REV",
+                "run_index": 1,
+                "total_runs": 1,
+                "case_index": 1,
+                "total_cases": 1,
+                "stage": "judging",
+                "current_turn": 1,
+                "total_turns": 1,
+            }
+        )
+        on_turn_event(
+            {
+                "type": "turn_review_started",
+                "case_id": "C-REV",
+                "run_index": 1,
+                "turn": 1,
+            }
+        )
+        mid_review_reached.set()
+        await finish_review.wait()
+
+        reviewed = {"status": "PASS", "score": 1.0, "notes": "Reviewed live"}
+        on_turn_event(
+            {
+                "type": "turn_reviewed",
+                "case_id": "C-REV",
+                "run_index": 1,
+                "turn": 1,
+                "eval_review": reviewed,
+            }
+        )
+        rec = {
+            "id": "C-REV",
+            "eval_review": reviewed,
+            "turns": [{**turn_rec, "eval_review": reviewed}],
+        }
+        if db and suite_id and job_id:
+            db.record_case_result(
+                suite_id=suite_id, case_id="C-REV", record=rec, job_id=job_id, run_index=1
+            )
+        on_case_complete(1, rec)
+        return [rec]
+
+    monkeypatch.setattr(eval_runner, "run_eval_batch", fake_run_eval_batch)
+
+    job = await service.start_run_job(proj, EvalRunRequest(suite_id=suite["id"]))
+    await mid_review_reached.wait()
+
+    # Check REST overlay while turn is reviewing
+    detail = service.get_case_detail(proj, "C-REV", "dev", suite_id=suite["id"], job_id=job.job_id)
+    it1 = detail["case"]["iterations"][0]
+    assert it1["live_stage"] == "judging"
+    assert it1["turns"][0]["reviewing"] is True
+
+    received: list[dict[str, Any]] = []
+    async for ev in service.stream_job(job.job_id):
+        received.append(ev)
+        if ev["type"] == "snapshot":
+            assert ev["live_turns"][0]["reviewing"] is True
+            finish_review.set()
+
+    rev_ev = next(ev for ev in received if ev["type"] == "turn_reviewed")
+    assert rev_ev["turn"] == 1
+    assert rev_ev["eval_review"]["status"] == "PASS"
+
+
+@pytest.mark.asyncio
+async def test_run_eval_batch_cancels_in_flight_judge_tasks_on_cancellation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    db = AskWorkbenchDB(tmp_path / "workbench.db")
+    created = db.create_project("CancelProj", {"dev": str(tmp_path)}, project_id="proj-cancel")
+    suite = db.upsert_suite(
+        created["id"],
+        "dev",
+        "Cancel Suite",
+        config={"endpoint": "https://agent.invalid/http"},
+        is_default=True,
+    )
+    db.upsert_cases(
+        suite["id"],
+        [
+            {
+                "id": "C-CAN",
+                "turns": [
+                    {"question": "Q1?", "expected_answer": "A1"},
+                    {"question": "Q2?", "expected_answer": "A2"},
+                ],
+            }
+        ],
+        replace_all=True,
+    )
+
+    judge_started = asyncio.Event()
+    judge_cancelled = False
+
+    async def fake_build_auth(*args: Any, **kwargs: Any) -> dict[str, str]:
+        return {}
+
+    async def fake_get_judge_client(*args: Any, **kwargs: Any) -> object:
+        return object()
+
+    async def fake_execute_turn(*, question: str, **kwargs: Any) -> dict[str, Any]:
+        if question == "Q1?":
+            return {"raw_response": {"text": "A1", "sources": []}}
+        await judge_started.wait()
+        await asyncio.sleep(10)
+        return {"raw_response": {"text": "A2", "sources": []}}
+
+    async def fake_evaluate_turn_result(**kwargs: Any) -> dict[str, Any]:
+        nonlocal judge_cancelled
+        judge_started.set()
+        try:
+            await asyncio.sleep(10)
+        except asyncio.CancelledError:
+            judge_cancelled = True
+            raise
+        return {"status": "PASS", "score": 1.0, "notes": ""}
+
+    monkeypatch.setattr(eval_runner, "_build_auth_headers_async", fake_build_auth)
+    monkeypatch.setattr(eval_runner, "_get_judge_client_async", fake_get_judge_client)
+    monkeypatch.setattr(eval_runner, "execute_turn", fake_execute_turn)
+    monkeypatch.setattr(eval_runner, "evaluate_turn_result", fake_evaluate_turn_result)
+
+    task = asyncio.create_task(
+        eval_runner.run_eval_batch(
+            config={"endpoint": "https://agent.invalid/http"},
+            evaluate=True,
+            db=db,
+            suite_id=suite["id"],
+            fixtures_dir=tmp_path / "fixtures",
+            artifacts_dir=tmp_path / "artifacts",
+        )
+    )
+    await judge_started.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert judge_cancelled is True
+

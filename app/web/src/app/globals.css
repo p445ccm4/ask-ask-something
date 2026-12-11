@@ -857,3 +857,54 @@
   margin-top: 0.125rem;
 }
 
+@keyframes eval-skeleton-shimmer {
+  0% {
+    background-position: 200% 0;
+  }
+  100% {
+    background-position: -200% 0;
+  }
+}
+
+.eval-skeleton-line {
+  border-radius: 0.25rem;
+  background: linear-gradient(
+    90deg,
+    var(--bea-surface-subtle) 25%,
+    var(--bea-border-light) 50%,
+    var(--bea-surface-subtle) 75%
+  );
+  background-size: 200% 100%;
+  animation: eval-skeleton-shimmer 1.6s ease-in-out infinite;
+}
+
+@keyframes eval-dot-bounce {
+  0%,
+  80%,
+  100% {
+    opacity: 0.35;
+    transform: translateY(0);
+  }
+  40% {
+    opacity: 1;
+    transform: translateY(-2px);
+  }
+}
+
+.eval-dot-bounce {
+  animation: eval-dot-bounce 1.2s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .eval-skeleton-line {
+    animation: none;
+    background: var(--bea-border-light);
+    opacity: 0.55;
+  }
+
+  .eval-dot-bounce {
+    animation: none;
+    opacity: 0.7;
+  }
+}
+

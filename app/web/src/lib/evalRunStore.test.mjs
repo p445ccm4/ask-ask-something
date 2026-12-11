@@ -373,3 +373,182 @@ test("createEvalRunStore tracks runName and runNumber across setStarting, seedFr
   assert.equal(store.getSnapshot().runNumber, 5);
   store.dispose();
 });
+
+test("createEvalRunStore handles turn_review_started, turn_reviewed, snapshot reviewing, and preserves started_at", () => {
+  const store = createEvalRunStore({ flushMs: 0 });
+  store.setStarting({
+    jobId: "eval_rev",
+    suiteId: "suite_rev",
+    runsRequested: 2,
+    totalCases: 1,
+  });
+
+  store.applyEvent({
+    type: "case_progress",
+    case_id: "TC_9",
+    run_index: 1,
+    total_runs: 2,
+    case_index: 1,
+    total_cases: 1,
+    stage: "started",
+    current_turn: 0,
+    total_turns: 2,
+    started_at: 5000,
+  });
+  store.applyEvent({
+    type: "case_progress",
+    case_id: "TC_9",
+    run_index: 1,
+    total_runs: 2,
+    case_index: 1,
+    total_cases: 1,
+    stage: "creating_session",
+    current_turn: 0,
+    total_turns: 2,
+  });
+  assert.equal(
+    store.getSnapshot().caseProgressByKey[caseRunKey("TC_9", 1)].started_at,
+    5000
+  );
+
+  // Turn 1 completes with overlapping review started immediately
+  store.applyEvent({
+    type: "turn_started",
+    case_id: "TC_9",
+    run_index: 1,
+    turn: 1,
+    total_turns: 2,
+    question: "Q1?",
+  });
+  store.applyEvent({
+    type: "turn_completed",
+    case_id: "TC_9",
+    run_index: 1,
+    turn: 1,
+    text: "A1",
+    sources: [],
+    tool_events: [],
+    eval_review: { status: "PENDING_REVIEW", score: 0, notes: "" },
+    reviewing: true,
+  });
+
+  let t1 = store.getSnapshot().liveTurnsByKey[caseRunKey("TC_9", 1)][1];
+  assert.equal(t1.streaming, false);
+  assert.equal(t1.reviewing, true);
+
+  // Turn 2 completes while held for session inspection, then review starts explicitly
+  store.applyEvent({
+    type: "turn_started",
+    case_id: "TC_9",
+    run_index: 1,
+    turn: 2,
+    total_turns: 2,
+    question: "Q2?",
+  });
+  store.applyEvent({
+    type: "turn_completed",
+    case_id: "TC_9",
+    run_index: 1,
+    turn: 2,
+    text: "A2",
+    sources: [],
+    tool_events: [],
+    eval_review: { status: "PENDING_REVIEW", score: 0, notes: "" },
+    reviewing: false,
+  });
+  store.applyEvent({
+    type: "case_progress",
+    case_id: "TC_9",
+    run_index: 1,
+    total_runs: 2,
+    case_index: 1,
+    total_cases: 1,
+    stage: "inspecting_artifacts",
+    current_turn: 2,
+    total_turns: 2,
+  });
+  store.applyEvent({
+    type: "case_progress",
+    case_id: "TC_9",
+    run_index: 2,
+    total_runs: 2,
+    case_index: 1,
+    total_cases: 1,
+    stage: "creating_session",
+    current_turn: 0,
+    total_turns: 2,
+  });
+  // inspecting_artifacts (pri 3) outranks creating_session (pri 1)
+  assert.equal(
+    store.getSnapshot().caseProgressByCase["TC_9"].stage,
+    "inspecting_artifacts"
+  );
+
+  store.applyEvent({
+    type: "turn_review_started",
+    case_id: "TC_9",
+    run_index: 1,
+    turn: 2,
+  });
+  assert.equal(
+    store.getSnapshot().liveTurnsByKey[caseRunKey("TC_9", 1)][2].reviewing,
+    true
+  );
+
+  store.applyEvent({
+    type: "turn_reviewed",
+    case_id: "TC_9",
+    run_index: 1,
+    turn: 1,
+    eval_review: { status: "PASS", score: 1, notes: "Turn 1 verified" },
+  });
+  t1 = store.getSnapshot().liveTurnsByKey[caseRunKey("TC_9", 1)][1];
+  assert.equal(t1.reviewing, false);
+  assert.equal(t1.eval_review?.status, "PASS");
+
+  // Reconnect snapshot preserves reviewing flag
+  store.applyEvent({
+    type: "snapshot",
+    job_id: "eval_rev",
+    suite_id: "suite_rev",
+    status: "running",
+    runs_requested: 2,
+    case_ids_filter: "",
+    total_cases: 1,
+    total_iterations: 2,
+    completed_iterations: 0,
+    started_at: 5000,
+    finished_at: null,
+    summary: {
+      total_cases: 1,
+      evaluated_cases: 0,
+      pass_count: 0,
+      partial_count: 0,
+      fail_count: 0,
+      total_score: 0,
+      score_pct: 0,
+      failing_ids: [],
+    },
+    active_cases: [],
+    live_turns: [
+      {
+        case_id: "TC_9",
+        run_index: 1,
+        turn: 2,
+        question: "Q2?",
+        text: "A2",
+        sources: [],
+        tool_events: [],
+        streaming: false,
+        reviewing: true,
+      },
+    ],
+    case_results: [],
+  });
+  assert.equal(
+    store.getSnapshot().liveTurnsByKey[caseRunKey("TC_9", 1)][2].reviewing,
+    true
+  );
+  store.dispose();
+});
+

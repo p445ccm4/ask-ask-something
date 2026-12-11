@@ -304,6 +304,7 @@ export interface EvalTurnResult {
   eval_review?: EvalReview;
   expectation_edited?: boolean;
   streaming?: boolean;
+  reviewing?: boolean;
 }
 
 export interface PlaygroundTurn {
@@ -673,7 +674,13 @@ export interface EvalCaseProgress {
   total_runs: number;
   case_index: number;
   total_cases: number;
-  stage: "started" | "running_turn" | "judging" | string;
+  stage:
+    | "started"
+    | "creating_session"
+    | "running_turn"
+    | "inspecting_artifacts"
+    | "judging"
+    | string;
   current_turn?: number | null;
   total_turns?: number | null;
   started_at?: number | null;
@@ -694,6 +701,7 @@ export interface EvalLiveTurnState {
   error?: string | null;
   eval_review?: EvalReview | null;
   streaming: boolean;
+  reviewing?: boolean;
 }
 
 export interface EvalLiveIterationReview {
@@ -797,6 +805,20 @@ export type EvalJobSseEvent =
       sources: string[];
       tool_events: import("@ag-workbench/types").ToolEvent[];
       error?: string | null;
+      eval_review?: EvalReview | null;
+      reviewing?: boolean;
+    }
+  | {
+      type: "turn_review_started";
+      case_id: string;
+      run_index: number;
+      turn: number;
+    }
+  | {
+      type: "turn_reviewed";
+      case_id: string;
+      run_index: number;
+      turn: number;
       eval_review?: EvalReview | null;
     }
   | {

@@ -106,6 +106,10 @@ export function formatCaseProgressBadge(
     const cur = progress.current_turn || 1;
     const total = progress.total_turns;
     stageText = total ? `T${cur}/${total}` : `T${cur}`;
+  } else if (stage === "creating_session") {
+    stageText = "Setup";
+  } else if (stage === "inspecting_artifacts") {
+    stageText = "Inspect";
   } else if (stage === "judging") {
     stageText = "Judging";
   } else if (stage === "started") {
@@ -116,6 +120,118 @@ export function formatCaseProgressBadge(
     return `R${progress.run_index} · ${stageText}`;
   }
   return stageText;
+}
+
+export function getLiveCaseProgressPct(
+  progress: EvalCaseProgress | null | undefined
+): number {
+  if (!progress) return 0;
+  const stage = (progress.stage || "").toLowerCase();
+  if (stage === "started") return 6;
+  if (stage === "creating_session") return 12;
+  if (stage === "running_turn") {
+    const cur = Math.max(1, progress.current_turn || 1);
+    const total = Math.max(cur, progress.total_turns || 1);
+    return Math.min(78, 16 + Math.round((cur / total) * 62));
+  }
+  if (stage === "inspecting_artifacts") return 85;
+  if (stage === "judging") return 93;
+  return 18;
+}
+
+export interface LiveCaseActivityInfo {
+  pct: number;
+  subtitle: string;
+  reviewingTurnsCount: number;
+  startedAt: number | null;
+}
+
+export function getLiveCaseActivityInfo(
+  liveSnapshot: EvalRunSnapshot,
+  caseId: string,
+  progress: EvalCaseProgress | null | undefined
+): LiveCaseActivityInfo {
+  if (!progress) {
+    return {
+      pct: 0,
+      subtitle: "",
+      reviewingTurnsCount: 0,
+      startedAt: null,
+    };
+  }
+  const pct = getLiveCaseProgressPct(progress);
+  const tMap = findLiveTurnsForCaseRun(
+    liveSnapshot,
+    caseId,
+    progress.run_index
+  );
+  const turns = tMap
+    ? Object.values(tMap).sort((a, b) => a.turn - b.turn)
+    : [];
+  const reviewingTurnsCount = turns.filter((t) => Boolean(t.reviewing)).length;
+
+  const activeTurn =
+    (progress.current_turn && tMap ? tMap[progress.current_turn] : undefined) ??
+    turns.find((t) => t.streaming) ??
+    turns[turns.length - 1];
+
+  const stage = (progress.stage || "").toLowerCase();
+  let subtitle = "Starting case...";
+
+  if (stage === "creating_session") {
+    subtitle = "Creating agent session...";
+  } else if (stage === "inspecting_artifacts") {
+    subtitle = "Inspecting session & artifacts...";
+  } else if (stage === "judging") {
+    subtitle =
+      reviewingTurnsCount > 1
+        ? `AI reviewing ${reviewingTurnsCount} turns...`
+        : "AI reviewing responses...";
+  } else if (activeTurn) {
+    const toolEvents = activeTurn.tool_events || [];
+    const lastTool =
+      toolEvents.length > 0 ? toolEvents[toolEvents.length - 1] : undefined;
+    const lastToolAny = lastTool as
+      | (typeof lastTool & {
+          status?: string;
+          kind?: string;
+          tool_name?: string;
+        })
+      | undefined;
+    const isToolRunning =
+      Boolean(lastTool) &&
+      activeTurn.streaming &&
+      String(lastToolAny?.status || "").toLowerCase() !== "done" &&
+      String(lastTool?.type || "").toLowerCase() !== "tool_result" &&
+      String(lastToolAny?.kind || "").toLowerCase() !== "tool_result";
+
+    if (isToolRunning && lastTool) {
+      const toolLabel = String(
+        lastTool.name || lastToolAny?.tool_name || "tool"
+      );
+      subtitle = `Running tool: ${toolLabel}`;
+    } else if (activeTurn.text && activeTurn.text.trim()) {
+      const lines = activeTurn.text
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter(Boolean);
+      const tail = (lines[lines.length - 1] || "").replace(/\s+/g, " ");
+      subtitle = tail.length > 72 ? `${tail.slice(0, 71)}...` : tail;
+    } else if (activeTurn.reviewing) {
+      subtitle = `AI reviewing Turn ${activeTurn.turn}...`;
+    } else {
+      subtitle = "Waiting for agent response...";
+    }
+  } else if (stage === "running_turn") {
+    subtitle = "Waiting for agent response...";
+  }
+
+  return {
+    pct,
+    subtitle,
+    reviewingTurnsCount,
+    startedAt: progress.started_at ?? null,
+  };
 }
 
 export function getLiveSummaryOrFallback(
@@ -274,9 +390,12 @@ function mergeTurnsWithLiveMap(
       },
       eval_review:
         lt.eval_review ??
-        bt.eval_review ?? { status: "PENDING", score: 0, notes: "" },
+        (lt.streaming || lt.reviewing
+          ? { status: "PENDING", score: 0, notes: "" }
+          : bt.eval_review ?? { status: "PENDING", score: 0, notes: "" }),
       expectation_edited: false,
       streaming: Boolean(lt.streaming),
+      reviewing: Boolean(lt.reviewing),
     });
   });
 
@@ -307,6 +426,7 @@ function mergeTurnsWithLiveMap(
       },
       expectation_edited: false,
       streaming: Boolean(lt.streaming),
+      reviewing: Boolean(lt.reviewing),
     });
   }
 
@@ -322,18 +442,52 @@ export function mergeLiveCaseDetail(
     return detail;
   }
 
+  const isStaleOtherJobDetail = Boolean(
+    liveSnapshot.jobId &&
+      detail.job_id &&
+      detail.job_id !== liveSnapshot.jobId
+  );
+  const effectiveDetail: EvalCaseDetail = isStaleOtherJobDetail
+    ? {
+        ...detail,
+        job_id: liveSnapshot.jobId,
+        eval_review: { status: "PENDING", score: 0, notes: "" },
+        runs_count: 0,
+        run_pass_count: 0,
+        run_partial_count: 0,
+        run_fail_count: 0,
+        mean_score: null,
+        stddev_score: 0,
+        is_flaky: false,
+        iterations: [],
+        turns: (detail.turns || []).map((t) => ({
+          turn: t.turn,
+          question: t.question,
+          expected: t.expected,
+          expected_answer: t.expected_answer,
+          expected_behavior: t.expected_behavior,
+          attachments: t.attachments,
+          expectation_edited: false,
+        })),
+      }
+    : detail;
+
   const liveResult = findEntryCaseInsensitive(
     liveSnapshot.caseResultsById,
-    detail.id
+    effectiveDetail.id
   );
-  const runIndices = collectRunIndicesForCase(detail, liveSnapshot, liveResult);
+  const runIndices = collectRunIndicesForCase(
+    effectiveDetail,
+    liveSnapshot,
+    liveResult
+  );
   if (runIndices.length === 0 && !liveResult) {
-    return detail;
+    return effectiveDetail;
   }
 
-  const baseTurns = detail.turns || [];
+  const baseTurns = effectiveDetail.turns || [];
   const existingByRun = new Map<number, EvalCaseIteration>();
-  for (const it of detail.iterations || []) {
+  for (const it of effectiveDetail.iterations || []) {
     existingByRun.set(it.run_index, it);
   }
   const liveIterByRun = new Map(
@@ -412,28 +566,36 @@ export function mergeLiveCaseDetail(
 
   const nextSummary = liveResult?.case_summary;
   return {
-    ...detail,
-    job_id: liveSnapshot.jobId ?? detail.job_id,
-    has_edited_expectations: nextSummary ? false : detail.has_edited_expectations,
+    ...effectiveDetail,
+    job_id: liveSnapshot.jobId ?? effectiveDetail.job_id,
+    has_edited_expectations: nextSummary
+      ? false
+      : effectiveDetail.has_edited_expectations,
     eval_review: nextSummary
       ? {
           status: nextSummary.status,
           score: nextSummary.score ?? 0,
           notes: nextSummary.notes,
         }
-      : detail.eval_review,
-    runs_count: nextSummary?.runs_count ?? detail.runs_count,
-    run_pass_count: nextSummary?.run_pass_count ?? detail.run_pass_count,
+      : effectiveDetail.eval_review,
+    runs_count: nextSummary?.runs_count ?? effectiveDetail.runs_count,
+    run_pass_count:
+      nextSummary?.run_pass_count ?? effectiveDetail.run_pass_count,
     run_partial_count:
-      nextSummary?.run_partial_count ?? detail.run_partial_count,
-    run_fail_count: nextSummary?.run_fail_count ?? detail.run_fail_count,
-    mean_score: nextSummary?.mean_score ?? detail.mean_score,
-    stddev_score: nextSummary?.stddev_score ?? detail.stddev_score,
-    is_flaky: nextSummary?.is_flaky ?? detail.is_flaky,
-    updated_at: nextSummary?.updated_at ?? detail.updated_at,
+      nextSummary?.run_partial_count ?? effectiveDetail.run_partial_count,
+    run_fail_count:
+      nextSummary?.run_fail_count ?? effectiveDetail.run_fail_count,
+    mean_score: nextSummary?.mean_score ?? effectiveDetail.mean_score,
+    stddev_score: nextSummary?.stddev_score ?? effectiveDetail.stddev_score,
+    is_flaky: nextSummary?.is_flaky ?? effectiveDetail.is_flaky,
+    updated_at: nextSummary?.updated_at ?? effectiveDetail.updated_at,
     iterations:
-      mergedIterations.length > 0 ? mergedIterations : detail.iterations,
+      mergedIterations.length > 0
+        ? mergedIterations
+        : effectiveDetail.iterations,
     turns:
-      mergedIterations.length > 0 ? mergedIterations[0].turns : detail.turns,
+      mergedIterations.length > 0
+        ? mergedIterations[0].turns
+        : effectiveDetail.turns,
   };
 }

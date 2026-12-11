@@ -126,6 +126,7 @@ const TranscriptTurnRow = React.memo(function TranscriptTurnRow({
   idx,
   hideLeftMargin = false,
   hasOuterLeftTab = false,
+  animateEnter = false,
   leftMarginNode,
   headerStartNode,
   headerEndNode,
@@ -139,6 +140,7 @@ const TranscriptTurnRow = React.memo(function TranscriptTurnRow({
   idx: number;
   hideLeftMargin?: boolean;
   hasOuterLeftTab?: boolean;
+  animateEnter?: boolean;
   leftMarginNode: React.ReactNode;
   headerStartNode: React.ReactNode;
   headerEndNode: React.ReactNode;
@@ -149,7 +151,9 @@ const TranscriptTurnRow = React.memo(function TranscriptTurnRow({
   assistantBubbleClassName: string;
 }) {
   const isUser = msg.role === "user";
-  const rowGridClass = getTranscriptGridClass(hideLeftMargin, hasOuterLeftTab);
+  const rowGridClass = `${getTranscriptGridClass(hideLeftMargin, hasOuterLeftTab)}${
+    animateEnter ? " ag-animate-msg-enter" : ""
+  }`;
   const hasCopy = Boolean(msg.content);
 
   if (isUser) {
@@ -285,8 +289,8 @@ const TranscriptTurnRow = React.memo(function TranscriptTurnRow({
         <div className="group/msg flex min-w-0 items-stretch gap-1.5">
           <div
             className={`min-w-0 flex-1 rounded-xl border px-4 py-3 text-sm leading-relaxed text-bea-text-strong shadow-2xs ${
-              assistantBubbleClassName || "border-bea-border bg-bea-card"
-            }`}
+              msg.streaming ? "ag-streaming-card " : ""
+            }${assistantBubbleClassName || "border-bea-border bg-bea-card"}`}
           >
             {/* Header */}
             {(headerStartNode || headerEndNode) && (
@@ -350,19 +354,41 @@ const TranscriptTurnRow = React.memo(function TranscriptTurnRow({
           )}
 
           {msg.streaming && (
-            <div className="mt-2 flex items-center gap-2 text-xs font-medium text-bea-text-secondary">
-              {msg.reconnecting ? (
-                <AlertCircle className="size-3.5 shrink-0 text-solar-red" aria-hidden="true" />
-              ) : (
-                <Loader2 className="size-3.5 shrink-0 animate-spin text-solar-red" aria-hidden="true" />
+            <div className="mt-2 space-y-2.5">
+              <div className="flex items-center gap-2 text-xs font-medium text-bea-text-secondary">
+                {msg.reconnecting ? (
+                  <AlertCircle className="size-3.5 shrink-0 text-solar-red" aria-hidden="true" />
+                ) : (
+                  <Loader2 className="size-3.5 shrink-0 animate-spin text-solar-red motion-reduce:animate-none" aria-hidden="true" />
+                )}
+                <span>
+                  {hasTextContent
+                    ? msg.reconnecting
+                      ? "Reconnecting stream..."
+                      : "Streaming response..."
+                    : resolveStreamingStatusLabel(msg)}
+                </span>
+                {!msg.reconnecting && !hasTextContent && (
+                  <span className="inline-flex items-center gap-1" aria-hidden="true">
+                    <span className="eval-dot-bounce size-1.5 rounded-full bg-solar-orange" />
+                    <span
+                      className="eval-dot-bounce size-1.5 rounded-full bg-solar-orange"
+                      style={{ animationDelay: "150ms" }}
+                    />
+                    <span
+                      className="eval-dot-bounce size-1.5 rounded-full bg-solar-orange"
+                      style={{ animationDelay: "300ms" }}
+                    />
+                  </span>
+                )}
+              </div>
+              {!hasTextContent && !hasToolContent && (
+                <div className="space-y-2 pt-0.5" aria-hidden="true">
+                  <div className="eval-skeleton-line h-3 w-[88%]" />
+                  <div className="eval-skeleton-line h-3 w-[72%]" />
+                  <div className="eval-skeleton-line h-3 w-[48%]" />
+                </div>
               )}
-              <span>
-                {hasTextContent
-                  ? msg.reconnecting
-                    ? "Reconnecting stream..."
-                    : "Streaming response..."
-                  : resolveStreamingStatusLabel(msg)}
-              </span>
             </div>
           )}
 
@@ -519,6 +545,7 @@ export function EvalTranscriptCanvas({
                 idx={idx}
                 hideLeftMargin={hideLeftMargin}
                 hasOuterLeftTab={hasOuterLeftTab}
+                animateEnter={streaming}
                 leftMarginNode={
                   msg.role === "assistant" ? renderLeftMargin(msg, idx) : null
                 }
