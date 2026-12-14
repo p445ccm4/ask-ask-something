@@ -148,6 +148,38 @@ export interface DeployResult {
   logs: string[];
 }
 
+export interface PullPreview {
+  target_env: TargetEnv;
+  workspace_id: string;
+  workspace_name: string;
+  repo_toplevel: string | null;
+  service_subpath: string;
+  branch: string | null;
+  remote_url: string | null;
+  ahead_count: number;
+  behind_count: number;
+  incoming_commits: string[];
+  changed_files: DeployFileItem[];
+  local_dirty_files: string[];
+  repo_dirty_files: string[];
+  diff: string;
+  can_pull: boolean;
+  requires_rebase_autostash: boolean;
+  blocking_reason: string | null;
+}
+
+export interface PullResult {
+  ok: boolean;
+  target_env: TargetEnv;
+  branch: string;
+  remote_url: string | null;
+  before_sha: string | null;
+  after_sha: string | null;
+  pulled_commits_count: number;
+  updated_files: string[];
+  logs: string[];
+}
+
 export interface EvalAttachment {
   name: string;
   mime_type?: string;

@@ -217,6 +217,13 @@ def test_fastapi_endpoints_projects_eval_xlsx_and_workbench(tmp_path: Path) -> N
     assert prev.status_code == 200
     assert prev.json()["can_deploy"] is False
 
+    pull_prev = client.get(f"/projects/{pid}/git/pull/preview", params={"target_env": "dev"})
+    assert pull_prev.status_code == 200
+    assert pull_prev.json()["can_pull"] is False
+
+    pull_exec_err = client.post(f"/projects/{pid}/git/pull", json={"target_env": "dev"})
+    assert pull_exec_err.status_code == 400
+
     # Conversations, commands, files, artifacts (project-level workspace_id)
     conv = client.post("/conversations", json={"workspace_id": pid, "title": "Debug Q1"})
     assert conv.status_code == 200

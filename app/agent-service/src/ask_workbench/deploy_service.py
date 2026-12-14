@@ -94,6 +94,38 @@ class DeployResult(BaseModel):
     logs: list[str] = Field(default_factory=list)
 
 
+class PullPreview(BaseModel):
+    target_env: TargetEnv
+    workspace_id: str
+    workspace_name: str
+    repo_toplevel: str | None = None
+    service_subpath: str = "."
+    branch: str | None = None
+    remote_url: str | None = None
+    ahead_count: int = 0
+    behind_count: int = 0
+    incoming_commits: list[str] = Field(default_factory=list)
+    changed_files: list[DeployFileItem] = Field(default_factory=list)
+    local_dirty_files: list[str] = Field(default_factory=list)
+    repo_dirty_files: list[str] = Field(default_factory=list)
+    diff: str = ""
+    can_pull: bool = False
+    requires_rebase_autostash: bool = False
+    blocking_reason: str | None = None
+
+
+class PullResult(BaseModel):
+    ok: bool
+    target_env: TargetEnv
+    branch: str = "main"
+    remote_url: str | None = None
+    before_sha: str | None = None
+    after_sha: str | None = None
+    pulled_commits_count: int = 0
+    updated_files: list[str] = Field(default_factory=list)
+    logs: list[str] = Field(default_factory=list)
+
+
 def _as_project(project_or_ws: ProjectEntry | WorkspaceEntry) -> ProjectEntry:
     if isinstance(project_or_ws, ProjectEntry):
         return project_or_ws
@@ -659,5 +691,337 @@ def execute_deploy(
         branch=expected_branch,
         remote_url=git_info.remote_url,
         pushed_files=chosen_rel_files,
+        logs=logs,
+    )
+
+
+def _strip_subpath(raw_path: str, sub: str) -> str:
+    norm = normalize_service_relpath(raw_path)
+    if sub != "." and norm.startswith(f"{sub}/"):
+        return norm[len(sub) + 1 :]
+    return norm
+
+
+def _collect_repo_dirty_files(toplevel: Path) -> list[str]:
+    res = subprocess.run(
+        ["git", "-C", str(toplevel), "status", "--porcelain", "-uall"],
+        capture_output=True,
+        text=True,
+        timeout=15.0,
+        check=False,
+    )
+    if res.returncode != 0:
+        return []
+    dirty: list[str] = []
+    for line in res.stdout.splitlines():
+        if len(line) < 4:
+            continue
+        raw_path = line[3:].strip().strip('"')
+        if " -> " in raw_path:
+            raw_path = raw_path.split(" -> ", 1)[1].strip('"')
+        if is_transient_service_relpath(raw_path):
+            continue
+        dirty.append(raw_path)
+    return dirty
+
+
+def _abort_rebase_if_active(toplevel: Path, logs: list[str]) -> bool:
+    for marker in ("rebase-merge", "rebase-apply"):
+        path_res = subprocess.run(
+            ["git", "-C", str(toplevel), "rev-parse", "--git-path", marker],
+            capture_output=True,
+            text=True,
+            timeout=10.0,
+            check=False,
+        )
+        if path_res.returncode == 0 and path_res.stdout.strip():
+            marker_path = Path(path_res.stdout.strip())
+            if not marker_path.is_absolute():
+                marker_path = toplevel / marker_path
+            if marker_path.exists():
+                abort_res = subprocess.run(
+                    ["git", "-C", str(toplevel), "rebase", "--abort"],
+                    capture_output=True,
+                    text=True,
+                    timeout=15.0,
+                    check=False,
+                )
+                logs.append(f"$ git rebase --abort (exit={abort_res.returncode})")
+                return True
+    return False
+
+
+def preview_pull(
+    project_or_ws: ProjectEntry | WorkspaceEntry,
+    target_env: TargetEnv,
+    rebase_autostash: bool = False,
+) -> PullPreview:
+    proj = _as_project(project_or_ws)
+    target_raw = (proj.environments.get(target_env) or "").strip()
+    if not target_raw:
+        return PullPreview(
+            target_env=target_env,
+            workspace_id=proj.id,
+            workspace_name=proj.name,
+            can_pull=False,
+            blocking_reason=f"No {target_env.upper()} repository path is configured for project '{proj.name}'.",
+        )
+
+    target_path = Path(target_raw).expanduser()
+    if not target_path.is_dir():
+        return PullPreview(
+            target_env=target_env,
+            workspace_id=proj.id,
+            workspace_name=proj.name,
+            can_pull=False,
+            blocking_reason=f"{target_env.upper()} directory not found: {target_path}",
+        )
+
+    target_git = inspect_workspace_git(target_path)
+    local_dirty_files = [f.path for f in target_git.changed_files]
+
+    if not target_git.is_git_repo or not target_git.git_toplevel or not target_git.branch:
+        return PullPreview(
+            target_env=target_env,
+            workspace_id=proj.id,
+            workspace_name=proj.name,
+            can_pull=False,
+            blocking_reason=f"{target_env.upper()} path is not inside a Git repository.",
+        )
+
+    toplevel = Path(target_git.git_toplevel).resolve()
+    sub = target_git.service_subpath
+    branch = target_git.branch
+    require_main = target_env != "sbx"
+
+    if require_main and branch != "main":
+        return PullPreview(
+            target_env=target_env,
+            workspace_id=proj.id,
+            workspace_name=proj.name,
+            repo_toplevel=target_git.git_toplevel,
+            service_subpath=sub,
+            branch=branch,
+            remote_url=target_git.remote_url,
+            local_dirty_files=local_dirty_files,
+            can_pull=False,
+            blocking_reason=f"Expected {target_env.upper()} branch 'main', but repo is on '{branch}'.",
+        )
+
+    if not target_git.remote_url:
+        return PullPreview(
+            target_env=target_env,
+            workspace_id=proj.id,
+            workspace_name=proj.name,
+            repo_toplevel=target_git.git_toplevel,
+            service_subpath=sub,
+            branch=branch,
+            local_dirty_files=local_dirty_files,
+            can_pull=False,
+            blocking_reason="No 'origin' git remote configured on repository.",
+        )
+
+    fetch_res = subprocess.run(
+        ["git", "-C", str(toplevel), "fetch", "origin", branch],
+        capture_output=True,
+        text=True,
+        timeout=30.0,
+        check=False,
+    )
+    if fetch_res.returncode != 0:
+        err_msg = (fetch_res.stderr or fetch_res.stdout or "git fetch failed").strip()
+        return PullPreview(
+            target_env=target_env,
+            workspace_id=proj.id,
+            workspace_name=proj.name,
+            repo_toplevel=target_git.git_toplevel,
+            service_subpath=sub,
+            branch=branch,
+            remote_url=target_git.remote_url,
+            local_dirty_files=local_dirty_files,
+            can_pull=False,
+            blocking_reason=f"Failed to fetch origin/{branch}: {err_msg}",
+        )
+
+    remote_ref = f"origin/{branch}"
+    verify_res = subprocess.run(
+        ["git", "-C", str(toplevel), "rev-parse", "--verify", remote_ref],
+        capture_output=True,
+        text=True,
+        timeout=10.0,
+        check=False,
+    )
+    if verify_res.returncode != 0:
+        return PullPreview(
+            target_env=target_env,
+            workspace_id=proj.id,
+            workspace_name=proj.name,
+            repo_toplevel=target_git.git_toplevel,
+            service_subpath=sub,
+            branch=branch,
+            remote_url=target_git.remote_url,
+            local_dirty_files=local_dirty_files,
+            can_pull=False,
+            blocking_reason=f"Remote branch '{remote_ref}' was not found on origin.",
+        )
+
+    ahead_count = 0
+    behind_count = 0
+    counts_res = subprocess.run(
+        ["git", "-C", str(toplevel), "rev-list", "--left-right", "--count", f"HEAD...{remote_ref}"],
+        capture_output=True,
+        text=True,
+        timeout=15.0,
+        check=False,
+    )
+    if counts_res.returncode == 0 and counts_res.stdout.strip():
+        parts = counts_res.stdout.strip().split()
+        if len(parts) == 2:
+            ahead_count = int(parts[0])
+            behind_count = int(parts[1])
+
+    log_args = ["git", "-C", str(toplevel), "log", f"HEAD..{remote_ref}", "--oneline"]
+    if sub != ".":
+        log_args.extend(["--", sub])
+    log_res = subprocess.run(log_args, capture_output=True, text=True, timeout=15.0, check=False)
+    incoming_commits = (
+        [ln.strip() for ln in log_res.stdout.splitlines() if ln.strip()]
+        if log_res.returncode == 0
+        else []
+    )
+
+    ns_args = ["git", "-C", str(toplevel), "diff", "--name-status", f"HEAD..{remote_ref}"]
+    if sub != ".":
+        ns_args.extend(["--", sub])
+    ns_res = subprocess.run(ns_args, capture_output=True, text=True, timeout=15.0, check=False)
+    changed_files: list[DeployFileItem] = []
+    if ns_res.returncode == 0:
+        for line in ns_res.stdout.splitlines():
+            if not line.strip():
+                continue
+            parts = line.split("\t")
+            raw_status = parts[0].strip() or "M"
+            code = raw_status[0]
+            raw_path = parts[2] if len(parts) >= 3 else parts[1] if len(parts) >= 2 else ""
+            if not raw_path:
+                continue
+            rel_ws = _strip_subpath(raw_path, sub)
+            if is_transient_service_relpath(rel_ws):
+                continue
+            changed_files.append(DeployFileItem(path=rel_ws, status=code))
+
+    diff_args = ["git", "-C", str(toplevel), "diff", f"HEAD..{remote_ref}"]
+    if sub != ".":
+        diff_args.extend(["--", sub])
+    diff_res = subprocess.run(diff_args, capture_output=True, text=True, timeout=20.0, check=False)
+    diff_text = diff_res.stdout.rstrip() if diff_res.returncode == 0 else ""
+
+    repo_dirty_files = _collect_repo_dirty_files(toplevel)
+    has_repo_dirty = bool(repo_dirty_files)
+    has_diverged = ahead_count > 0 and behind_count > 0
+    requires_rebase_autostash = behind_count > 0 and (has_repo_dirty or has_diverged)
+
+    blocking: str | None = None
+    if behind_count == 0:
+        if ahead_count > 0:
+            blocking = (
+                f"{target_env.upper()} is up to date with {remote_ref} "
+                f"({ahead_count} unpushed local commit(s) ahead — use Push to publish)."
+            )
+        else:
+            blocking = f"{target_env.upper()} is already up to date with {remote_ref}."
+    elif requires_rebase_autostash and not rebase_autostash:
+        if has_repo_dirty and has_diverged:
+            blocking = (
+                f"{target_env.upper()} has uncommitted local changes and {ahead_count} unpushed commit(s). "
+                "Enable 'Rebase & autostash' or commit/push first."
+            )
+        elif has_repo_dirty:
+            blocking = (
+                f"{target_env.upper()} has {len(repo_dirty_files)} uncommitted local file(s). "
+                "Enable 'Rebase & autostash' or commit/push in the Push tab first."
+            )
+        else:
+            blocking = (
+                f"Local {target_env.upper()} has {ahead_count} unpushed commit(s) and {remote_ref} has "
+                f"{behind_count} incoming commit(s). Enable 'Rebase & autostash' to rebase."
+            )
+
+    return PullPreview(
+        target_env=target_env,
+        workspace_id=proj.id,
+        workspace_name=proj.name,
+        repo_toplevel=target_git.git_toplevel,
+        service_subpath=sub,
+        branch=branch,
+        remote_url=target_git.remote_url,
+        ahead_count=ahead_count,
+        behind_count=behind_count,
+        incoming_commits=incoming_commits,
+        changed_files=changed_files,
+        local_dirty_files=local_dirty_files,
+        repo_dirty_files=repo_dirty_files,
+        diff=diff_text,
+        can_pull=(blocking is None),
+        requires_rebase_autostash=requires_rebase_autostash,
+        blocking_reason=blocking,
+    )
+
+
+def execute_pull(
+    workspace: ProjectEntry | WorkspaceEntry,
+    target_env: TargetEnv,
+    rebase_autostash: bool = False,
+) -> PullResult:
+    """Human-initiated git pull for an environment checkout. Never exposed as an agent tool."""
+    proj = _as_project(workspace)
+    logs: list[str] = []
+    preview = preview_pull(proj, target_env, rebase_autostash=rebase_autostash)
+    if not preview.can_pull:
+        raise ValueError(preview.blocking_reason or "Pull preconditions not met.")
+    assert preview.repo_toplevel is not None and preview.branch is not None
+
+    toplevel = Path(preview.repo_toplevel).resolve()
+    branch = preview.branch
+    sub = preview.service_subpath
+
+    before_sha = _run_git_checked(toplevel, ["rev-parse", "--short", "HEAD"], logs)
+    pull_args = (
+        ["pull", "--rebase", "--autostash", "origin", branch]
+        if preview.requires_rebase_autostash
+        else ["pull", "--ff-only", "origin", branch]
+    )
+    try:
+        _run_git_checked(toplevel, pull_args, logs, timeout=90.0)
+    except RuntimeError as exc:
+        if preview.requires_rebase_autostash and _abort_rebase_if_active(toplevel, logs):
+            raise RuntimeError(
+                f"{exc}\nRebase conflicted with local changes and was automatically aborted so the repository stays clean."
+            ) from exc
+        raise
+
+    after_sha = _run_git_checked(toplevel, ["rev-parse", "--short", "HEAD"], logs)
+    diff_name_args = ["git", "-C", str(toplevel), "diff", "--name-only", f"{before_sha}..{after_sha}"]
+    if sub != ".":
+        diff_name_args.extend(["--", sub])
+    names_res = subprocess.run(diff_name_args, capture_output=True, text=True, timeout=15.0, check=False)
+    updated_files: list[str] = []
+    if names_res.returncode == 0:
+        for line in names_res.stdout.splitlines():
+            if not line.strip():
+                continue
+            rel = _strip_subpath(line.strip(), sub)
+            if not is_transient_service_relpath(rel):
+                updated_files.append(rel)
+
+    return PullResult(
+        ok=True,
+        target_env=target_env,
+        branch=branch,
+        remote_url=preview.remote_url,
+        before_sha=before_sha,
+        after_sha=after_sha,
+        pulled_commits_count=preview.behind_count,
+        updated_files=updated_files,
         logs=logs,
     )

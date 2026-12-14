@@ -33,7 +33,9 @@ from .deploy_service import (
     TargetEnv,
     compare_envs,
     execute_deploy,
+    execute_pull,
     preview_deploy,
+    preview_pull,
 )
 from .endpoint_resolver import detect_endpoint_target, resolve_endpoint_target_async
 from .eval_runner import get_gcloud_access_token
@@ -164,6 +166,11 @@ class DeployExecuteRequest(BaseModel):
     deploy_mode: DeployMode = "auto"
     force_overwrite: bool = False
     force_overwrite_uat: bool | None = None
+
+
+class GitPullRequest(BaseModel):
+    target_env: TargetEnv
+    rebase_autostash: bool = False
 
 
 async def _read_upload_with_limit(
@@ -529,6 +536,39 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 deploy_mode=req.deploy_mode,
                 force_overwrite=overwrite,
                 source_env=req.source_env,
+            )
+            return res.model_dump()
+
+        try:
+            return await asyncio.to_thread(_run)
+        except (ValueError, RuntimeError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/projects/{project_id}/git/pull/preview")
+    async def get_git_pull_preview(
+        project_id: str,
+        target_env: TargetEnv = Query(...),
+        rebase_autostash: bool = Query(default=False),
+    ) -> dict[str, Any]:
+        def _run() -> dict[str, Any]:
+            entry = _get_project_or_404(project_id)
+            prev = preview_pull(
+                entry,
+                target_env=target_env,
+                rebase_autostash=rebase_autostash,
+            )
+            return prev.model_dump()
+
+        return await asyncio.to_thread(_run)
+
+    @app.post("/projects/{project_id}/git/pull")
+    async def run_git_pull(project_id: str, req: GitPullRequest) -> dict[str, Any]:
+        def _run() -> dict[str, Any]:
+            entry = _get_project_or_404(project_id)
+            res = execute_pull(
+                workspace=entry,
+                target_env=req.target_env,
+                rebase_autostash=req.rebase_autostash,
             )
             return res.model_dump()
 

@@ -4,7 +4,13 @@ import subprocess
 from pathlib import Path
 import pytest
 
-from ask_workbench.deploy_service import compare_envs, execute_deploy, preview_deploy
+from ask_workbench.deploy_service import (
+    compare_envs,
+    execute_deploy,
+    execute_pull,
+    preview_deploy,
+    preview_pull,
+)
 from ask_workbench.workspaces import ProjectEntry
 
 
@@ -213,4 +219,109 @@ def test_preview_deploy_includes_source_branch_and_target_only_files(tmp_path: P
     direct_prev = preview_deploy(proj, "sbx", deploy_mode="direct_push")
     assert direct_prev.source_branch is None
     assert direct_prev.target_only_files == []
+
+
+def test_pull_fast_forward_and_up_to_date(tmp_path: Path) -> None:
+    dev_repo, dev_bare = _init_monorepo(tmp_path, "dev_monorepo", "demo-project-dev")
+
+    # Clone a second working copy to push an upstream commit into dev_bare
+    upstream = tmp_path / "upstream_clone"
+    subprocess.run(["git", "clone", str(dev_bare), str(upstream)], check=True, capture_output=True)
+    _git(upstream, "config", "user.email", "peer@example.com")
+    _git(upstream, "config", "user.name", "Peer Dev")
+    (upstream / "sample-agent-service" / "src" / "prompt.py").write_text(
+        'SYSTEM_PROMPT = "v3 from upstream"\n', encoding="utf-8"
+    )
+    (upstream / "other-service" / "main.py").write_text("print('upstream other')\n", encoding="utf-8")
+    _git(upstream, "add", ".")
+    _git(upstream, "commit", "-m", "feat: upstream update")
+    _git(upstream, "push", "origin", "main")
+
+    proj = ProjectEntry(
+        id="sample-agent",
+        name="Sample Agent",
+        active_env="dev",
+        environments={"dev": str(dev_repo / "sample-agent-service")},
+    )
+
+    prev = preview_pull(proj, "dev")
+    assert prev.can_pull is True
+    assert prev.behind_count == 1
+    assert prev.ahead_count == 0
+    assert prev.requires_rebase_autostash is False
+    assert [f.path for f in prev.changed_files] == ["src/prompt.py"]
+    assert "other-service" not in prev.diff
+    assert len(prev.incoming_commits) == 1
+
+    res = execute_pull(proj, "dev")
+    assert res.ok is True
+    assert res.before_sha and res.after_sha and res.before_sha != res.after_sha
+    assert res.pulled_commits_count == 1
+    assert res.updated_files == ["src/prompt.py"]
+    assert 'v3 from upstream' in (dev_repo / "sample-agent-service" / "src" / "prompt.py").read_text(encoding="utf-8")
+
+    after_prev = preview_pull(proj, "dev")
+    assert after_prev.can_pull is False
+    assert after_prev.behind_count == 0
+    assert "up to date" in (after_prev.blocking_reason or "").lower()
+
+
+def test_pull_requires_rebase_autostash_when_dirty_and_aborts_on_conflict(tmp_path: Path) -> None:
+    dev_repo, dev_bare = _init_monorepo(tmp_path, "dev_monorepo", "demo-project-dev")
+
+    upstream = tmp_path / "upstream_clone"
+    subprocess.run(["git", "clone", str(dev_bare), str(upstream)], check=True, capture_output=True)
+    _git(upstream, "config", "user.email", "peer@example.com")
+    _git(upstream, "config", "user.name", "Peer Dev")
+    (upstream / "sample-agent-service" / "src" / "new_from_remote.py").write_text(
+        "REMOTE = True\n", encoding="utf-8"
+    )
+    _git(upstream, "add", ".")
+    _git(upstream, "commit", "-m", "feat: add remote file")
+    _git(upstream, "push", "origin", "main")
+
+    # Local uncommitted edit on a different file
+    (dev_repo / "sample-agent-service" / "src" / "prompt.py").write_text(
+        'SYSTEM_PROMPT = "local wip"\n', encoding="utf-8"
+    )
+
+    proj = ProjectEntry(
+        id="sample-agent",
+        name="Sample Agent",
+        active_env="dev",
+        environments={"dev": str(dev_repo / "sample-agent-service")},
+    )
+
+    blocked = preview_pull(proj, "dev", rebase_autostash=False)
+    assert blocked.can_pull is False
+    assert blocked.requires_rebase_autostash is True
+    assert blocked.local_dirty_files == ["src/prompt.py"]
+
+    allowed = preview_pull(proj, "dev", rebase_autostash=True)
+    assert allowed.can_pull is True
+    res = execute_pull(proj, "dev", rebase_autostash=True)
+    assert res.ok is True
+    assert (dev_repo / "sample-agent-service" / "src" / "new_from_remote.py").is_file()
+    assert 'local wip' in (dev_repo / "sample-agent-service" / "src" / "prompt.py").read_text(encoding="utf-8")
+
+    # Now create a true diverged conflict on prompt.py and verify rebase is aborted cleanly
+    (upstream / "sample-agent-service" / "src" / "prompt.py").write_text(
+        'SYSTEM_PROMPT = "remote conflict"\n', encoding="utf-8"
+    )
+    _git(upstream, "add", ".")
+    _git(upstream, "commit", "-m", "feat: conflicting remote edit")
+    _git(upstream, "push", "origin", "main")
+
+    (dev_repo / "sample-agent-service" / "src" / "prompt.py").write_text(
+        'SYSTEM_PROMPT = "local commit conflict"\n', encoding="utf-8"
+    )
+    _git(dev_repo, "add", "sample-agent-service/src/prompt.py")
+    _git(dev_repo, "commit", "-m", "local conflicting commit")
+
+    with pytest.raises(RuntimeError, match="aborted"):
+        execute_pull(proj, "dev", rebase_autostash=True)
+
+    # Verify repo is not stuck in mid-rebase (HEAD still on main)
+    assert _git(dev_repo, "rev-parse", "--abbrev-ref", "HEAD") == "main"
+
 
