@@ -5050,9 +5050,9 @@ export function EvalDashboard({
           }`}
         >
           <div className="flex min-h-0 w-[330px] flex-1 flex-col">
-            <div className="flex items-center gap-2 border-b border-bea-border bg-bea-card px-3 py-2.5">
+            <div className="border-b border-bea-border bg-bea-card px-3 py-2.5">
               <SuiteSwitcher
-                className="min-w-0 flex-1"
+                className="w-full"
                 suites={overview?.suites || []}
                 activeSuite={activeSuite ?? null}
                 activeSuiteId={resolvedSuiteId}
@@ -5062,21 +5062,6 @@ export function EvalDashboard({
                 onOpenImportXlsx={onOpenImportXlsx}
                 onOpenEditSuite={onOpenEditSuite}
               />
-              {resolvedSuiteId && caseViewMode === "active" && (
-                <button
-                  type="button"
-                  onClick={handleCreateDraftCase}
-                  title="New Test Case Draft (chat live with target agent)"
-                  aria-label="New Test Case Draft"
-                  className="btn btn-sm btn-primary shrink-0"
-                >
-                  <Plus
-                    className="size-3.5 shrink-0"
-                    aria-hidden="true"
-                  />
-                  <span>New</span>
-                </button>
-              )}
             </div>
 
             {!effectiveJobId &&
@@ -5377,7 +5362,20 @@ export function EvalDashboard({
                     </div>
                   )}
                 </div>
-              </div>
+
+                  {resolvedSuiteId && caseViewMode === "active" && (
+                    <button
+                      type="button"
+                      onClick={handleCreateDraftCase}
+                      title="New Test Case Draft (chat live with target agent)"
+                      aria-label="New Test Case Draft"
+                      className="btn btn-sm btn-primary shrink-0"
+                    >
+                      <Plus className="size-3.5 shrink-0" aria-hidden="true" />
+                      <span>New</span>
+                    </button>
+                  )}
+                </div>
               </div>
 
               {/* Select All & Contextual Batch Action Bar (visible once >=1 case is checked) */}
