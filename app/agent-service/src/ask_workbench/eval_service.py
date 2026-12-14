@@ -76,6 +76,7 @@ UatRunRequest = EvalRunRequest
 class UpdateCaseTurnsRequest(BaseModel):
     turns: list[dict[str, Any]] | None = None
     tags: list[str] | None = None
+    env: EnvName | None = None
 
 
 class PlaygroundChatRequest(BaseModel):
@@ -172,6 +173,7 @@ class EvalJob:
         runs = max(1, int(self.runs_requested))
         return {
             "job_id": self.job_id,
+            "env": self.env,
             "suite_id": self.suite_id,
             "name": self.name,
             "run_number": self.run_number,
@@ -252,6 +254,7 @@ class EvalService:
         self._fixtures_dir = Path(fixtures_dir or cfg.eval_fixtures_dir)
         self._artifacts_dir = Path(artifacts_dir or cfg.eval_artifacts_dir)
         self._jobs: dict[str, EvalJob] = {}
+        self._seeded_envs: set[tuple[str, str]] = set()
 
     @property
     def db(self) -> AskWorkbenchDB:
@@ -264,9 +267,9 @@ class EvalService:
             raise ValueError(
                 f"Unsupported environment '{chosen}'. Expected one of {', '.join(VALID_ENVS)}."
             )
-        if chosen not in proj.environments or not proj.environments[chosen].strip():
+        if chosen not in proj.configured_envs:
             raise ValueError(
-                f"No {chosen.upper()} repository path is configured for project '{proj.name}'."
+                f"No {chosen.upper()} environment is configured for project '{proj.name}'."
             )
         return chosen  # type: ignore[return-value]
 
@@ -324,10 +327,23 @@ class EvalService:
     ) -> dict[str, Any]:
         proj = _as_project(project_or_ws)
         target_env = self._resolve_env(proj, env)
+        existing_default: dict[str, Any] | None = None
         if only_if_empty:
-            existing = self._db.list_suites(proj.id, target_env, limit=1, offset=0)
+            existing = self._db.list_suites(proj.id, target_env, limit=50, offset=0)
             if existing["total"] > 0:
-                return {"imported": False, "reason": "already_exists"}
+                default_cand = next(
+                    (s for s in existing["suites"] if s.get("slug") == "default"),
+                    None,
+                )
+                if default_cand and not self._db.has_env_eval_activity(
+                    default_cand["id"], target_env
+                ):
+                    existing_default = default_cand
+                else:
+                    return {"imported": False, "reason": "already_exists"}
+
+        if not proj.has_repo(target_env):
+            return {"imported": False, "reason": "directory_missing"}
 
         ws = Path(proj.path_for_env(target_env)).expanduser()
         if not ws.is_dir():
@@ -408,7 +424,6 @@ class EvalService:
                     }
                 )
 
-        suite_name = str(cfg.get("agent_name") or "").strip() or f"{proj.name} ({target_env.upper()}) Eval"
         if str(cfg.get("endpoint") or "").strip():
             try:
                 self._db.set_env_endpoint_config(
@@ -419,22 +434,34 @@ class EvalService:
                 )
             except KeyError:
                 pass
-        suite = self._db.upsert_suite(
-            proj.id,
-            target_env,
-            suite_name,
-            slug="default",
-            description=f"Imported read-only from legacy {paths['base_dir'].relative_to(ws)}",
-            config=cfg,
-            rubric_md=rubric_md,
-            excel_mapping=excel_mapping,
-        )
+
+        if existing_default is not None:
+            suite = self._db.get_suite(existing_default["id"])
+        else:
+            suite_name = str(cfg.get("agent_name") or "").strip() or f"{proj.name} ({target_env.upper()}) Eval"
+            suite = self._db.upsert_suite(
+                proj.id,
+                target_env,
+                suite_name,
+                slug="default",
+                description=f"Imported read-only from legacy {paths['base_dir'].relative_to(ws)}",
+                config=cfg,
+                rubric_md=rubric_md,
+                excel_mapping=excel_mapping,
+                is_default=True,
+            )
         cases_cnt = self._db.upsert_cases(suite["id"], questions, replace_all=False)
         res_cnt = 0
         for item in results:
             cid = str(item.get("id") or "").strip()
             if cid:
-                self._db.record_case_result(suite_id=suite["id"], case_id=cid, record=item, job_id=None)
+                self._db.record_case_result(
+                    suite_id=suite["id"],
+                    case_id=cid,
+                    record=item,
+                    env=target_env,
+                    job_id=None,
+                )
                 res_cnt += 1
 
         return {
@@ -445,9 +472,23 @@ class EvalService:
         }
 
     def ensure_env_seeded(self, proj: ProjectEntry, env: EnvName) -> None:
-        existing = self._db.list_suites(proj.id, env, limit=1, offset=0)
+        if not proj.has_repo(env):
+            return
+        cache_key = (proj.id, str(env))
+        if cache_key in self._seeded_envs:
+            return
+        existing = self._db.list_suites(proj.id, env, limit=50, offset=0)
         if existing["total"] == 0:
             self.import_legacy_from_repo(proj, env, only_if_empty=True)
+            self._seeded_envs.add(cache_key)
+            return
+        default_cand = next(
+            (s for s in existing["suites"] if s.get("slug") == "default"),
+            None,
+        )
+        if default_cand and not self._db.has_env_eval_activity(default_cand["id"], env):
+            self.import_legacy_from_repo(proj, env, only_if_empty=True)
+        self._seeded_envs.add(cache_key)
 
     def _effective_suite_config(
         self,
@@ -491,9 +532,9 @@ class EvalService:
         self.ensure_env_seeded(proj, env)
         if suite_id and suite_id.strip():
             suite = self._db.get_suite(suite_id.strip())
-            if suite["project_id"] != proj.id or suite["env"] != env:
+            if suite["project_id"] != proj.id:
                 raise KeyError(
-                    f"Eval suite '{suite_id}' does not belong to {proj.name} ({env.upper()})."
+                    f"Eval suite '{suite_id}' does not belong to {proj.name}."
                 )
             return suite
         return self._db.get_default_or_first_suite(proj.id, env)
@@ -533,11 +574,15 @@ class EvalService:
             tmpl.unlink(missing_ok=True)
         return self._db.delete_suite(suite_id)
 
-    def _active_jobs_for_suite(self, suite_id: str) -> list[EvalJob]:
+    def _active_jobs_for_suite(
+        self, suite_id: str, env: EnvName | None = None
+    ) -> list[EvalJob]:
         jobs = [
             job
             for job in self._jobs.values()
-            if job.suite_id == suite_id and job.status == "running"
+            if job.suite_id == suite_id
+            and job.status == "running"
+            and (env is None or job.env == env)
         ]
         jobs.sort(key=lambda j: j.started_at, reverse=True)
         return jobs
@@ -594,9 +639,12 @@ class EvalService:
             }
 
         selected_job = job_id.strip() if job_id and job_id.strip() else None
-        summary_raw = self._db.get_suite_summary(suite["id"], job_id=selected_job)
+        summary_raw = self._db.get_suite_summary(
+            suite["id"], env=target_env, job_id=selected_job
+        )
         cases_page = self._db.query_cases(
             suite["id"],
+            env=target_env,
             status=status,
             turn_filter=turn_filter,
             search=search,
@@ -607,14 +655,17 @@ class EvalService:
             include_details=include_details,
             job_id=selected_job,
         )
-        runs = self._db.list_runs(suite["id"], limit=50)
+        runs = self._db.list_runs(suite["id"], limit=50, env=target_env)
         cfg = self._effective_suite_config(proj.id, target_env, suite)
         has_template = (self._templates_dir / f"{suite['id']}.xlsx").is_file()
-        active_jobs = self._active_jobs_for_suite(suite["id"])
+        active_jobs = self._active_jobs_for_suite(suite["id"], env=target_env)
         live_job = self._jobs.get(selected_job) if selected_job else None
         overview_cases = (
             self._overlay_live_case_summaries(cases_page["cases"], live_job)
-            if live_job is not None and live_job.suite_id == suite["id"] and live_job.status == "running"
+            if live_job is not None
+            and live_job.suite_id == suite["id"]
+            and live_job.env == target_env
+            and live_job.status == "running"
             else cases_page["cases"]
         )
 
@@ -681,6 +732,7 @@ class EvalService:
         clean_job_id = job_id.strip() if job_id and job_id.strip() else None
         res = self._db.query_cases(
             suite["id"],
+            env=target_env,
             status=status,
             turn_filter=turn_filter,
             search=search,
@@ -692,7 +744,12 @@ class EvalService:
             job_id=clean_job_id,
         )
         live_job = self._jobs.get(clean_job_id) if clean_job_id else None
-        if live_job is not None and live_job.suite_id == suite["id"] and live_job.status == "running":
+        if (
+            live_job is not None
+            and live_job.suite_id == suite["id"]
+            and live_job.env == target_env
+            and live_job.status == "running"
+        ):
             res["cases"] = self._overlay_live_case_summaries(res["cases"], live_job)
         res["suite_id"] = suite["id"]
         return res
@@ -892,10 +949,16 @@ class EvalService:
         detail = self._db.get_case_detail(
             suite["id"],
             case_id,
+            env=target_env,
             job_id=clean_job_id,
         )
         live_job = self._jobs.get(clean_job_id) if clean_job_id else None
-        if live_job is not None and live_job.suite_id == suite["id"] and live_job.status == "running":
+        if (
+            live_job is not None
+            and live_job.suite_id == suite["id"]
+            and live_job.env == target_env
+            and live_job.status == "running"
+        ):
             detail = self._overlay_live_case_detail(detail, live_job)
         return {
             "found_in": "sqlite",
@@ -923,7 +986,9 @@ class EvalService:
             raise KeyError(
                 f"No eval suite found in {target_env.upper()} environment of project '{proj.name}'."
             )
-        history = self._db.get_case_history(suite["id"], case_id, limit=limit)
+        history = self._db.get_case_history(
+            suite["id"], case_id, env=target_env, limit=limit
+        )
         canonical_cid = history[0]["case_id"] if history else case_id.strip()
         return {
             "env": target_env,
@@ -956,12 +1021,14 @@ class EvalService:
         *,
         turns: list[dict[str, Any]] | None = None,
         tags: list[str] | None = None,
+        env: EnvName | str | None = None,
     ) -> dict[str, Any]:
         proj = _as_project(project_or_ws)
+        target_env = self._resolve_env(proj, env) if env else None
         suite = self._db.get_suite(suite_id)
         if suite["project_id"] != proj.id:
             raise KeyError(f"Eval suite '{suite_id}' not found in project '{proj.id}'.")
-        existing = self._db.get_case_detail(suite_id, case_id)
+        existing = self._db.get_case_detail(suite_id, case_id, env=target_env)
         canonical_id = str(existing["id"])
         existing_turns = existing.get("turns") or []
 
@@ -1035,8 +1102,8 @@ class EvalService:
         )
         return {
             "ok": True,
-            "case": self._db.get_case_detail(suite_id, canonical_id),
-            "summary": self._db.get_suite_summary(suite_id),
+            "case": self._db.get_case_detail(suite_id, canonical_id, env=target_env),
+            "summary": self._db.get_suite_summary(suite_id, env=target_env),
         }
 
     def delete_case(self, suite_id: str, case_id: str) -> bool:
@@ -1047,8 +1114,11 @@ class EvalService:
         project_or_ws: ProjectEntry | WorkspaceEntry,
         suite_id: str,
         case_ids: list[str],
+        *,
+        env: EnvName | str | None = None,
     ) -> dict[str, Any]:
         proj = _as_project(project_or_ws)
+        target_env = self._resolve_env(proj, env) if env else None
         suite = self._db.get_suite(suite_id)
         if suite["project_id"] != proj.id:
             raise KeyError(f"Eval suite '{suite_id}' not found in project '{proj.id}'.")
@@ -1056,7 +1126,7 @@ class EvalService:
         return {
             "ok": True,
             **res,
-            "summary": self._db.get_suite_summary(suite_id),
+            "summary": self._db.get_suite_summary(suite_id, env=target_env),
         }
 
     def restore_cases(
@@ -1064,8 +1134,11 @@ class EvalService:
         project_or_ws: ProjectEntry | WorkspaceEntry,
         suite_id: str,
         case_ids: list[str],
+        *,
+        env: EnvName | str | None = None,
     ) -> dict[str, Any]:
         proj = _as_project(project_or_ws)
+        target_env = self._resolve_env(proj, env) if env else None
         suite = self._db.get_suite(suite_id)
         if suite["project_id"] != proj.id:
             raise KeyError(f"Eval suite '{suite_id}' not found in project '{proj.id}'.")
@@ -1073,7 +1146,7 @@ class EvalService:
         return {
             "ok": True,
             **res,
-            "summary": self._db.get_suite_summary(suite_id),
+            "summary": self._db.get_suite_summary(suite_id, env=target_env),
         }
 
     # ------------------------------------------------------------------
@@ -1086,13 +1159,11 @@ class EvalService:
         env: EnvName | str | None = None,
     ) -> dict[str, Any]:
         proj = _as_project(project_or_ws)
+        if env:
+            self._resolve_env(proj, env)
         suite = self._db.get_suite(suite_id)
         if suite["project_id"] != proj.id:
             raise KeyError(f"Eval suite '{suite_id}' does not belong to project '{proj.name}'.")
-        if env and suite["env"] != str(env).lower():
-            raise KeyError(
-                f"Eval suite '{suite_id}' belongs to {suite['env'].upper()}, not {str(env).upper()}."
-            )
         return suite
 
     async def stream_playground_turn(
@@ -1107,11 +1178,13 @@ class EvalService:
             if not raw_atts:
                 raise ValueError("Question must not be empty.")
             question = f"[Attached {', '.join(str(a.get('name') or 'file') for a in raw_atts)}]"
+        proj = _as_project(project_or_ws)
+        target_env = await asyncio.to_thread(self._resolve_env, proj, req.env)
         suite = await asyncio.to_thread(
-            self._load_playground_suite, project_or_ws, suite_id, req.env
+            self._load_playground_suite, proj, suite_id, target_env
         )
         runner_cfg, _ = eval_runner.load_suite_eval_config(
-            self._db, suite_id=suite["id"]
+            self._db, suite_id=suite["id"], env=target_env
         )
         runtime_atts: list[dict[str, Any]] = []
         if raw_atts:
@@ -1138,18 +1211,20 @@ class EvalService:
         suite_id: str,
         req: PlaygroundSessionDeleteRequest,
     ) -> dict[str, Any]:
+        proj = _as_project(project_or_ws)
+        target_env = await asyncio.to_thread(self._resolve_env, proj, req.env)
         suite = await asyncio.to_thread(
-            self._load_playground_suite, project_or_ws, suite_id, req.env
+            self._load_playground_suite, proj, suite_id, target_env
         )
         cfg = await asyncio.to_thread(
             self._effective_suite_config,
             suite["project_id"],
-            suite["env"],
+            target_env,
             suite,
         )
         if cfg.get("endpoint"):
             runner_cfg, _ = eval_runner.load_suite_eval_config(
-                self._db, suite_id=suite["id"]
+                self._db, suite_id=suite["id"], env=target_env
             )
             await eval_runner.close_playground_session(
                 config=runner_cfg,
@@ -1164,13 +1239,15 @@ class EvalService:
         suite_id: str,
         req: PlaygroundJudgeRequest,
     ) -> dict[str, Any]:
+        proj = _as_project(project_or_ws)
+        target_env = await asyncio.to_thread(self._resolve_env, proj, req.env)
         suite = await asyncio.to_thread(
-            self._load_playground_suite, project_or_ws, suite_id, req.env
+            self._load_playground_suite, proj, suite_id, target_env
         )
         cfg = await asyncio.to_thread(
             self._effective_suite_config,
             suite["project_id"],
-            suite["env"],
+            target_env,
             suite,
         )
         judge_cfg = cfg.get("judge") or {}
@@ -1193,14 +1270,18 @@ class EvalService:
         suite_id: str,
         req: PlaygroundPromoteRequest,
     ) -> dict[str, Any]:
-        suite = self._load_playground_suite(project_or_ws, suite_id, req.env)
+        proj = _as_project(project_or_ws)
+        target_env = self._resolve_env(proj, req.env)
+        suite = self._load_playground_suite(proj, suite_id, target_env)
         cid = (req.case_id or "").strip()
         if not cid:
             raise ValueError("Case ID is required.")
 
         existing_sort_order: Any = None
         try:
-            existing_case = self._db.get_case_detail(suite["id"], cid)
+            existing_case = self._db.get_case_detail(
+                suite["id"], cid, env=target_env
+            )
             if not req.overwrite:
                 if existing_case.get("archived"):
                     raise FileExistsError(
@@ -1286,17 +1367,18 @@ class EvalService:
                 )
             )
             created_job_id = f"eval_{uuid4().hex[:10]}"
-            proj = _as_project(project_or_ws)
-            try:
-                repo_cwd = Path(proj.path_for_env(suite["env"])).expanduser()
-                git_sha = _read_git_sha(repo_cwd)
-            except Exception:
-                git_sha = ""
-            suite_cfg = self._effective_suite_config(proj.id, suite["env"], suite)
+            git_sha = ""
+            if proj.has_repo(target_env):
+                try:
+                    repo_cwd = Path(proj.path_for_env(target_env)).expanduser()
+                    git_sha = _read_git_sha(repo_cwd)
+                except Exception:
+                    git_sha = ""
+            suite_cfg = self._effective_suite_config(proj.id, target_env, suite)
             created_run_meta = self._db.create_run(
                 job_id=created_job_id,
                 project_id=proj.id,
-                env=suite["env"],
+                env=target_env,
                 suite_id=suite["id"],
                 name=req.name,
                 endpoint=str(suite_cfg.get("endpoint") or ""),
@@ -1316,6 +1398,7 @@ class EvalService:
                     "eval_review": conv_rev,
                     "turns": result_turns,
                 },
+                env=target_env,
                 job_id=created_job_id,
                 run_index=1,
             )
@@ -1323,12 +1406,13 @@ class EvalService:
 
         return {
             "ok": True,
+            "env": target_env,
             "suite_id": suite["id"],
             "job_id": created_job_id,
             "run_name": created_run_meta["name"] if created_run_meta else None,
             "run_number": created_run_meta["run_number"] if created_run_meta else None,
-            "case": self._db.get_case_detail(suite["id"], cid),
-            "summary": self._db.get_suite_summary(suite["id"]),
+            "case": self._db.get_case_detail(suite["id"], cid, env=target_env),
+            "summary": self._db.get_suite_summary(suite["id"], env=target_env),
         }
 
     # ------------------------------------------------------------------
@@ -1503,7 +1587,7 @@ class EvalService:
 
         imported_cnt = self._db.upsert_cases(suite["id"], cases, replace_all=replace_all)
         total_turns = sum(len(c.get("turns") or []) for c in cases)
-        summary = self._db.get_suite_summary(suite["id"])
+        summary = self._db.get_suite_summary(suite["id"], env=target_env)
 
         return {
             "suite": suite,
@@ -1535,6 +1619,7 @@ class EvalService:
         clean_case = case_id.strip() if case_id and case_id.strip() else None
         records = self._db.list_full_results_for_export(
             suite["id"],
+            env=target_env,
             job_id=clean_job,
             run_index=run_index,
             all_iterations=bool(clean_job and run_index is None),
@@ -1574,6 +1659,7 @@ class EvalService:
         clean_job = job_id.strip() if job_id and job_id.strip() else None
         records = self._db.list_full_results_for_export(
             suite["id"],
+            env=target_env,
             job_id=clean_job,
             run_index=run_index,
             all_iterations=False,
@@ -1610,7 +1696,7 @@ class EvalService:
                 f"Environment '{target_env.upper()}' of project '{proj.name}' is missing an endpoint URL. "
                 "Configure Endpoint in Project Settings -> Environments."
             )
-        summary = self._db.get_suite_summary(suite["id"])
+        summary = self._db.get_suite_summary(suite["id"], env=target_env)
         if summary["total_cases"] <= 0:
             raise ValueError(
                 f"Eval suite '{suite['name']}' has no eval cases. Import an .xlsx workbook or add cases first."
@@ -1622,6 +1708,8 @@ class EvalService:
             str(self._db.db_path),
             "--suite-id",
             suite["id"],
+            "--env",
+            target_env,
         ]
         if job_id:
             cmd.extend(["--job-id", job_id])
@@ -1651,9 +1739,12 @@ class EvalService:
     ) -> tuple[EnvName, dict[str, Any], dict[str, Any], str, list[str], str]:
         cmd, target_env, suite = self.build_run_command(proj, req, job_id=job_id)
 
-        repo_cwd = Path(proj.path_for_env(target_env)).expanduser()
-        if not repo_cwd.is_dir():
-            raise FileNotFoundError(f"{target_env.upper()} directory not found: {repo_cwd}")
+        git_sha = ""
+        if proj.has_repo(target_env):
+            repo_cwd = Path(proj.path_for_env(target_env)).expanduser()
+            if not repo_cwd.is_dir():
+                raise FileNotFoundError(f"{target_env.upper()} directory not found: {repo_cwd}")
+            git_sha = _read_git_sha(repo_cwd)
 
         overrides = {}
         if req.concurrency is not None and req.concurrency > 0:
@@ -1661,9 +1752,9 @@ class EvalService:
         runner_cfg, domain_rubric = eval_runner.load_suite_eval_config(
             db=self._db,
             suite_id=suite["id"],
+            env=target_env,
             overrides=overrides or None,
         )
-        git_sha = _read_git_sha(repo_cwd)
         return target_env, suite, runner_cfg, domain_rubric, cmd, git_sha
 
     async def start_run_job(
@@ -1683,7 +1774,7 @@ class EvalService:
                 proj, req, job_id=job_id
             )
             _, _, _, questions_data, _ = self._db.load_runner_inputs(
-                suite["id"], source_job_id=clean_source_job_id
+                suite["id"], env=target_env, source_job_id=clean_source_job_id
             )
             if req.case_ids and req.case_ids.strip():
                 allowed_ids = parse_case_ids_filter(req.case_ids)
@@ -2215,6 +2306,7 @@ class EvalService:
                 runs=req.runs,
                 db=self._db,
                 suite_id=job.suite_id,
+                env=job.env,
                 job_id=job.job_id,
                 source_job_id=clean_source_job_id,
                 fixtures_dir=self._fixtures_dir,
@@ -2451,6 +2543,7 @@ class EvalService:
             )
             cases_page = self._db.query_cases(
                 job.suite_id,
+                env=job.env,
                 limit=200,
                 offset=0,
                 include_details=False,

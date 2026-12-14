@@ -4,10 +4,11 @@ import json
 import subprocess
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 from ag_workbench.artifacts import AG_ARTIFACTS_DIR_NAME
 from pydantic import BaseModel, Field
 
-from .ask_workbench_db import VALID_ENVS, AskWorkbenchDB, EnvName, slugify_id
+from .ask_workbench_db import VALID_ENVS, AskWorkbenchDB, EnvName, _has_endpoint, slugify_id
 
 
 class WorkspaceEntry(BaseModel):
@@ -56,7 +57,16 @@ class ProjectEntry(BaseModel):
 
     @property
     def configured_envs(self) -> list[EnvName]:
-        return [e for e in VALID_ENVS if e in self.environments and self.environments[e].strip()]
+        return [
+            e
+            for e in VALID_ENVS
+            if (e in self.environments and self.environments[e].strip())
+            or _has_endpoint(self.env_endpoints.get(e))
+        ]
+
+    def has_repo(self, env: str | None = None) -> bool:
+        target = env or self.active_env
+        return bool(self.environments.get(target, "").strip())
 
     def path_for_env(self, env: str | None = None) -> str:
         target = env or self.active_env
@@ -383,30 +393,51 @@ class ProjectRegistry:
         env_endpoints: dict[str, dict[str, Any] | None] | None = None,
     ) -> ProjectEntry:
         clean_envs = self._validate_env_paths(environments)
-        if not clean_envs:
+        clean_eps: dict[str, dict[str, Any]] = {}
+        if env_endpoints is not None:
+            for env in VALID_ENVS:
+                ep = env_endpoints.get(env)
+                if isinstance(ep, dict) and _has_endpoint(ep):
+                    clean_eps[env] = dict(ep)
+
+        configured_order = [e for e in VALID_ENVS if e in clean_envs or e in clean_eps]
+        if not configured_order:
             raise ValueError(
-                "At least one environment repository path (SBX, DEV, UAT, or PROD) is required."
+                "At least one environment (SBX, DEV, UAT, or PROD) with a repository path or endpoint URL is required."
             )
 
-        # If an existing project has the exact same set of configured paths, return/merge cleanly
-        for existing in self.list_entries():
-            if existing.environments == clean_envs:
-                if env_endpoints is not None:
-                    return self.update_project(existing.id, env_endpoints=env_endpoints)
-                return existing
+        # If an existing project has the exact same non-empty set of configured paths, return/merge cleanly
+        if clean_envs:
+            for existing in self.list_entries():
+                if existing.environments == clean_envs:
+                    if env_endpoints is not None:
+                        return self.update_project(existing.id, env_endpoints=env_endpoints)
+                    return existing
 
-        chosen_active = active_env if active_env in clean_envs else None
+        chosen_active = active_env if active_env in configured_order else None
         if not chosen_active:
-            chosen_active = "dev" if "dev" in clean_envs else next(
-                e for e in VALID_ENVS if e in clean_envs
-            )
-        fallback_name = name.strip() or Path(clean_envs[chosen_active]).name
+            chosen_active = "dev" if "dev" in configured_order else configured_order[0]
+
+        fallback_name = name.strip()
+        if not fallback_name:
+            active_repo_path = clean_envs.get(chosen_active) or next(iter(clean_envs.values()), "")
+            if active_repo_path:
+                fallback_name = Path(active_repo_path).name
+            else:
+                active_ep_cfg = clean_eps.get(chosen_active) or next(iter(clean_eps.values()), {})
+                active_ep_url = str(active_ep_cfg.get("endpoint") or "").strip()
+                parsed_ep = urlparse(active_ep_url) if "://" in active_ep_url else None
+                fallback_name = (
+                    (parsed_ep.hostname if parsed_ep and parsed_ep.hostname else active_ep_url[:40])
+                    or "New Project"
+                )
+
         clean_endpoints: dict[str, dict[str, Any]] | None = None
         if env_endpoints is not None:
             clean_endpoints = {
-                env: dict(env_endpoints[env] or {})
-                for env in clean_envs
-                if env in env_endpoints and isinstance(env_endpoints[env], dict)
+                env: clean_eps[env]
+                for env in configured_order
+                if env in clean_eps
             }
         created = self._db.create_project(
             name=fallback_name,
@@ -456,23 +487,25 @@ class ProjectRegistry:
     def summarize(self, entry: ProjectEntry) -> ProjectSummary:
         env_git: dict[str, EnvGitSummary] = {}
         env_eval: dict[str, EnvEvalBrief] = {}
+        configured = set(entry.configured_envs)
 
         for env in VALID_ENVS:
-            raw_path = entry.environments.get(env)
-            if not raw_path or not raw_path.strip():
+            if env not in configured:
                 continue
-            p = Path(raw_path)
-            exists = p.is_dir()
-            git_info = inspect_workspace_git(p) if exists else WorkspaceGitInfo()
-            env_git[env] = EnvGitSummary(
-                env=env,
-                path=raw_path,
-                exists=exists,
-                branch=git_info.branch,
-                dirty_count=len(git_info.changed_files),
-                unpushed_count=len(git_info.unpushed_commits),
-                remote_url=git_info.remote_url,
-            )
+            raw_path = entry.environments.get(env)
+            if raw_path and raw_path.strip():
+                p = Path(raw_path)
+                exists = p.is_dir()
+                git_info = inspect_workspace_git(p) if exists else WorkspaceGitInfo()
+                env_git[env] = EnvGitSummary(
+                    env=env,
+                    path=raw_path,
+                    exists=exists,
+                    branch=git_info.branch,
+                    dirty_count=len(git_info.changed_files),
+                    unpushed_count=len(git_info.unpushed_commits),
+                    remote_url=git_info.remote_url,
+                )
 
             ep_cfg = entry.env_endpoints.get(env) or {}
             env_ep_url = str(ep_cfg.get("endpoint") or "").strip() or None
@@ -499,13 +532,13 @@ class ProjectRegistry:
                 )
 
         active_git = env_git.get(entry.active_env)
-        active_path = entry.path
+        active_path = entry.environments.get(entry.active_env, "") or ""
         return ProjectSummary(
             id=entry.id,
             name=entry.name,
             active_env=entry.active_env,
             path=active_path,
-            exists=bool(active_git.exists) if active_git else Path(active_path).is_dir(),
+            exists=bool(active_git.exists) if active_git else (bool(active_path.strip()) and Path(active_path).is_dir()),
             environments=dict(entry.environments),
             env_endpoints=dict(entry.env_endpoints),
             configured_envs=entry.configured_envs,

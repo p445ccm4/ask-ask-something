@@ -17,6 +17,7 @@ import {
 } from "lucide-react";
 import { apiUrl } from "@/lib/basePath";
 import { getDiffForFile, splitDiffByFile } from "@/lib/diffUtils";
+import { getRepoEnvs } from "@/lib/projectEnvConfig";
 import {
   ENV_ORDER,
   type DeployMode,
@@ -133,10 +134,7 @@ export function GitDeployModal({
   onRefresh,
   onDeployed,
 }: GitDeployModalProps) {
-  const configuredEnvs = useMemo(
-    () => project?.configured_envs ?? [],
-    [project?.configured_envs]
-  );
+  const configuredEnvs = useMemo(() => getRepoEnvs(project), [project]);
 
   const [targetEnv, setTargetEnv] = useState<TargetEnv>(activeEnv);
   const [sourceEnv, setSourceEnv] = useState<TargetEnv | "">("");
@@ -180,7 +178,7 @@ export function GitDeployModal({
   }, [open, executing, onClose]);
 
   const loadDeployPreview = useCallback(async () => {
-    if (!open || !project) return;
+    if (!open || !project || configuredEnvs.length === 0) return;
     setDeployLoading(true);
     setDeployError(null);
     try {
@@ -221,6 +219,7 @@ export function GitDeployModal({
   }, [
     open,
     project,
+    configuredEnvs.length,
     targetEnv,
     sourceEnv,
     includeConfigPy,

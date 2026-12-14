@@ -624,15 +624,25 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     @app.get("/projects/{project_id}/eval/suites/{suite_id}")
-    async def get_eval_suite(project_id: str, suite_id: str) -> dict[str, Any]:
+    async def get_eval_suite(
+        project_id: str,
+        suite_id: str,
+        env: EnvName | None = Query(default=None),
+    ) -> dict[str, Any]:
         def _run() -> dict[str, Any]:
-            _get_project_or_404(project_id)
+            entry = _get_project_or_404(project_id)
             suite = db.get_suite(suite_id)
             if suite["project_id"] != project_id:
                 raise HTTPException(status_code=404, detail=f"Eval suite '{suite_id}' not found in project.")
+            target_env = eval_service._resolve_env(entry, env) if env else entry.active_env
+            eff_suite = {
+                **suite,
+                "config": eval_service._effective_suite_config(entry.id, target_env, suite),
+            }
             return {
-                "suite": suite,
-                "summary": db.get_suite_summary(suite_id),
+                "env": target_env,
+                "suite": eff_suite,
+                "summary": db.get_suite_summary(suite_id, env=target_env),
                 "has_template_xlsx": (cfg.templates_dir / f"{suite_id}.xlsx").is_file(),
             }
 
@@ -640,21 +650,25 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             return await asyncio.to_thread(_run)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.patch("/projects/{project_id}/eval/suites/{suite_id}")
     async def patch_eval_suite(
         project_id: str,
         suite_id: str,
         req: UpdateSuiteRequest,
+        env: EnvName | None = Query(default=None),
     ) -> dict[str, Any]:
         def _run() -> dict[str, Any]:
             entry = _get_project_or_404(project_id)
             existing = db.get_suite(suite_id)
             if existing["project_id"] != project_id:
                 raise HTTPException(status_code=404, detail=f"Eval suite '{suite_id}' not found in project.")
+            target_env = env or entry.active_env
             suite = eval_service.create_or_update_suite(
                 entry,
-                env=existing["env"],
+                env=target_env,
                 suite_id=suite_id,
                 name=req.name if req.name is not None else existing["name"],
                 description=req.description,
@@ -704,7 +718,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     ) -> dict[str, Any]:
         def _run() -> dict[str, Any]:
             entry = _get_project_or_404(project_id)
-            target_env = env or db.get_suite(suite_id)["env"]
+            target_env = env or entry.active_env
             return eval_service.query_cases(
                 entry,
                 env=target_env,
@@ -734,17 +748,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         req: UpsertCasesRequest,
     ) -> dict[str, Any]:
         def _run() -> dict[str, Any]:
-            _get_project_or_404(project_id)
+            entry = _get_project_or_404(project_id)
             existing = db.get_suite(suite_id)
             if existing["project_id"] != project_id:
                 raise HTTPException(status_code=404, detail=f"Eval suite '{suite_id}' not found in project.")
+            target_env = eval_service._resolve_env(entry, req.env) if req.env else entry.active_env
             cnt = eval_service.upsert_cases(
                 suite_id, req.cases, replace_all=req.replace_all
             )
             return {
                 "ok": True,
                 "upserted_count": cnt,
-                "summary": db.get_suite_summary(suite_id),
+                "summary": db.get_suite_summary(suite_id, env=target_env),
             }
 
         try:
@@ -762,7 +777,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     ) -> dict[str, Any]:
         def _run() -> dict[str, Any]:
             entry = _get_project_or_404(project_id)
-            return eval_service.archive_cases(entry, suite_id, req.case_ids)
+            return eval_service.archive_cases(
+                entry, suite_id, req.case_ids, env=req.env
+            )
 
         try:
             return await asyncio.to_thread(_run)
@@ -779,7 +796,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     ) -> dict[str, Any]:
         def _run() -> dict[str, Any]:
             entry = _get_project_or_404(project_id)
-            return eval_service.restore_cases(entry, suite_id, req.case_ids)
+            return eval_service.restore_cases(
+                entry, suite_id, req.case_ids, env=req.env
+            )
 
         try:
             return await asyncio.to_thread(_run)
@@ -801,7 +820,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             existing = db.get_suite(suite_id)
             if existing["project_id"] != project_id:
                 raise HTTPException(status_code=404, detail=f"Eval suite '{suite_id}' not found in project.")
-            target_env = env or existing["env"]
+            target_env = env or entry.active_env
             return eval_service.get_case_history(
                 entry,
                 case_id,
@@ -827,7 +846,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     ) -> dict[str, Any]:
         def _run() -> dict[str, Any]:
             entry = _get_project_or_404(project_id)
-            target_env = env or db.get_suite(suite_id)["env"]
+            target_env = env or entry.active_env
             return eval_service.get_case_detail(
                 entry, case_id, env=target_env, suite_id=suite_id, job_id=job_id
             )
@@ -854,6 +873,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 case_id,
                 turns=req.turns,
                 tags=req.tags,
+                env=req.env,
             )
 
         try:
@@ -868,21 +888,29 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         project_id: str,
         suite_id: str,
         case_id: str,
+        env: EnvName | None = Query(default=None),
     ) -> dict[str, Any]:
         def _run() -> dict[str, Any]:
-            _get_project_or_404(project_id)
+            entry = _get_project_or_404(project_id)
             existing = db.get_suite(suite_id)
             if existing["project_id"] != project_id:
                 raise HTTPException(status_code=404, detail=f"Eval suite '{suite_id}' not found in project.")
+            target_env = eval_service._resolve_env(entry, env) if env else entry.active_env
             deleted = eval_service.delete_case(suite_id, case_id)
             if not deleted:
                 raise HTTPException(status_code=404, detail=f"Eval case '{case_id}' not found.")
-            return {"ok": True, "deleted": True, "summary": db.get_suite_summary(suite_id)}
+            return {
+                "ok": True,
+                "deleted": True,
+                "summary": db.get_suite_summary(suite_id, env=target_env),
+            }
 
         try:
             return await asyncio.to_thread(_run)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/projects/{project_id}/eval/suites/{suite_id}/playground/chat")
     async def playground_chat_stream(
@@ -892,12 +920,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     ) -> StreamingResponse:
         entry = await asyncio.to_thread(_get_project_or_404, project_id)
         try:
+            target_env = await asyncio.to_thread(
+                eval_service._resolve_env, entry, req.env
+            )
             await asyncio.to_thread(
-                eval_service._load_playground_suite, entry, suite_id, req.env
+                eval_service._load_playground_suite, entry, suite_id, target_env
             )
             from . import eval_runner as _er
 
-            await asyncio.to_thread(_er.load_suite_eval_config, db, suite_id=suite_id)
+            await asyncio.to_thread(
+                _er.load_suite_eval_config, db, suite_id=suite_id, env=target_env
+            )
             if not (req.question or "").strip() and not req.attachments:
                 raise ValueError("Question or attachment is required.")
         except KeyError as exc:
@@ -1131,6 +1164,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def list_eval_suite_runs(
         project_id: str,
         suite_id: str,
+        env: EnvName | None = Query(default=None),
         limit: int = Query(default=30, ge=1, le=200),
     ) -> dict[str, Any]:
         def _run() -> dict[str, Any]:
@@ -1138,7 +1172,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             suite = db.get_suite(suite_id)
             if suite["project_id"] != project_id:
                 raise HTTPException(status_code=404, detail=f"Eval suite '{suite_id}' not found in project.")
-            return {"runs": db.list_runs(suite_id, limit=limit)}
+            return {"runs": db.list_runs(suite_id, limit=limit, env=env)}
 
         try:
             return await asyncio.to_thread(_run)
@@ -1222,7 +1256,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     ) -> FileResponse:
         def _export() -> Path:
             entry = _get_project_or_404(project_id)
-            target_env = env or db.get_suite(suite_id)["env"]
+            target_env = env or entry.active_env
             return eval_service.export_csv(
                 entry,
                 env=target_env,
@@ -1262,7 +1296,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     ) -> FileResponse:
         def _export() -> Path:
             entry = _get_project_or_404(project_id)
-            target_env = env or db.get_suite(suite_id)["env"]
+            target_env = env or entry.active_env
             return eval_service.export_xlsx(
                 entry,
                 env=target_env,

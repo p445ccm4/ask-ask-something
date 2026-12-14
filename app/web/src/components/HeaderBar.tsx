@@ -20,6 +20,7 @@ import {
   APP_UI_VERSION,
   resolveAskHeaderVersionBadge,
 } from "@/lib/appVersion";
+import { getRepoEnvs } from "@/lib/projectEnvConfig";
 import {
   getHomePickerHref,
   getNewProjectHref,
@@ -97,10 +98,16 @@ export function HeaderBar({
 
   const activeProject =
     projects.find((p) => p.id === activeProjectId) || null;
-  const activeGit = activeProject?.env_git?.[activeEnv];
-  const dirtyCount = activeGit?.dirty_count ?? activeProject?.dirty_count ?? 0;
-  const unpushedCount =
-    activeGit?.unpushed_count ?? activeProject?.unpushed_count ?? 0;
+  const repoEnvs = getRepoEnvs(activeProject);
+  const hasAnyRepo = repoEnvs.length > 0;
+  const activeHasRepo = repoEnvs.includes(activeEnv);
+  const activeGit = activeHasRepo ? activeProject?.env_git?.[activeEnv] : undefined;
+  const dirtyCount = activeHasRepo
+    ? activeGit?.dirty_count ?? activeProject?.dirty_count ?? 0
+    : 0;
+  const unpushedCount = activeHasRepo
+    ? activeGit?.unpushed_count ?? activeProject?.unpushed_count ?? 0
+    : 0;
   const hasChanges = dirtyCount > 0 || unpushedCount > 0;
 
   return (
@@ -383,26 +390,34 @@ export function HeaderBar({
         {currentRoute === "project" && (
           <button
             type="button"
-            disabled={!activeProject}
+            disabled={!activeProject || !hasAnyRepo}
             onClick={() => onOpenGitDeploy?.(activeEnv)}
             title={
-              hasChanges
+              !hasAnyRepo
+                ? "Git & Deploy unavailable — no local repository configured on this project"
+                : !activeHasRepo
+                ? `No local repo on ${activeEnv.toUpperCase()} — open Git & Deploy for ${repoEnvs
+                    .map((e) => e.toUpperCase())
+                    .join(", ")}`
+                : hasChanges
                 ? `Git Diff & Deploy (${activeEnv.toUpperCase()}): ${dirtyCount} modified, ${unpushedCount} unpushed`
                 : `Git Diff, Compare & Deploy (${activeEnv.toUpperCase()}) — Clean`
             }
             aria-label="Git & Deploy"
-            className="btn btn-sm btn-secondary gap-1.5 px-2"
+            className="btn btn-sm btn-secondary gap-1.5 px-2 disabled:opacity-45"
           >
             <GitBranch
               className="size-3.5 shrink-0 text-solar-red"
               aria-hidden="true"
             />
-            <span
-              aria-hidden="true"
-              className={`size-2 shrink-0 rounded-full ${
-                hasChanges ? "bg-solar-orange" : "bg-bea-emerald"
-              }`}
-            />
+            {hasAnyRepo && (
+              <span
+                aria-hidden="true"
+                className={`size-2 shrink-0 rounded-full ${
+                  hasChanges ? "bg-solar-orange" : "bg-bea-emerald"
+                }`}
+              />
+            )}
           </button>
         )}
 

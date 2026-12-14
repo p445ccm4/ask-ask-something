@@ -390,7 +390,7 @@ def test_query_cases_multi_status_filter(tmp_path: Path) -> None:
     ]
 
 
-def test_upsert_suite_rejects_cross_project_and_cross_env_overwrite(tmp_path: Path) -> None:
+def test_upsert_suite_rejects_cross_project_allows_cross_env(tmp_path: Path) -> None:
     import pytest
 
     db = AskWorkbenchDB(tmp_path / "isolation.db")
@@ -408,14 +408,17 @@ def test_upsert_suite_rejects_cross_project_and_cross_env_overwrite(tmp_path: Pa
     with pytest.raises(ValueError, match="belongs to project"):
         db.upsert_suite(proj_b["id"], "dev", "Hijacked", suite_id=suite_a["id"], description="pwned")
 
-    with pytest.raises(ValueError, match="belongs to project"):
-        db.upsert_suite(proj_a["id"], "uat", "CrossEnv", suite_id=suite_a["id"], description="moved")
+    # Shared test sets can be updated seamlessly from another env in the same project
+    updated_from_uat = db.upsert_suite(proj_a["id"], "uat", "Alpha Shared", suite_id=suite_a["id"], description="shared")
+    assert updated_from_uat["id"] == suite_a["id"]
+    assert updated_from_uat["project_id"] == proj_a["id"]
+    assert updated_from_uat["name"] == "Alpha Shared"
+    assert updated_from_uat["description"] == "shared"
 
     preserved = db.get_suite(suite_a["id"])
     assert preserved["project_id"] == proj_a["id"]
-    assert preserved["env"] == "dev"
-    assert preserved["name"] == "Alpha Suite"
-    assert preserved["description"] == "orig"
+    assert preserved["name"] == "Alpha Shared"
+    assert preserved["description"] == "shared"
 
     updated = db.upsert_suite(proj_a["id"], "dev", "Alpha Updated", suite_id=suite_a["id"])
     assert updated["name"] == "Alpha Updated"
@@ -719,11 +722,12 @@ def test_sqlite_v2_migration_strips_assertions_and_normalizes_reviews(tmp_path: 
 
     with sqlite3.connect(str(db_path)) as check_conn:
         version = check_conn.execute("PRAGMA user_version").fetchone()[0]
-        assert version == 2
+        assert version == 3
         run_cols = {r[1] for r in check_conn.execute("PRAGMA table_info(eval_run_results)").fetchall()}
         latest_cols = {r[1] for r in check_conn.execute("PRAGMA table_info(eval_latest_results)").fetchall()}
         assert "notes" in run_cols and "comment" not in run_cols
         assert "notes" in latest_cols and "comment" not in latest_cols
+        assert "env" in latest_cols
 
         raw_case = json.loads(
             check_conn.execute("SELECT turns_json FROM eval_cases WHERE case_id='C1'").fetchone()[0]

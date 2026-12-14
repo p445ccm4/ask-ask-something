@@ -109,7 +109,7 @@ export function SuiteSwitcher({
 
           {suites.length === 0 ? (
             <div className="px-2.5 py-3 text-xs text-bea-text-secondary">
-              No test sets in this environment yet.
+              No test sets in this project yet.
             </div>
           ) : (
             <div className="max-h-64 space-y-0.5 overflow-y-auto">

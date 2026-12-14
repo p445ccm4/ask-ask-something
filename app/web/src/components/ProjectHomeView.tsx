@@ -25,6 +25,11 @@ import {
   saveProjectAndSyncSuites,
 } from "@/lib/projectConfigClient";
 import {
+  getProjectPrimaryEndpoint,
+  getRepoEnvs,
+  projectMatchesQuery,
+} from "@/lib/projectEnvConfig";
+import {
   getNewProjectHref,
   getProjectHref,
   readStoredProjectId,
@@ -59,14 +64,7 @@ export function ProjectHomeView() {
   );
 
   const filteredProjects = useMemo(() => {
-    const q = search.trim().toLowerCase();
-    if (!q) return projects;
-    return projects.filter(
-      (p) =>
-        p.name.toLowerCase().includes(q) ||
-        p.id.toLowerCase().includes(q) ||
-        p.path.toLowerCase().includes(q)
-    );
+    return projects.filter((p) => projectMatchesQuery(p, search));
   }, [projects, search]);
 
   const handleDeleteProject = async (projectId: string) => {
@@ -264,6 +262,9 @@ export function ProjectHomeView() {
               });
               const isConfirming = confirmDeleteId === proj.id;
               const isDeleting = deletingId === proj.id;
+              const hasAnyRepo = getRepoEnvs(proj).length > 0;
+              const primaryEndpoint = getProjectPrimaryEndpoint(proj);
+              const subtitle = proj.path || primaryEndpoint;
 
               return (
                 <div
@@ -291,6 +292,11 @@ export function ProjectHomeView() {
                         <span className="tag tag-neutral font-mono">
                           {proj.id}
                         </span>
+                        {!hasAnyRepo && (
+                          <span className="tag tag-neutral font-mono">
+                            Endpoint-only
+                          </span>
+                        )}
                         {proj.branch && (
                           <span className="tag tag-neutral font-mono">
                             <GitBranch
@@ -301,12 +307,12 @@ export function ProjectHomeView() {
                           </span>
                         )}
                       </div>
-                      {proj.path && (
+                      {subtitle && (
                         <div
-                          title={proj.path}
+                          title={subtitle}
                           className="truncate font-mono text-xs text-bea-text-secondary"
                         >
-                          {proj.path}
+                          {subtitle}
                         </div>
                       )}
                     </div>
