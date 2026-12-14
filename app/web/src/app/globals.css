@@ -377,7 +377,8 @@
   .dropdown-item:hover {
     background-color: var(--bea-canvas-bg);
   }
-  .dropdown-item[aria-selected="true"] {
+  .dropdown-item[aria-selected="true"],
+  .dropdown-item[aria-checked="true"] {
     background-color: rgba(237, 23, 31, 0.08);
     color: var(--bea-primary-red);
     font-weight: 600;

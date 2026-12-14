@@ -16,7 +16,6 @@ import type {
   ComposerInsertRequest,
   SearchMentionsHandler,
   ToolSummarizer,
-  WorkbenchTheme,
 } from "@ag-workbench/types";
 import type { ComposerMentionToken } from "@ag-workbench/utils/composerTokens";
 import {
@@ -220,7 +219,14 @@ export function ProjectWorkbenchView({
 }: ProjectWorkbenchViewProps) {
   const router = useRouter();
   const searchParams = useSearchParams();
-  const { projects, projectsLoading, hostVersion, reloadProjects } = useProjects();
+  const {
+    projects,
+    projectsLoading,
+    hostVersion,
+    reloadProjects,
+    resolvedTheme,
+    setThemePreference,
+  } = useProjects();
 
   const normalizedRouteId = routeProjectId.trim();
   const activeProjectId = useMemo(
@@ -363,11 +369,6 @@ export function ProjectWorkbenchView({
       }
       return next;
     });
-  }, []);
-
-  const applyDocumentTheme = useCallback((nextTheme: WorkbenchTheme) => {
-    document.documentElement.classList.toggle("dark", nextTheme === "dark");
-    document.documentElement.style.colorScheme = nextTheme;
   }, []);
 
   // Remember last opened project for root `/` auto-resume
@@ -1347,7 +1348,8 @@ export function ProjectWorkbenchView({
                 quickPrompts,
                 toolSummarizer: askToolSummarizer,
                 notifications: wb.notifications,
-                onChangeTheme: applyDocumentTheme,
+                theme: resolvedTheme,
+                onChangeTheme: setThemePreference,
               }}
             />
           ) : (

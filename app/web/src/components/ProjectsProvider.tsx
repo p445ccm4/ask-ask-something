@@ -8,6 +8,16 @@ import React, {
   useState,
 } from "react";
 import { apiUrl } from "@/lib/basePath";
+import {
+  THEME_STORAGE_KEY,
+  applyThemeToDocument,
+  getSystemPrefersDark,
+  readStoredThemePreference,
+  resolveThemePreference,
+  writeStoredThemePreference,
+  type ResolvedTheme,
+  type ThemePreference,
+} from "@/lib/theme";
 import type { HostAppVersionInfo, ProjectSummary } from "@/lib/types";
 
 interface ProjectsContextValue {
@@ -16,6 +26,10 @@ interface ProjectsContextValue {
   projectsError: string | null;
   hostVersion: HostAppVersionInfo | null;
   reloadProjects: () => Promise<ProjectSummary[] | null>;
+  themePreference: ThemePreference;
+  resolvedTheme: ResolvedTheme;
+  themeHydrated: boolean;
+  setThemePreference: (next: ThemePreference) => void;
 }
 
 const ProjectsContext = createContext<ProjectsContextValue | null>(null);
@@ -31,6 +45,10 @@ export function ProjectsProvider({
   const [hostVersion, setHostVersion] = useState<HostAppVersionInfo | null>(
     null
   );
+  const [themePreference, setThemePreferenceState] =
+    useState<ThemePreference>("system");
+  const [systemPrefersDark, setSystemPrefersDark] = useState(false);
+  const [themeHydrated, setThemeHydrated] = useState(false);
 
   const reloadProjects = useCallback(async (): Promise<
     ProjectSummary[] | null
@@ -85,6 +103,54 @@ export function ProjectsProvider({
     return () => controller.abort();
   }, []);
 
+  useEffect(() => {
+    const initialPref = readStoredThemePreference();
+    const initialSystemDark = getSystemPrefersDark();
+    setThemePreferenceState(initialPref);
+    setSystemPrefersDark(initialSystemDark);
+    setThemeHydrated(true);
+    applyThemeToDocument(resolveThemePreference(initialPref, initialSystemDark));
+
+    const mediaQuery =
+      typeof window.matchMedia === "function"
+        ? window.matchMedia("(prefers-color-scheme: dark)")
+        : null;
+    const handleMediaChange = (e: MediaQueryListEvent) => {
+      setSystemPrefersDark(e.matches);
+    };
+    mediaQuery?.addEventListener?.("change", handleMediaChange);
+
+    const handleStorage = (e: StorageEvent) => {
+      if (e.key === null || e.key === THEME_STORAGE_KEY) {
+        setThemePreferenceState(readStoredThemePreference());
+      }
+    };
+    window.addEventListener("storage", handleStorage);
+
+    return () => {
+      mediaQuery?.removeEventListener?.("change", handleMediaChange);
+      window.removeEventListener("storage", handleStorage);
+    };
+  }, []);
+
+  const resolvedTheme = resolveThemePreference(
+    themePreference,
+    systemPrefersDark
+  );
+
+  useEffect(() => {
+    if (!themeHydrated) return;
+    applyThemeToDocument(resolvedTheme);
+  }, [themeHydrated, resolvedTheme]);
+
+  const setThemePreference = useCallback((next: ThemePreference) => {
+    setThemePreferenceState(next);
+    writeStoredThemePreference(next);
+    applyThemeToDocument(
+      resolveThemePreference(next, getSystemPrefersDark())
+    );
+  }, []);
+
   return (
     <ProjectsContext.Provider
       value={{
@@ -93,6 +159,10 @@ export function ProjectsProvider({
         projectsError,
         hostVersion,
         reloadProjects,
+        themePreference,
+        resolvedTheme,
+        themeHydrated,
+        setThemePreference,
       }}
     >
       {children}
