@@ -211,84 +211,86 @@ export const ExpectationCommentCard = React.memo(function ExpectationCommentCard
       <div className={`ag-drawer-grid ${showReviewSection ? "is-open" : ""}`}>
         <div className="ag-drawer-inner">
           {showReviewSection && (
-            <div className="pb-2">
-              <div
-                className={`space-y-1.5 rounded-xl border border-l-[4px] bg-bea-card p-3 shadow-xs ${reviewBorderClass} ${stripeClass} ${
-                  justReviewed
-                    ? statusUpper === "PASS"
-                      ? "ag-animate-step-done"
-                      : statusUpper === "FAIL"
-                      ? "ag-animate-step-error"
-                      : "ag-animate-pill-fade"
-                    : ""
-                } ${isStaleResult ? "opacity-75" : ""}`}
-              >
-                <div className="flex min-h-[20px] items-center justify-between gap-2">
-                  <span className="inline-flex shrink-0 items-center gap-1.5 text-xs font-bold leading-none text-bea-text-strong">
-                    <Scale
-                      className="size-3.5 shrink-0 text-bea-text-secondary"
-                      aria-hidden="true"
-                    />
-                    <span>AI Review</span>
-                  </span>
-
-                  {isReviewing ? (
-                    <span className="inline-flex shrink-0 items-center gap-1.5 text-xs font-medium leading-none text-solar-orange">
-                      <Loader2
-                        className="size-3.5 shrink-0 animate-spin motion-reduce:animate-none"
-                        aria-hidden="true"
-                      />
-                      <span>AI Reviewing...</span>
-                    </span>
-                  ) : (
-                    hasEvaluatedStatus && (
-                      <span
-                        title={`${statusUpper}${
-                          formattedScore ? ` · ${formattedScore}` : ""
-                        }${isStaleResult ? " (Edited · Run tests to update)" : ""}`}
-                        aria-label={`${statusUpper}${
-                          formattedScore ? ` score ${formattedScore}` : ""
-                        }`}
-                        className={`inline-flex shrink-0 items-center gap-1 text-xs font-bold leading-none tabular-nums ${textClass}`}
-                      >
-                        {renderStatusIcon(statusUpper)}
-                        <span>{formattedScore || statusUpper}</span>
-                      </span>
-                    )
-                  )}
-                </div>
+            <div
+              className={`relative z-[1] space-y-1.5 rounded-t-xl rounded-b-none border border-l-[4px] bg-bea-card p-3 shadow-xs ${reviewBorderClass} ${stripeClass} ${
+                justReviewed
+                  ? statusUpper === "PASS"
+                    ? "ag-animate-step-done"
+                    : statusUpper === "FAIL"
+                    ? "ag-animate-step-error"
+                    : "ag-animate-pill-fade"
+                  : ""
+              } ${isStaleResult ? "opacity-75" : ""}`}
+            >
+              <div className="flex min-h-[20px] items-center justify-between gap-2">
+                <span className="inline-flex shrink-0 items-center gap-1.5 text-xs font-bold leading-none text-bea-text-strong">
+                  <Scale
+                    className="size-3.5 shrink-0 text-bea-text-secondary"
+                    aria-hidden="true"
+                  />
+                  <span>AI Review</span>
+                </span>
 
                 {isReviewing ? (
-                  <div className="space-y-1.5 pt-0.5" aria-busy="true">
-                    <span className="sr-only" role="status">
-                      Loading...
-                    </span>
-                    <div className="skeleton h-2.5 w-[92%]" aria-hidden="true" />
-                    <div className="skeleton h-2.5 w-[68%]" aria-hidden="true" />
-                  </div>
-                ) : (
-                  review?.notes && (
-                    <EvalMarkdown
-                      content={review.notes}
-                      compact
-                      className="text-xs text-bea-text-strong"
+                  <span className="inline-flex shrink-0 items-center gap-1.5 text-xs font-medium leading-none text-solar-orange">
+                    <Loader2
+                      className="size-3.5 shrink-0 animate-spin motion-reduce:animate-none"
+                      aria-hidden="true"
                     />
+                    <span>AI Reviewing...</span>
+                  </span>
+                ) : (
+                  hasEvaluatedStatus && (
+                    <span
+                      title={`${statusUpper}${
+                        formattedScore ? ` · ${formattedScore}` : ""
+                      }${isStaleResult ? " (Edited · Run tests to update)" : ""}`}
+                      aria-label={`${statusUpper}${
+                        formattedScore ? ` score ${formattedScore}` : ""
+                      }`}
+                      className={`inline-flex shrink-0 items-center gap-1 text-xs font-bold leading-none tabular-nums ${textClass}`}
+                    >
+                      {renderStatusIcon(statusUpper)}
+                      <span>{formattedScore || statusUpper}</span>
+                    </span>
                   )
                 )}
-
-                {!isReviewing && isStaleResult && (
-                  <div className="text-[11px] font-medium text-solar-orange">
-                    Run tests to refresh review
-                  </div>
-                )}
               </div>
+
+              {isReviewing ? (
+                <div className="space-y-1.5 pt-0.5" aria-busy="true">
+                  <span className="sr-only" role="status">
+                    Loading...
+                  </span>
+                  <div className="skeleton h-2.5 w-[92%]" aria-hidden="true" />
+                  <div className="skeleton h-2.5 w-[68%]" aria-hidden="true" />
+                </div>
+              ) : (
+                review?.notes && (
+                  <EvalMarkdown
+                    content={review.notes}
+                    compact
+                    className="text-xs text-bea-text-strong"
+                  />
+                )
+              )}
+
+              {!isReviewing && isStaleResult && (
+                <div className="text-[11px] font-medium text-solar-orange">
+                  Run tests to refresh review
+                </div>
+              )}
             </div>
           )}
         </div>
       </div>
 
-      {/* Bottom Zone (Tier 2 Recessed): Expected Answer bubble aligned with User Input Bubble */}
-      <div className={`${RECESSED_BUBBLE_BASE_CLASS} ${expectedBorderClass}`}>
+      {/* Bottom Zone (Tier 2 Recessed): Expected Answer bubble attached directly below AI Review when visible */}
+      <div
+        className={`${RECESSED_BUBBLE_BASE_CLASS} ${expectedBorderClass} ${
+          showReviewSection ? "rounded-t-none border-t-0" : ""
+        }`}
+      >
         <div className={RECESSED_BUBBLE_HEADER_CLASS}>
           <div className={RECESSED_BUBBLE_HEADER_LABEL_CLASS}>
             <Target className="size-3.5 shrink-0" aria-hidden="true" />

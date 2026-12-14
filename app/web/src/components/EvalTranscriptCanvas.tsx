@@ -12,11 +12,11 @@ import {
   AlertCircle,
   Check,
   ChevronDown,
-  ChevronLeft,
   ChevronRight,
   ChevronUp,
   Copy,
   Loader2,
+  PanelLeftClose,
 } from "lucide-react";
 import { LinkifiedText } from "@ag-workbench/components/LinkifiedText";
 import { ToolTimeline } from "@ag-workbench/components/ToolTimeline";
@@ -87,9 +87,11 @@ export const TRANSCRIPT_FLOATING_ACTION_BTN_CLASS =
 const CopyMessageButton = React.memo(function CopyMessageButton({
   text,
   label,
+  compact = false,
 }: {
   text: string;
   label: string;
+  compact?: boolean;
 }) {
   const [copied, setCopied] = useState(false);
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -114,6 +116,8 @@ const CopyMessageButton = React.memo(function CopyMessageButton({
 
   if (!text) return null;
 
+  const sizeClass = compact ? "size-6" : "size-7";
+
   return (
     <button
       type="button"
@@ -122,7 +126,9 @@ const CopyMessageButton = React.memo(function CopyMessageButton({
       aria-label={copied ? "Copied!" : label}
       className={
         copied
-          ? "inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-lg border border-bea-emerald/50 bg-bea-card text-bea-emerald opacity-100 shadow-2xs transition [@media(hover:none)]:opacity-100"
+          ? `inline-flex ${sizeClass} shrink-0 cursor-pointer items-center justify-center rounded-lg border border-bea-emerald/50 bg-bea-card text-bea-emerald opacity-100 shadow-2xs transition [@media(hover:none)]:opacity-100`
+          : compact
+          ? `${TRANSCRIPT_FLOATING_ACTION_BTN_CLASS} size-6`
           : TRANSCRIPT_FLOATING_ACTION_BTN_CLASS
       }
     >
@@ -140,7 +146,6 @@ const TranscriptTurnRow = React.memo(function TranscriptTurnRow({
   idx,
   hideLeftMargin = false,
   hasOuterLeftTab = false,
-  hasMarginToggle = false,
   animateEnter = false,
   leftMarginNode,
   headerStartNode,
@@ -156,7 +161,6 @@ const TranscriptTurnRow = React.memo(function TranscriptTurnRow({
   idx: number;
   hideLeftMargin?: boolean;
   hasOuterLeftTab?: boolean;
-  hasMarginToggle?: boolean;
   animateEnter?: boolean;
   leftMarginNode: React.ReactNode;
   headerStartNode: React.ReactNode;
@@ -177,10 +181,8 @@ const TranscriptTurnRow = React.memo(function TranscriptTurnRow({
   const hasCopy = Boolean(msg.content);
 
   const rightColPaddingClass = hideLeftMargin
-    ? "pr-4 pl-11 sm:pr-5 sm:pl-11"
-    : hasMarginToggle
-    ? "px-4 md:pr-5 md:pl-11"
-    : "px-4 sm:px-5";
+    ? "pr-3 pl-11"
+    : "px-3";
 
   if (isUser) {
     const hasUserGutter = hasCopy || Boolean(floatingActionsNode);
@@ -219,8 +221,8 @@ const TranscriptTurnRow = React.memo(function TranscriptTurnRow({
             <div
               className={`group/msg flex w-full min-w-0 items-stretch justify-end gap-1.5 ${
                 hasUserGutter
-                  ? "max-w-[min(calc(86%+2.125rem),calc(46rem+2.125rem),100%)]"
-                  : "max-w-[min(86%,46rem)]"
+                  ? "max-w-[min(calc(92%+2.125rem),calc(58rem+2.125rem),100%)]"
+                  : "max-w-[min(92%,58rem)]"
               }`}
             >
               {userGutter}
@@ -301,20 +303,7 @@ const TranscriptTurnRow = React.memo(function TranscriptTurnRow({
   const hasToolContent = renderBlocks.some(
     (b) => b.type === "tools" && b.events.length > 0
   );
-  const hasAssistantGutter = hasCopy || Boolean(floatingActionsNode);
-  const assistantGutter = hasAssistantGutter ? (
-    <div className="flex shrink-0 flex-col justify-start pt-0.5">
-      <div className="sticky top-2 flex flex-col items-center gap-1.5 md:top-9">
-        {hasCopy && (
-          <CopyMessageButton
-            text={msg.content || ""}
-            label="Copy agent response"
-          />
-        )}
-        {floatingActionsNode}
-      </div>
-    </div>
-  ) : null;
+  const hasAssistantHeaderActions = hasCopy || Boolean(floatingActionsNode);
 
   return (
     <div data-msg-idx={idx} className={rowGridClass}>
@@ -345,21 +334,35 @@ const TranscriptTurnRow = React.memo(function TranscriptTurnRow({
       <div
         className={`order-1 min-w-0 bg-bea-canvas pt-1.5 pb-3.5 transition-[padding] duration-200 ease-out motion-reduce:transition-none md:order-2 md:py-2.5 ${rightColPaddingClass}`}
       >
-        <div className="group/msg flex min-w-0 items-stretch gap-1.5">
+        <div className="group/msg relative flex min-w-0 items-stretch">
+          {!hideLeftMargin && leftMarginNode && (
+            <span
+              aria-hidden="true"
+              className="pointer-events-none absolute top-[22px] -left-3 hidden w-3 border-t border-dotted border-bea-border-strong md:block"
+            />
+          )}
           <div
             className={`min-w-0 flex-1 rounded-xl border px-4 py-3.5 text-sm leading-relaxed text-bea-text-strong shadow-xs ${
               msg.streaming ? "ag-streaming-card " : ""
             }${assistantBubbleClassName || "border-bea-border bg-bea-card"}`}
           >
             {/* Header */}
-            {(headerStartNode || headerEndNode) && (
-              <div className="mb-2 flex min-h-[20px] flex-wrap items-center justify-between gap-2 text-xs text-bea-text-secondary">
+            {(headerStartNode || headerEndNode || hasAssistantHeaderActions) && (
+              <div className="mb-2 flex min-h-[24px] flex-wrap items-center justify-between gap-2 text-xs text-bea-text-secondary">
                 <div className="flex min-w-0 flex-wrap items-center gap-1.5">
                   {headerStartNode}
                 </div>
-                {headerEndNode && (
+                {(headerEndNode || hasAssistantHeaderActions) && (
                   <div className="flex shrink-0 items-center gap-1.5">
                     {headerEndNode}
+                    {floatingActionsNode}
+                    {hasCopy && (
+                      <CopyMessageButton
+                        text={msg.content || ""}
+                        label="Copy agent response"
+                        compact
+                      />
+                    )}
                   </div>
                 )}
               </div>
@@ -458,7 +461,6 @@ const TranscriptTurnRow = React.memo(function TranscriptTurnRow({
 
             {footerNode}
           </div>
-          {assistantGutter}
         </div>
       </div>
     </div>
@@ -510,57 +512,37 @@ export function EvalTranscriptCanvas({
     }
   }, [conversationKey, messages.length, streaming, initialScrollPosition]);
 
-  // Unified Edge Tab for Expected Column: stays in same direction (rounded-r-xl border-l-0) with arrow-only icon
-  const expectedEdgeTab = onToggleLeftMargin ? (
-    <div
-      className={`pointer-events-none absolute z-20 transition-[left,top] duration-200 ease-out motion-reduce:transition-none ${
-        hideLeftMargin
-          ? `left-0 ${hasOuterLeftTab ? "top-36" : "top-10"}`
-          : `top-10 hidden md:block ${
-              hasOuterLeftTab
-                ? "md:left-[276px] lg:left-[304px]"
-                : "md:left-[248px] lg:left-[276px]"
-            }`
-      }`}
-    >
-      <button
-        type="button"
-        onClick={onToggleLeftMargin}
-        title={
-          hideLeftMargin
-            ? "Expand Expected & AI Review column"
-            : "Collapse Expected & AI Review column"
-        }
-        aria-label={
-          hideLeftMargin
-            ? "Expand Expected & AI Review column"
-            : "Collapse Expected & AI Review column"
-        }
-        aria-expanded={!hideLeftMargin}
-        className="widget-shadow pointer-events-auto flex cursor-pointer flex-col items-center gap-2 rounded-r-xl rounded-l-none border border-l-0 border-[var(--bea-border-strong)] bg-bea-card py-3 pr-2 pl-2 text-xs font-bold text-bea-text-strong transition-[padding,border-color,background-color] hover:border-solar-red hover:bg-bea-surface-subtle hover:pr-2.5"
+  // Edge tab shown only when Expected column is collapsed so expanded Agent Result sits close to the divider
+  const expectedEdgeTab =
+    hideLeftMargin && onToggleLeftMargin ? (
+      <div
+        className={`pointer-events-none absolute left-0 z-20 transition-[left,top] duration-200 ease-out motion-reduce:transition-none ${
+          hasOuterLeftTab ? "top-36" : "top-10"
+        }`}
       >
-        {hideLeftMargin ? (
+        <button
+          type="button"
+          onClick={onToggleLeftMargin}
+          title="Expand Expected & AI Review column"
+          aria-label="Expand Expected & AI Review column"
+          aria-expanded={false}
+          className="widget-shadow pointer-events-auto flex cursor-pointer flex-col items-center gap-2 rounded-r-xl rounded-l-none border border-l-0 border-[var(--bea-border-strong)] bg-bea-card py-3 pr-2 pl-2 text-xs font-bold text-bea-text-strong transition-[padding,border-color,background-color] hover:border-solar-red hover:bg-bea-surface-subtle hover:pr-2.5"
+        >
           <ChevronRight
             className="size-3.5 shrink-0 text-solar-red"
             aria-hidden="true"
           />
-        ) : (
-          <ChevronLeft
-            className="size-3.5 shrink-0 text-bea-text-secondary"
-            aria-hidden="true"
-          />
-        )}
-        <span className="block max-h-44 overflow-hidden leading-snug whitespace-nowrap text-ellipsis [writing-mode:vertical-rl]">
-          Expected
-        </span>
-      </button>
-    </div>
-  ) : null;
+          <span className="block max-h-44 overflow-hidden leading-snug whitespace-nowrap text-ellipsis [writing-mode:vertical-rl]">
+            Expected
+          </span>
+        </button>
+      </div>
+    ) : null;
 
   if (messages.length === 0 && renderEmptyState) {
     return (
       <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden bg-bea-canvas">
-        {hideLeftMargin ? expectedEdgeTab : null}
+        {expectedEdgeTab}
         <div ref={scrollRef} className="min-h-0 flex-1 overflow-y-auto">
           {renderEmptyState()}
         </div>
@@ -595,15 +577,30 @@ export function EvalTranscriptCanvas({
                     }`
               }`}
             >
-              <div className="flex min-w-0 items-center gap-2 md:w-[223px] lg:w-[251px]">
+              <div className="flex min-w-0 items-center justify-between gap-2 md:w-[223px] lg:w-[251px]">
                 <span className="truncate text-[10px] font-bold tracking-wide text-bea-text-secondary uppercase">
                   AI Review &amp; Expected
                 </span>
+                {onToggleLeftMargin && (
+                  <button
+                    type="button"
+                    onClick={onToggleLeftMargin}
+                    title="Collapse Expected & AI Review column"
+                    aria-label="Collapse Expected & AI Review column"
+                    aria-expanded={!hideLeftMargin}
+                    className="inline-flex size-5 shrink-0 cursor-pointer items-center justify-center rounded text-bea-text-secondary transition hover:bg-bea-surface-subtle hover:text-bea-text-strong"
+                  >
+                    <PanelLeftClose
+                      className="size-3.5 shrink-0"
+                      aria-hidden="true"
+                    />
+                  </button>
+                )}
               </div>
             </div>
             <div
               className={`flex items-center bg-bea-canvas/95 py-1.5 text-[10px] font-bold tracking-wide text-bea-text-secondary uppercase backdrop-blur-xs transition-[padding] duration-200 ease-out motion-reduce:transition-none ${
-                hideLeftMargin || onToggleLeftMargin ? "pr-5 pl-11" : "px-5"
+                hideLeftMargin ? "pr-3 pl-11" : "px-3"
               }`}
             >
               Conversation &amp; Agent Result
@@ -619,7 +616,6 @@ export function EvalTranscriptCanvas({
                 idx={idx}
                 hideLeftMargin={hideLeftMargin}
                 hasOuterLeftTab={hasOuterLeftTab}
-                hasMarginToggle={Boolean(onToggleLeftMargin)}
                 animateEnter={streaming}
                 leftMarginNode={
                   msg.role === "assistant" ? renderLeftMargin(msg, idx) : null
