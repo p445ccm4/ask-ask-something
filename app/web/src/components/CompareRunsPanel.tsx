@@ -12,12 +12,19 @@ import {
   Scale,
   Search,
   Sparkles,
+  Target,
   User,
   Wrench,
   X,
 } from "lucide-react";
 import { EvalMarkdown } from "@/components/EvalMarkdown";
 import { apiUrl } from "@/lib/basePath";
+import {
+  RECESSED_BUBBLE_CLASS,
+  RECESSED_BUBBLE_EMPTY_TEXT_CLASS,
+  RECESSED_BUBBLE_HEADER_CLASS,
+  RECESSED_BUBBLE_HEADER_LABEL_CLASS,
+} from "@/lib/evalBubbleStyles";
 import { formatRunDateTime, formatRunDisplayName } from "@/lib/evalFormat";
 import { getTurnExpectation } from "@/lib/evalTranscriptAdapter";
 import type {
@@ -138,7 +145,7 @@ function AgentChatResponseBubble({
 }) {
   if (missing || !turn) {
     return (
-      <div className="flex flex-col justify-center rounded-2xl border border-dashed border-bea-border bg-bea-surface-subtle/60 p-4 text-xs italic text-bea-text-secondary">
+      <div className="flex flex-col justify-center rounded-xl border border-dashed border-bea-border bg-bea-surface-subtle/60 p-4 text-xs italic text-bea-text-secondary">
         Not tested in {label}.
       </div>
     );
@@ -165,19 +172,21 @@ function AgentChatResponseBubble({
 
   return (
     <div
-      className={`flex flex-col gap-2.5 rounded-2xl border px-3.5 py-3 shadow-2xs ${getBubbleAccentClass(
+      className={`flex flex-col gap-2.5 rounded-xl border px-3.5 py-3 shadow-2xs ${getBubbleAccentClass(
         st
       )}`}
     >
       {/* Agent Bubble Header */}
       <div className="flex flex-wrap items-center justify-between gap-1.5 border-b border-bea-border/70 pb-1.5">
-        <span className="inline-flex items-center gap-1.5 text-[11px] font-bold text-bea-text-strong">
+        <span className="inline-flex items-center gap-1.5 text-[11px] font-bold leading-none text-bea-text-strong">
           <Bot className="size-3.5 shrink-0 text-bea-text-secondary" aria-hidden="true" />
           <span>{label}</span>
         </span>
         <span className={`tag py-0 text-[10px] ${getStatusBadgeClass(st)}`}>
-          {st}
-          {scoreStr}
+          <span>
+            {st}
+            {scoreStr}
+          </span>
         </span>
       </div>
 
@@ -185,7 +194,7 @@ function AgentChatResponseBubble({
       {toolNames.length > 0 && (
         <div className="flex flex-wrap items-center gap-1">
           <Wrench
-            className="size-3 shrink-0 text-bea-text-secondary"
+            className="size-3.5 shrink-0 text-bea-text-secondary"
             aria-hidden="true"
           />
           {toolNames.map((name) => (
@@ -1140,7 +1149,7 @@ export function CompareRunsPanel({
                         No conversation messages recorded for these runs.
                       </div>
                     ) : (
-                      <div className="space-y-5 rounded-2xl border border-bea-border bg-bea-canvas/55 p-3.5 sm:p-4">
+                      <div className="space-y-5 rounded-xl border border-bea-border bg-bea-canvas/55 p-3.5 sm:p-4">
                         {combinedTurnNumbers.map((tNum) => {
                           const bTurn = baseDetail?.turns?.find(
                             (t, idx) => (t.turn || idx + 1) === tNum
@@ -1156,27 +1165,51 @@ export function CompareRunsPanel({
 
                           return (
                             <div key={tNum} className="space-y-3">
-                              {/* Shared User Prompt Bubble (shown once) */}
-                              <div className="flex flex-col items-end gap-1.5">
-                                <div className="ag-white-on-solar w-full max-w-[min(90%,42rem)] rounded-2xl px-4 py-2.5 text-xs leading-relaxed shadow-xs">
-                                  <div className="mb-1 flex items-center gap-1.5 border-b border-white/20 pb-1 text-[11px] font-semibold text-white">
-                                    <User className="size-3 shrink-0" aria-hidden="true" />
-                                    <span>Turn {tNum} · User</span>
+                              {/* Shared Tier 2 Recessed User Prompt & Expectation Bubbles */}
+                              <div className="flex flex-col items-end gap-2">
+                                <div
+                                  className={`w-full max-w-[min(90%,42rem)] ${RECESSED_BUBBLE_CLASS}`}
+                                >
+                                  <div className={RECESSED_BUBBLE_HEADER_CLASS}>
+                                    <span className={RECESSED_BUBBLE_HEADER_LABEL_CLASS}>
+                                      <User
+                                        className="size-3.5 shrink-0"
+                                        aria-hidden="true"
+                                      />
+                                      <span className="truncate">User</span>
+                                    </span>
+                                    <span className="shrink-0 font-mono text-[11px] font-medium text-bea-text-secondary tabular-nums">
+                                      Turn {tNum}
+                                    </span>
                                   </div>
-                                  <div className="whitespace-pre-wrap break-words">
-                                    {question}
-                                  </div>
+                                  {question ? (
+                                    <div className="whitespace-pre-wrap break-words">
+                                      {question}
+                                    </div>
+                                  ) : (
+                                    <p className={RECESSED_BUBBLE_EMPTY_TEXT_CLASS}>
+                                      Empty prompt
+                                    </p>
+                                  )}
                                 </div>
 
                                 {expectation && (
-                                  <div className="flex w-full max-w-[min(90%,42rem)] items-start gap-2 rounded-lg border border-dotted border-bea-border-strong bg-bea-surface-subtle/90 px-3 py-1.5 text-[11px] leading-relaxed text-bea-text-secondary">
-                                    <span className="mt-0.5 shrink-0 font-bold text-bea-text-strong uppercase">
-                                      Expected:
-                                    </span>
+                                  <div
+                                    className={`w-full max-w-[min(90%,42rem)] ${RECESSED_BUBBLE_CLASS}`}
+                                  >
+                                    <div className={RECESSED_BUBBLE_HEADER_CLASS}>
+                                      <span className={RECESSED_BUBBLE_HEADER_LABEL_CLASS}>
+                                        <Target
+                                          className="size-3.5 shrink-0"
+                                          aria-hidden="true"
+                                        />
+                                        <span className="truncate">Expected</span>
+                                      </span>
+                                    </div>
                                     <EvalMarkdown
                                       content={expectation}
                                       compact
-                                      className="min-w-0 flex-1 text-[11px] text-bea-text-primary"
+                                      className="min-w-0 text-xs font-normal text-bea-text-secondary"
                                     />
                                   </div>
                                 )}

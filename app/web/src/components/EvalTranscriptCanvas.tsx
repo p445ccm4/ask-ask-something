@@ -26,6 +26,12 @@ import {
   shouldAutoOpenToolBlock,
 } from "@ag-workbench/hooks/sessionState";
 import type { ChatMessage } from "@ag-workbench/types";
+import {
+  RECESSED_BUBBLE_CLASS,
+  RECESSED_BUBBLE_HEADER_CLASS,
+  RECESSED_BUBBLE_HEADER_LABEL_CLASS,
+  RECESSED_BUBBLE_TOGGLE_BTN_CLASS,
+} from "@/lib/evalBubbleStyles";
 
 const MarkdownContent = React.lazy(() =>
   import("@ag-workbench/components/MarkdownContent").then((m) => ({
@@ -218,11 +224,11 @@ const TranscriptTurnRow = React.memo(function TranscriptTurnRow({
               }`}
             >
               {userGutter}
-              {/* Tier 2 Recessed User Bubble (Design D: muted surface, no shadow, clamped by default) */}
-              <div className="min-w-0 flex-1 rounded-xl border border-bea-border bg-bea-surface-subtle px-4 py-2.5 text-xs leading-relaxed text-bea-text-secondary">
+              {/* Tier 2 Recessed User Bubble (muted surface, no shadow, clamped by default) */}
+              <div className={`min-w-0 flex-1 ${RECESSED_BUBBLE_CLASS}`}>
                 {(headerStartNode || headerEndNode || canTogglePrompt) && (
-                  <div className="mb-1.5 flex items-center justify-between gap-3 border-b border-bea-border/70 pb-1.5 text-[11px] font-semibold text-bea-text-secondary">
-                    <div className="flex min-w-0 items-center gap-1.5">
+                  <div className={RECESSED_BUBBLE_HEADER_CLASS}>
+                    <div className={RECESSED_BUBBLE_HEADER_LABEL_CLASS}>
                       {headerStartNode}
                     </div>
                     {(headerEndNode || canTogglePrompt) && (
@@ -239,7 +245,7 @@ const TranscriptTurnRow = React.memo(function TranscriptTurnRow({
                             title={
                               promptExpanded ? "Collapse prompt" : "Expand prompt"
                             }
-                            className="inline-flex size-5 shrink-0 items-center justify-center rounded text-bea-text-secondary transition hover:bg-bea-border/50 hover:text-bea-text-strong"
+                            className={RECESSED_BUBBLE_TOGGLE_BTN_CLASS}
                           >
                             {promptExpanded ? (
                               <ChevronUp
@@ -436,10 +442,13 @@ const TranscriptTurnRow = React.memo(function TranscriptTurnRow({
                   )}
                 </div>
                 {!hasTextContent && !hasToolContent && (
-                  <div className="space-y-2 pt-0.5" aria-hidden="true">
-                    <div className="eval-skeleton-line h-3 w-[88%]" />
-                    <div className="eval-skeleton-line h-3 w-[72%]" />
-                    <div className="eval-skeleton-line h-3 w-[48%]" />
+                  <div className="space-y-2 pt-0.5" aria-busy="true">
+                    <span className="sr-only" role="status">
+                      Loading...
+                    </span>
+                    <div className="skeleton h-3 w-[88%]" aria-hidden="true" />
+                    <div className="skeleton h-3 w-[72%]" aria-hidden="true" />
+                    <div className="skeleton h-3 w-[48%]" aria-hidden="true" />
                   </div>
                 )}
               </div>

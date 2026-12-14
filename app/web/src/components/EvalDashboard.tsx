@@ -104,6 +104,10 @@ import {
   suggestPromoteCaseId,
   type DraftCaseRecord,
 } from "@/lib/draftCases";
+import {
+  RECESSED_BUBBLE_EMPTY_TEXT_CLASS,
+  RECESSED_BUBBLE_INLINE_EDIT_TRIGGER_CLASS,
+} from "@/lib/evalBubbleStyles";
 import { detectEndpointTarget } from "@/lib/endpointTarget";
 import {
   getEvalDashboardStorageKey,
@@ -1831,7 +1835,7 @@ export function EvalDashboard({
       return (
         <div
           onClick={(e) => e.stopPropagation()}
-          className="mt-1 space-y-1.5 rounded-lg border border-bea-border bg-bea-card p-2 text-bea-text-strong shadow-xs"
+          className="space-y-1.5"
         >
           <textarea
             rows={3}
@@ -1864,8 +1868,12 @@ export function EvalDashboard({
             }`}
           />
           {promptError && (
-            <div className="text-[11px] font-medium text-solar-red">
-              {promptError}
+            <div className="alert alert-danger items-start gap-2 px-2.5 py-1.5 text-[11px] leading-snug">
+              <AlertTriangle
+                className="mt-0.5 size-3.5 shrink-0"
+                aria-hidden="true"
+              />
+              <span>{promptError}</span>
             </div>
           )}
           <div className="flex items-center justify-end gap-1.5 pt-0.5">
@@ -1912,18 +1920,19 @@ export function EvalDashboard({
         title="Click to edit prompt"
         aria-label="Edit prompt"
         onClick={(e) => {
-          if ((e.target as HTMLElement).closest("a")) return;
+          if ((e.target as HTMLElement).closest("a, button")) return;
           onStartEdit();
         }}
         onKeyDown={(e) => {
+          if ((e.target as HTMLElement).closest("a, button")) return;
           if (e.key === "Enter" || e.key === " ") {
             e.preventDefault();
             onStartEdit();
           }
         }}
-        className="group/prompt -mx-1.5 -my-1 cursor-pointer rounded-md border border-transparent px-1.5 py-1 text-left transition-colors hover:border-bea-border hover:bg-bea-card focus-visible:border-solar-red/60 focus-visible:outline-none"
+        className={RECESSED_BUBBLE_INLINE_EDIT_TRIGGER_CLASS}
       >
-        <div className="flex items-start justify-between gap-2">
+        <div className="flex items-start justify-between gap-1.5">
           <div className="min-w-0 flex-1 whitespace-pre-wrap break-words">
             {text ? (
               <LinkifiedText
@@ -1931,13 +1940,13 @@ export function EvalDashboard({
                 linkClassName="underline decoration-bea-text-secondary/60 underline-offset-2 hover:text-bea-text-strong break-all"
               />
             ) : (
-              <span className="italic text-bea-text-secondary">
+              <span className={RECESSED_BUBBLE_EMPTY_TEXT_CLASS}>
                 Empty prompt
               </span>
             )}
           </div>
           <Pencil
-            className="mt-0.5 size-3 shrink-0 text-bea-text-secondary opacity-0 transition-opacity group-hover/prompt:opacity-100 group-focus-visible/prompt:opacity-100"
+            className="mt-0.5 size-3.5 shrink-0 text-bea-text-secondary opacity-0 transition-opacity group-hover/editable:opacity-100 group-focus-visible/editable:opacity-100"
             aria-hidden="true"
           />
         </div>
@@ -1978,7 +1987,7 @@ export function EvalDashboard({
         return (
           <>
             <User className="size-3.5 shrink-0" aria-hidden="true" />
-            <span>User</span>
+            <span className="truncate">User</span>
           </>
         );
       }
@@ -2009,17 +2018,17 @@ export function EvalDashboard({
           />
           <span className="font-bold text-bea-text-strong">Agent Result</span>
           {isTurnStreaming ? (
-            <span className="inline-flex items-center gap-1 text-[11px] font-medium text-solar-orange">
+            <span className="inline-flex items-center gap-1.5 text-[11px] leading-none font-medium text-solar-orange">
               <Loader2
-                className="size-3 shrink-0 animate-spin motion-reduce:animate-none"
+                className="size-3.5 shrink-0 animate-spin motion-reduce:animate-none"
                 aria-hidden="true"
               />
               <span>Streaming</span>
             </span>
           ) : isTurnReviewing ? (
-            <span className="inline-flex items-center gap-1 text-[11px] font-medium text-solar-orange">
+            <span className="inline-flex items-center gap-1.5 text-[11px] leading-none font-medium text-solar-orange">
               <Loader2
-                className="size-3 shrink-0 animate-spin motion-reduce:animate-none"
+                className="size-3.5 shrink-0 animate-spin motion-reduce:animate-none"
                 aria-hidden="true"
               />
               <span>AI Reviewing...</span>
@@ -3205,7 +3214,7 @@ export function EvalDashboard({
         return (
           <>
             <User className="size-3.5 shrink-0" aria-hidden="true" />
-            <span>User</span>
+            <span className="truncate">User</span>
           </>
         );
       }
