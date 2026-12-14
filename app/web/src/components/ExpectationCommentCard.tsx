@@ -6,6 +6,8 @@ import {
   AlertTriangle,
   Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Loader2,
   Pencil,
   Scale,
@@ -58,7 +60,7 @@ function getReviewToneClasses(status?: string): {
   }
   return {
     textClass: "text-bea-text-secondary",
-    stripeClass: "border-l-transparent",
+    stripeClass: "border-l-bea-border-strong",
   };
 }
 
@@ -90,6 +92,11 @@ function renderStatusIcon(status: string) {
   return null;
 }
 
+function isCollapsibleExpectation(text: string): boolean {
+  if (!text) return false;
+  return text.length > 130 || text.split("\n").length > 3;
+}
+
 export const ExpectationCommentCard = React.memo(function ExpectationCommentCard({
   turnNumber,
   expectation,
@@ -105,6 +112,7 @@ export const ExpectationCommentCard = React.memo(function ExpectationCommentCard
   placeholder = "Optional: list point-form expectations (e.g. - Covers Q3 metrics)...",
 }: ExpectationCommentCardProps) {
   const [editing, setEditing] = useState(false);
+  const [expectedExpanded, setExpectedExpanded] = useState(false);
   const [justReviewed, setJustReviewed] = useState(false);
   const saveInFlightRef = useRef(false);
   const wasReviewingRef = useRef(false);
@@ -171,8 +179,6 @@ export const ExpectationCommentCard = React.memo(function ExpectationCommentCard
     isReviewing ? "PARTIAL" : statusUpper
   );
 
-  // Playground mode (no per-turn save button) shows textarea directly when editable;
-  // Saved-case mode shows crisp read-only text when frozen, or editable text when editable.
   const showTextarea =
     editable &&
     Boolean(onChangeExpectation) &&
@@ -182,20 +188,98 @@ export const ExpectationCommentCard = React.memo(function ExpectationCommentCard
     review?.notes || hasEvaluatedStatus || isReviewing
   );
 
+  const canToggleExpected = !showTextarea && isCollapsibleExpectation(trimmed);
+  const clampExpected = canToggleExpected && !expectedExpanded;
+
   return (
     <aside
-      aria-label={`Turn ${turnNumber} Expected Answer`}
-      className={`w-full overflow-hidden rounded-xl border bg-bea-card text-xs shadow-2xs ${cardBorderClass}`}
+      aria-label={`Turn ${turnNumber} AI Review and Expected Answer`}
+      className={`w-full overflow-hidden rounded-xl border bg-bea-card text-xs shadow-xs ${cardBorderClass}`}
     >
-      {/* Top Zone: Expected Answer (User-authored ground truth on crisp white surface) */}
-      <div className="space-y-1.5 bg-bea-card p-3">
+      {/* Top Zone (Tier 1 Focal): AI Review on crisp elevated white surface with semantic left stripe */}
+      <div className={`ag-drawer-grid ${showReviewSection ? "is-open" : ""}`}>
+        <div className="ag-drawer-inner">
+          {showReviewSection && (
+            <div
+              className={`space-y-1.5 border-b border-bea-border border-l-[4px] bg-bea-card p-3 ${stripeClass} ${
+                justReviewed
+                  ? statusUpper === "PASS"
+                    ? "ag-animate-step-done"
+                    : statusUpper === "FAIL"
+                    ? "ag-animate-step-error"
+                    : "ag-animate-pill-fade"
+                  : ""
+              } ${isStaleResult ? "opacity-75" : ""}`}
+            >
+              <div className="flex min-h-[20px] items-center justify-between gap-2">
+                <span className="inline-flex shrink-0 items-center gap-1.5 text-xs font-bold leading-none text-bea-text-strong">
+                  <Scale
+                    className="size-3.5 shrink-0 text-bea-text-secondary"
+                    aria-hidden="true"
+                  />
+                  <span>AI Review</span>
+                </span>
+
+                {isReviewing ? (
+                  <span className="inline-flex shrink-0 items-center gap-1.5 text-xs font-medium leading-none text-solar-orange">
+                    <Loader2
+                      className="size-3.5 shrink-0 animate-spin motion-reduce:animate-none"
+                      aria-hidden="true"
+                    />
+                    <span>AI Reviewing...</span>
+                  </span>
+                ) : (
+                  hasEvaluatedStatus && (
+                    <span
+                      title={`${statusUpper}${
+                        formattedScore ? ` · ${formattedScore}` : ""
+                      }${isStaleResult ? " (Edited · Run tests to update)" : ""}`}
+                      aria-label={`${statusUpper}${
+                        formattedScore ? ` score ${formattedScore}` : ""
+                      }`}
+                      className={`inline-flex shrink-0 items-center gap-1 text-xs font-bold leading-none tabular-nums ${textClass}`}
+                    >
+                      {renderStatusIcon(statusUpper)}
+                      <span>{formattedScore || statusUpper}</span>
+                    </span>
+                  )
+                )}
+              </div>
+
+              {isReviewing ? (
+                <div className="space-y-1.5 pt-0.5" aria-hidden="true">
+                  <div className="eval-skeleton-line h-2.5 w-[92%]" />
+                  <div className="eval-skeleton-line h-2.5 w-[68%]" />
+                </div>
+              ) : (
+                review?.notes && (
+                  <EvalMarkdown
+                    content={review.notes}
+                    compact
+                    className="text-xs text-bea-text-strong"
+                  />
+                )
+              )}
+
+              {!isReviewing && isStaleResult && (
+                <div className="text-[11px] font-medium text-solar-orange">
+                  Run tests to refresh review
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* Bottom Zone (Tier 2 Recessed): Expected Answer on subtle surface, clamped by default */}
+      <div className="space-y-1.5 bg-bea-surface-subtle p-3">
         <div className="flex min-h-[20px] flex-wrap items-center justify-between gap-1.5">
-          <div className="inline-flex min-w-0 items-center gap-1.5 text-xs font-semibold text-bea-text-secondary">
+          <div className="inline-flex min-w-0 items-center gap-1.5 text-[11px] font-semibold text-bea-text-secondary">
             <Target className="size-3.5 shrink-0" aria-hidden="true" />
             <span className="truncate">Expected</span>
           </div>
 
-          <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+          <div className="flex shrink-0 flex-wrap items-center gap-1">
             {isDirty && (
               <span className="text-[11px] font-medium text-solar-red">
                 Unsaved
@@ -208,6 +292,32 @@ export const ExpectationCommentCard = React.memo(function ExpectationCommentCard
               >
                 Edited
               </span>
+            )}
+            {canToggleExpected && (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setExpectedExpanded((prev) => !prev);
+                }}
+                aria-expanded={expectedExpanded}
+                aria-label={
+                  expectedExpanded ? "Collapse expected" : "Expand expected"
+                }
+                title={
+                  expectedExpanded ? "Collapse expected" : "Expand expected"
+                }
+                className="inline-flex size-5 shrink-0 items-center justify-center rounded text-bea-text-secondary transition hover:bg-bea-border/50 hover:text-bea-text-strong"
+              >
+                {expectedExpanded ? (
+                  <ChevronUp className="size-3.5 shrink-0" aria-hidden="true" />
+                ) : (
+                  <ChevronDown
+                    className="size-3.5 shrink-0"
+                    aria-hidden="true"
+                  />
+                )}
+              </button>
             )}
           </div>
         </div>
@@ -304,15 +414,21 @@ export const ExpectationCommentCard = React.memo(function ExpectationCommentCard
               }
             }}
             title="Click to edit expected answer"
-            className="group/exp -mx-1.5 -my-0.5 block w-[calc(100%+0.75rem)] cursor-pointer rounded-md border border-transparent px-1.5 py-0.5 text-left transition-colors hover:border-bea-border hover:bg-bea-surface-subtle focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-solar-red"
+            className="group/exp -mx-1.5 -my-0.5 block w-[calc(100%+0.75rem)] cursor-pointer rounded-md border border-transparent px-1.5 py-0.5 text-left transition-colors hover:border-bea-border hover:bg-bea-card focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-solar-red"
           >
             <div className="flex items-start justify-between gap-1.5">
               {trimmed ? (
-                <EvalMarkdown
-                  content={trimmed}
-                  compact
-                  className="min-w-0 flex-1 text-xs font-medium text-bea-text-strong"
-                />
+                <div
+                  className={`min-w-0 flex-1 ${
+                    clampExpected ? "eval-markdown-clamped-3" : ""
+                  }`}
+                >
+                  <EvalMarkdown
+                    content={trimmed}
+                    compact
+                    className="text-xs font-normal text-bea-text-secondary"
+                  />
+                </div>
               ) : (
                 <p className="min-w-0 flex-1 text-xs font-normal italic leading-relaxed text-bea-text-secondary">
                   No expectation specified
@@ -325,88 +441,18 @@ export const ExpectationCommentCard = React.memo(function ExpectationCommentCard
             </div>
           </div>
         ) : trimmed ? (
-          <EvalMarkdown
-            content={trimmed}
-            compact
-            className="text-xs font-medium text-bea-text-strong"
-          />
+          <div className={clampExpected ? "eval-markdown-clamped-3" : ""}>
+            <EvalMarkdown
+              content={trimmed}
+              compact
+              className="text-xs font-normal text-bea-text-secondary"
+            />
+          </div>
         ) : (
           <p className="text-xs font-normal italic leading-relaxed text-bea-text-secondary">
             No expectation specified
           </p>
         )}
-      </div>
-
-      {/* Bottom Zone: AI Review (System verdict on subtle tinted surface with semantic left stripe) */}
-      <div className={`ag-drawer-grid ${showReviewSection ? "is-open" : ""}`}>
-        <div className="ag-drawer-inner">
-          {showReviewSection && (
-            <div
-              className={`space-y-1.5 border-t border-bea-border border-l-[3px] bg-bea-surface-subtle p-3 ${stripeClass} ${
-                justReviewed
-                  ? statusUpper === "PASS"
-                    ? "ag-animate-step-done"
-                    : statusUpper === "FAIL"
-                    ? "ag-animate-step-error"
-                    : "ag-animate-pill-fade"
-                  : ""
-              } ${isStaleResult ? "opacity-70" : ""}`}
-            >
-              <div className="flex min-h-[20px] items-center justify-between gap-2">
-                <span className="inline-flex shrink-0 items-center gap-1.5 text-xs font-semibold leading-none text-bea-text-secondary">
-                  <Scale className="size-3.5 shrink-0" aria-hidden="true" />
-                  <span>AI Review</span>
-                </span>
-
-                {isReviewing ? (
-                  <span className="inline-flex shrink-0 items-center gap-1.5 text-xs font-medium leading-none text-solar-orange">
-                    <Loader2
-                      className="size-3.5 shrink-0 animate-spin motion-reduce:animate-none"
-                      aria-hidden="true"
-                    />
-                    <span>AI Reviewing...</span>
-                  </span>
-                ) : (
-                  hasEvaluatedStatus && (
-                    <span
-                      title={`${statusUpper}${
-                        formattedScore ? ` · ${formattedScore}` : ""
-                      }${isStaleResult ? " (Edited · Run tests to update)" : ""}`}
-                      aria-label={`${statusUpper}${
-                        formattedScore ? ` score ${formattedScore}` : ""
-                      }`}
-                      className={`inline-flex shrink-0 items-center gap-1 text-xs font-bold leading-none tabular-nums ${textClass}`}
-                    >
-                      {renderStatusIcon(statusUpper)}
-                      <span>{formattedScore || statusUpper}</span>
-                    </span>
-                  )
-                )}
-              </div>
-
-              {isReviewing ? (
-                <div className="space-y-1.5 pt-0.5" aria-hidden="true">
-                  <div className="eval-skeleton-line h-2.5 w-[92%]" />
-                  <div className="eval-skeleton-line h-2.5 w-[68%]" />
-                </div>
-              ) : (
-                review?.notes && (
-                  <EvalMarkdown
-                    content={review.notes}
-                    compact
-                    className="text-[11px] text-bea-text-secondary"
-                  />
-                )
-              )}
-
-              {!isReviewing && isStaleResult && (
-                <div className="text-[11px] font-medium text-solar-orange">
-                  Run tests to refresh review
-                </div>
-              )}
-            </div>
-          )}
-        </div>
       </div>
     </aside>
   );

@@ -16,6 +16,7 @@ export interface SuiteSwitcherProps {
   activeSuite: EvalActiveSuiteMeta | null;
   activeSuiteId: string;
   disabled?: boolean;
+  className?: string;
   onSelectSuite: (suiteId: string) => void;
   onOpenCreateSuite: () => void;
   onOpenImportXlsx: () => void;
@@ -27,6 +28,7 @@ export function SuiteSwitcher({
   activeSuite,
   activeSuiteId,
   disabled = false,
+  className = "",
   onSelectSuite,
   onOpenCreateSuite,
   onOpenImportXlsx,
@@ -64,7 +66,10 @@ export function SuiteSwitcher({
   const displayName = activeSuite?.name || activeSummary?.name || "No Test Set";
 
   return (
-    <div ref={containerRef} className="relative inline-flex min-w-0 items-center">
+    <div
+      ref={containerRef}
+      className={`relative inline-flex min-w-0 items-center ${className}`}
+    >
       <button
         type="button"
         disabled={disabled}
@@ -76,21 +81,18 @@ export function SuiteSwitcher({
             ? `${displayName} — click to switch or manage test sets (${suites.length})`
             : `${displayName} — manage test sets`
         }
-        className={`inline-flex max-w-[290px] items-center gap-1.5 rounded-md border px-2 py-0.5 text-left transition ${
+        className={`inline-flex min-h-[var(--control-height-sm)] max-w-full min-w-0 flex-1 items-center justify-between gap-1.5 rounded-[var(--radius-control)] border px-2.5 py-1 text-left transition ${
           open
             ? "border-solar-red/45 bg-bea-surface-subtle text-bea-text-strong"
             : "border-bea-border bg-bea-card text-bea-text-strong hover:border-bea-border-strong hover:bg-bea-surface-subtle"
         } disabled:cursor-not-allowed disabled:opacity-60`}
       >
-        <Layers className="size-3 shrink-0 text-solar-red" aria-hidden="true" />
-        <span className="truncate text-xs font-semibold">{displayName}</span>
-        {suites.length > 1 && (
-          <span className="shrink-0 rounded bg-bea-surface-subtle px-1 font-mono text-[10px] font-semibold text-bea-text-secondary tabular-nums">
-            {suites.length}
-          </span>
-        )}
+        <span className="inline-flex min-w-0 items-center gap-1.5">
+          <Layers className="size-3.5 shrink-0 text-solar-red" aria-hidden="true" />
+          <span className="truncate text-xs font-semibold">{displayName}</span>
+        </span>
         <ChevronDown
-          className={`size-3 shrink-0 text-bea-text-secondary transition-transform ${
+          className={`size-3.5 shrink-0 text-bea-text-secondary transition-transform ${
             open ? "rotate-180" : ""
           }`}
           aria-hidden="true"
