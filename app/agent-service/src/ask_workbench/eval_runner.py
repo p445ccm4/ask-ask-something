@@ -2518,6 +2518,7 @@ def load_suite_eval_config(
     *,
     db_path: Path | None = None,
     suite_id: str | None = None,
+    env: EnvName | str | None = None,
     config_path: Path | None = None,
     rubric_path: Path | None = None,
     overrides: dict[str, Any] | None = None,
@@ -2539,7 +2540,8 @@ def load_suite_eval_config(
     resolved_db = db or (AskWorkbenchDB(db_path) if (db_path and suite_id) else None)
     if resolved_db and suite_id:
         suite = resolved_db.get_suite(suite_id)
-        env_ep_cfg = resolved_db.get_env_endpoint_config(suite["project_id"], suite["env"])
+        target_env = str(env or suite["env"]).strip().lower() or "dev"
+        env_ep_cfg = resolved_db.get_env_endpoint_config(suite["project_id"], target_env)
         user_cfg = merge_env_endpoint_into_config(env_ep_cfg, suite.get("config") or {})
         if isinstance(user_cfg, dict):
             for key, val in user_cfg.items():
@@ -3030,6 +3032,7 @@ async def run_eval_batch(
     db: AskWorkbenchDB | None = None,
     db_path: Path | None = None,
     suite_id: str | None = None,
+    env: EnvName | str | None = None,
     job_id: str | None = None,
     fixtures_dir: Path | None = None,
     artifacts_dir: Path | None = None,
@@ -3053,12 +3056,25 @@ async def run_eval_batch(
 
     total_runs = max(1, int(runs))
     resolved_db = db or (AskWorkbenchDB(db_path) if (db_path and suite_id) else None)
+    resolved_env: str | None = str(env).strip().lower() if env and str(env).strip() else None
 
     auto_created_run = False
     if resolved_db and suite_id:
+        def _resolve_suite_env() -> str:
+            if resolved_env:
+                return resolved_env
+            if job_id:
+                try:
+                    return str(resolved_db.get_run(job_id)["env"]).lower()
+                except KeyError:
+                    pass
+            return str(resolved_db.get_suite(suite_id)["env"]).lower()
+
+        resolved_env = await asyncio.to_thread(_resolve_suite_env)
         _, _, _, questions_data, db_cached = await asyncio.to_thread(
             resolved_db.load_runner_inputs,
             suite_id,
+            env=resolved_env,
             source_job_id=source_job_id,
         )
         # Only snapshot pre-run turns for explicit --turn N replay
@@ -3073,7 +3089,7 @@ async def run_eval_batch(
                     resolved_db.create_run(
                         job_id=job_id,
                         project_id=s["project_id"],
-                        env=s["env"],
+                        env=resolved_env or s["env"],
                         suite_id=suite_id,
                         endpoint=str(config.get("endpoint") or ""),
                         runs_requested=total_runs,
@@ -3659,6 +3675,7 @@ async def run_eval_batch(
                             suite_id=suite_id,
                             case_id=q_id,
                             record=record,
+                            env=resolved_env,
                             job_id=job_id,
                             run_index=run_idx,
                             preserve_evaluated_latest=not evaluate,
@@ -3807,6 +3824,13 @@ def main() -> None:
     )
     parser.add_argument("--db", type=Path, default=None, help="Path to ask_workbench.db SQLite store")
     parser.add_argument("--suite-id", type=str, default=None, help="Eval suite ID inside --db")
+    parser.add_argument(
+        "--env",
+        type=str,
+        choices=["sbx", "dev", "uat", "prod"],
+        default=None,
+        help="Target project environment (sbx, dev, uat, prod)",
+    )
     parser.add_argument("--job-id", type=str, default=None, help="Optional eval_runs job_id for run history")
     parser.add_argument("--config", type=Path, default=None, help="Path to eval config JSON")
     parser.add_argument("--input", "-i", type=Path, default=None, help="Input eval questions JSON")
@@ -3856,6 +3880,7 @@ def main() -> None:
     config, domain_rubric = load_suite_eval_config(
         db_path=args.db,
         suite_id=args.suite_id,
+        env=args.env,
         config_path=args.config,
         rubric_path=args.rubric,
         overrides={
@@ -3890,6 +3915,7 @@ def main() -> None:
             runs=max(1, args.runs),
             db_path=args.db,
             suite_id=args.suite_id,
+            env=args.env,
             job_id=args.job_id,
         )
     )

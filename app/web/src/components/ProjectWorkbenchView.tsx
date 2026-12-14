@@ -48,6 +48,7 @@ import {
   deleteProjectById,
   saveProjectAndSyncSuites,
 } from "@/lib/projectConfigClient";
+import { getActiveRepoPath, getRepoEnvs } from "@/lib/projectEnvConfig";
 import {
   readStoredWidgetOpen,
   writeStoredWidgetOpen,
@@ -441,14 +442,15 @@ export function ProjectWorkbenchView({
 
   const loadAllGitDiffs = useCallback(
     async (proj: typeof activeProject) => {
-      if (!proj || proj.configured_envs.length === 0) {
+      const repoEnvs = getRepoEnvs(proj);
+      if (!proj || repoEnvs.length === 0) {
         setGitInfoByEnv({});
         return;
       }
       setGitLoading(true);
       try {
         const pairs = await Promise.all(
-          proj.configured_envs.map(async (env) => {
+          repoEnvs.map(async (env) => {
             const res = await fetch(
               apiUrl(
                 `/api/projects/${encodeURIComponent(proj.id)}/git-diff?env=${env}`
@@ -627,7 +629,13 @@ export function ProjectWorkbenchView({
     if (!activeProjectId) return;
     selectedCaseIdRef.current = "";
     selectedRunIndexRef.current = null;
-    router.replace(getProjectHref(activeProjectId, { env }), { scroll: false });
+    router.replace(
+      getProjectHref(activeProjectId, {
+        env,
+        suiteId: activeSuiteId || undefined,
+      }),
+      { scroll: false }
+    );
     // Persist active_env on project so agent tools default to this env too
     fetch(apiUrl(`/api/projects/${encodeURIComponent(activeProjectId)}`), {
       method: "PATCH",
@@ -1084,20 +1092,42 @@ export function ProjectWorkbenchView({
     wb.streaming,
   ]);
 
+  const repoEnvs = useMemo(() => getRepoEnvs(activeProject), [activeProject]);
+  const hasAnyRepo = repoEnvs.length > 0;
+  const activeRepoPath = getActiveRepoPath(activeProject, activeEnv);
+  const activeBranch = activeRepoPath
+    ? activeProject?.env_git?.[activeEnv]?.branch ?? null
+    : null;
+
   const quickPrompts = useMemo(() => {
     const pName = activeProject?.name || "this project";
     const envUpper = activeEnv.toUpperCase();
-    return [
+    const prompts = [
       `Summarize the Eval pass/fail status for ${pName} (${envUpper}) and main failure patterns.`,
-      `Inspect the system prompt and RAG retrieval code in the ${envUpper} repository.`,
-      `Compare code changes between environments (e.g. DEV vs UAT) for ${pName}.`,
     ];
-  }, [activeProject?.name, activeEnv]);
-
-  const activeRepoPath =
-    activeProject?.environments?.[activeEnv] || activeProject?.path || "";
-  const activeBranch =
-    activeProject?.env_git?.[activeEnv]?.branch ?? activeProject?.branch ?? null;
+    if (activeRepoPath) {
+      prompts.push(
+        `Inspect the system prompt and RAG retrieval code in the ${envUpper} repository.`
+      );
+    } else {
+      prompts.push(
+        `Analyze failing test cases on ${envUpper} and suggest new edge cases to add to this Test Set.`
+      );
+    }
+    if (repoEnvs.length >= 2) {
+      prompts.push(
+        `Compare code changes between environments (${repoEnvs
+          .slice(0, 2)
+          .map((e) => e.toUpperCase())
+          .join(" vs ")}) for ${pName}.`
+      );
+    } else {
+      prompts.push(
+        `Compare ${envUpper} Eval results against another configured environment on ${pName}.`
+      );
+    }
+    return prompts;
+  }, [activeProject?.name, activeEnv, activeRepoPath, repoEnvs]);
 
   const isWidgetMounted = widgetMounted || widgetOpen;
 
@@ -1301,8 +1331,9 @@ export function ProjectWorkbenchView({
                 onStopStreaming: () => wb.stopStreaming(),
                 onDecideApproval: wb.decideApproval,
                 emptyTitle: `Maintainer ready for ${activeProject.name}`,
-                emptyDescription:
-                  "Project-scoped chat across all configured environment repositories. Inspect Eval results, compare envs, apply fixes, and verify regressions.",
+                emptyDescription: hasAnyRepo
+                  ? "Project-scoped chat across configured repositories and endpoints. Inspect Eval results, compare envs, apply fixes, and verify regressions."
+                  : "Project-scoped chat for endpoint-only evaluation. Inspect Eval results, analyze failure patterns, and generate or refine test cases.",
                 quickPrompts,
                 toolSummarizer: askToolSummarizer,
                 notifications: wb.notifications,

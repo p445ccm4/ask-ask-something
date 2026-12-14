@@ -272,11 +272,10 @@ export function SuiteModal({
                 id="suite-modal-title"
                 className="truncate text-base font-bold text-bea-text-strong"
               >
-                {mode === "edit" ? "Test Set Settings" : "Create Test Set"} (
-                {env.toUpperCase()})
+                {mode === "edit" ? "Test Set Settings" : "Create Test Set"}
               </h3>
               <p className="text-xs text-bea-text-secondary">
-                Configure test set identity, AI Judge model, and grading rules.
+                Shared across all environments in this project — configure AI Judge model and grading rules.
               </p>
             </div>
           </div>
@@ -372,7 +371,7 @@ export function SuiteModal({
                         Test Set Details
                       </h4>
                       <p className="mt-0.5 text-xs text-bea-text-secondary">
-                        Identify this test set in {env.toUpperCase()}.
+                        Identify this test set across all environments in your project.
                       </p>
 
                       <div className="mt-3 space-y-3.5">

@@ -54,7 +54,7 @@ export function suiteSummaryToMentionItem(
     description: suite.name || `${suite.total_cases} cases`,
     badge,
     tone: suiteStatsToTone(suite),
-    title: `Eval Suite: ${suite.name || suite.id} (${suite.id}) · ${suite.env.toUpperCase()} · ${suite.total_cases} cases`,
+    title: `Eval Suite: ${suite.name || suite.id} (${suite.id}) · ${suite.total_cases} cases`,
     keywords: [suite.id, suite.name, suite.slug, suite.description].filter(
       Boolean
     ),

@@ -28,13 +28,14 @@ from ag_workbench.version import resolve_workbench_version
 
 from . import __version__, xlsx_codec
 from .ask_workbench_db import VALID_ENVS, EnvName
-from .config import REPO_ROOT, SKILLS_ROOT
+from .config import REPO_ROOT, SKILLS_ROOT, get_settings
 from .deploy_service import compare_envs as _compare_envs
 from .eval_service import EvalRunRequest, EvalService
 from .workspaces import (
     ProjectEntry,
     ProjectRegistry,
     WorkspaceEntry,
+    _has_endpoint,
     inspect_workspace_git,
 )
 
@@ -264,41 +265,68 @@ def build_system_instructions(
     }[mode]
 
     env_lines: list[str] = []
+    repo_count = 0
     active_env_label = "DEV"
     primary_path = project_or_ws.path
+    active_has_repo = bool(primary_path and primary_path.strip())
     if isinstance(project_or_ws, (ProjectEntry, WorkspaceEntry)):
         proj = _as_project(project_or_ws)
         active_env_label = proj.active_env.upper()
-        primary_path = proj.path
+        primary_path = proj.environments.get(proj.active_env, "") or ""
+        active_has_repo = bool(primary_path and primary_path.strip())
         for env in VALID_ENVS:
             p = proj.environments.get(env)
+            ep_cfg = proj.env_endpoints.get(env)
+            has_ep = _has_endpoint(ep_cfg)
+            marker = " (ACTIVE)" if env == proj.active_env else ""
             if p and p.strip():
-                marker = " (ACTIVE)" if env == proj.active_env else ""
-                env_lines.append(f"- {env.upper()}{marker}: '{p}'")
+                repo_count += 1
+                ep_note = " [repo + endpoint]" if has_ep else ""
+                env_lines.append(f"- {env.upper()}{marker}: '{p}'{ep_note}")
+            elif env in proj.configured_envs or has_ep:
+                env_lines.append(f"- {env.upper()}{marker}: (endpoint-only, no local repo)")
     else:
-        env_lines.append(f"- Primary: '{project_or_ws.path}'")
+        if primary_path and primary_path.strip():
+            repo_count += 1
+            env_lines.append(f"- Primary: '{project_or_ws.path}'")
         for idx, ep in enumerate(getattr(project_or_ws, "extra_paths", []) or [], 1):
             if ep and ep.strip():
+                repo_count += 1
                 env_lines.append(f"- Extra repo {idx}: '{ep}'")
 
     env_section = ""
-    if len(env_lines) > 1:
+    if repo_count > 1:
         env_section = (
-            "\nMULTI-ENVIRONMENT PROJECT WORKSPACE (ALL EDITABLE):\n"
+            "\nMULTI-ENVIRONMENT PROJECT WORKSPACE (REPOSITORIES EDITABLE):\n"
             + "\n".join(env_lines)
-            + "\n- All configured environment repositories above are mounted as editable workspaces for built-in file tools "
+            + "\n- All configured local environment repositories above are mounted as editable workspaces for built-in file tools "
             "(`view_file`, `search_directory`, `find_file`, `list_directory`, `edit_file`, `create_file`) and `run_command`.\n"
-            f"- Relative paths default to the currently active {active_env_label} repository ('{primary_path}'). "
-            "Always pass explicit/absolute paths when inspecting or editing files in another environment, and verify `Cwd` when running shell commands.\n"
-            "- Use `compare_envs(source_env=..., target_env=...)` to diff code/config between environments (e.g. `sbx` vs `dev`, `dev` vs `uat`, `uat` vs `prod`).\n"
+            + (
+                f"- Relative paths default to the currently active {active_env_label} repository ('{primary_path}'). "
+                if active_has_repo
+                else f"- Active environment {active_env_label} is endpoint-only (no local repo); "
+            )
+            + "Always pass explicit/absolute paths when inspecting or editing files in another environment, and verify `Cwd` when running shell commands.\n"
+            "- Use `compare_envs(source_env=..., target_env=...)` to diff code/config between environments that have local repos (e.g. `sbx` vs `dev`, `dev` vs `uat`, `uat` vs `prod`).\n"
             "- Remember that `src/config.py` holds environment-specific `PROJECT_ID` / bucket configuration; do not overwrite another environment's `src/config.py` unless explicitly requested.\n"
         )
+    elif env_lines and repo_count == 1:
+        env_section = "\nCONFIGURED PROJECT ENVIRONMENTS:\n" + "\n".join(env_lines) + "\n"
     elif env_lines:
-        env_section = "\nCONFIGURED ENVIRONMENT REPOSITORY:\n" + "\n".join(env_lines) + "\n"
+        env_section = (
+            "\nCONFIGURED PROJECT ENVIRONMENTS (ENDPOINT-ONLY):\n"
+            + "\n".join(env_lines)
+            + "\n- No local agent source repositories are attached to this project. Focus on Eval suites, Test Sets, Playground testing, and endpoint evaluation.\n"
+        )
 
+    location_desc = (
+        f"path: '{primary_path}'"
+        if active_has_repo
+        else "endpoint-only, no local repository"
+    )
     return (
         f"You are the AskAsk* Maintainer Agent for project '{project_or_ws.name}' "
-        f"(active environment: {active_env_label}, path: '{primary_path}').\n"
+        f"(active environment: {active_env_label}, {location_desc}).\n"
         f"{mode_note}\n"
         f"{env_section}\n"
         "SQLITE EVAL SSOT & ZERO TARGET-REPO POLLUTION RULE:\n"
@@ -671,16 +699,18 @@ def build_host_tools(
             target_env = env or proj.active_env
             try:
                 suite = eval_service.db.get_suite(suite_id)
-                if suite["project_id"] != proj.id or suite["env"] != target_env:
+                if suite["project_id"] != proj.id:
                     return {
-                        "error": f"Eval suite '{suite_id}' does not belong to {proj.name} ({target_env.upper()})."
+                        "error": f"Eval suite '{suite_id}' does not belong to {proj.name}."
                     }
                 cnt = eval_service.upsert_cases(suite_id, cases, replace_all=replace_all)
                 return {
                     "ok": True,
                     "suite_id": suite_id,
                     "upserted_count": cnt,
-                    "summary": eval_service.db.get_suite_summary(suite_id),
+                    "summary": eval_service.db.get_suite_summary(
+                        suite_id, env=target_env
+                    ),
                 }
             except (ValueError, KeyError) as exc:
                 return {"error": str(exc)}
@@ -794,6 +824,7 @@ def build_host_tools(
             res["behavior_analysis_by_case"] = await asyncio.to_thread(_attach_behaviors)
         return res
 
+    repo_envs = [e for e in VALID_ENVS if initial_proj.has_repo(e)]
     tools: list[Callable[..., Any]] = [
         list_eval_suites,
         get_eval_summary,
@@ -801,9 +832,10 @@ def build_host_tools(
         get_eval_case_detail,
         inspect_xlsx_file,
         export_xlsx_suite,
-        get_git_diff,
     ]
-    if len(initial_proj.configured_envs) >= 2:
+    if repo_envs:
+        tools.append(get_git_diff)
+    if len(repo_envs) >= 2:
         tools.append(compare_envs)
     if mode != "read_only":
         tools.extend(
@@ -824,7 +856,22 @@ def build_workbench_hooks(
 ) -> WorkbenchHooks:
     def _resolve_ws(project_id: str) -> WorkspaceContext:
         entry = registry.get_entry(project_id)
-        primary_path = entry.path
+        primary_path = (entry.environments.get(entry.active_env) or "").strip()
+        if not primary_path:
+            for env in VALID_ENVS:
+                candidate = (entry.environments.get(env) or "").strip()
+                if candidate:
+                    primary_path = candidate
+                    break
+        if not primary_path:
+            base_data_dir = (
+                Path(settings.data_dir)
+                if (settings is not None and getattr(settings, "data_dir", None))
+                else get_settings().data_dir
+            )
+            sandbox_dir = (base_data_dir / "endpoint_workspaces" / entry.id).resolve()
+            sandbox_dir.mkdir(parents=True, exist_ok=True)
+            primary_path = str(sandbox_dir)
         primary_resolved = Path(primary_path).expanduser().resolve()
 
         extra_paths: list[str] = []
@@ -879,7 +926,10 @@ def build_workbench_hooks(
             try:
                 entry = registry.get_entry(ws.id)
                 for env in entry.configured_envs:
-                    p = Path(entry.environments[env]).expanduser()
+                    raw_p = entry.environments.get(env)
+                    if not raw_p or not raw_p.strip():
+                        continue
+                    p = Path(raw_p).expanduser()
                     info = inspect_workspace_git(p).model_dump()
                     env_git[env] = info
                     if env == entry.active_env:
@@ -887,12 +937,9 @@ def build_workbench_hooks(
                     if env == "uat":
                         uat_git_dump = info
             except KeyError:
-                pass
-
-            if active_git is None:
                 active_git = inspect_workspace_git(Path(ws.path)).model_dump()
-            if uat_git_dump is None and ws.extra_paths:
-                uat_git_dump = inspect_workspace_git(Path(ws.extra_paths[0])).model_dump()
+                if ws.extra_paths:
+                    uat_git_dump = inspect_workspace_git(Path(ws.extra_paths[0])).model_dump()
 
             return {
                 "type": "git_diff_updated",

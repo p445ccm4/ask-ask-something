@@ -4,7 +4,8 @@ import {
   detectEndpointTarget,
   type RemoteResolvedEndpoint,
 } from "@/lib/endpointTarget";
-import type { EnvName, ProjectSummary } from "@/lib/types";
+import { buildSaveEnvironmentsPayload } from "@/lib/projectEnvConfig";
+import { ENV_ORDER, type EnvName, type ProjectSummary } from "@/lib/types";
 
 export async function resolveEndpointTargetIfNeeded(
   rawEndpoint: string,
@@ -106,6 +107,9 @@ function buildEnvEndpointConfig(
     responseOverride: string;
   }
 ): Record<string, unknown> {
+  if (!resolved.endpoint.trim()) {
+    return { endpoint: "" };
+  }
   const cfg: Record<string, unknown> = {
     endpoint: resolved.endpoint,
     auth: { mode: overrides.authOverride || "auto" },
@@ -125,17 +129,24 @@ export async function saveProjectAndSyncSuites(
   payload: ProjectConfigSavePayload
 ): Promise<ProjectSummary> {
   const { envEndpoints } = payload;
+  const isEdit = payload.mode === "edit" && Boolean(payload.projectId);
 
-  // Pre-resolve remote targets (e.g. Gemini Enterprise Console URLs) before saving project
+  // Pre-resolve remote targets (e.g. Gemini Enterprise Console URLs) before saving project.
+  // Supports repo-only, endpoint-only, and repo+endpoint configurations for every env.
   const envEndpointsPayload: Partial<Record<EnvName, Record<string, unknown>>> =
     {};
-  for (const env of Object.keys(payload.environments) as EnvName[]) {
-    const repoVal = (payload.environments[env] || "").trim();
-    if (!repoVal) continue;
+  for (const env of ENV_ORDER) {
     const epCfg = envEndpoints[env];
     if (!epCfg) continue;
+    const rawEp = (epCfg.endpoint || "").trim();
+    if (!rawEp) {
+      if (isEdit) {
+        envEndpointsPayload[env] = { endpoint: "" };
+      }
+      continue;
+    }
     const resolved = await resolveEndpointTargetIfNeeded(
-      epCfg.endpoint,
+      rawEp,
       epCfg.sourceTarget,
       epCfg.displayName,
       epCfg.resolvedEndpoint
@@ -147,16 +158,10 @@ export async function saveProjectAndSyncSuites(
     });
   }
 
-  const isEdit = payload.mode === "edit" && Boolean(payload.projectId);
-
-  const requestEnvironments: Partial<Record<EnvName, string>> = isEdit
-    ? {
-        sbx: (payload.environments.sbx || "").trim(),
-        dev: (payload.environments.dev || "").trim(),
-        uat: (payload.environments.uat || "").trim(),
-        prod: (payload.environments.prod || "").trim(),
-      }
-    : payload.environments;
+  const requestEnvironments = buildSaveEnvironmentsPayload(
+    isEdit ? "edit" : "create",
+    payload.environments
+  );
 
   const url = isEdit
     ? apiUrl(`/api/projects/${encodeURIComponent(payload.projectId!)}`)

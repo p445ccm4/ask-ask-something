@@ -24,6 +24,7 @@ import {
   detectEndpointTarget,
   extractOverrideModesFromConfig,
 } from "@/lib/endpointTarget";
+import { inferProjectNameFromConfig } from "@/lib/projectEnvConfig";
 import {
   ENV_LABELS,
   ENV_ORDER,
@@ -90,16 +91,6 @@ const EMPTY_TAB = (): EnvTabState => ({
 });
 
 const API_ROOT = apiUrl("/api");
-
-function inferProjectName(envs: Partial<Record<EnvName, string>>): string {
-  for (const env of ENV_ORDER) {
-    const val = (envs[env] || "").trim();
-    if (!val) continue;
-    const tail = val.split("/").filter(Boolean).pop();
-    if (tail) return tail;
-  }
-  return "New Project";
-}
 
 function buildInitialTabState(
   project: ProjectSummary,
@@ -250,9 +241,11 @@ export function ProjectConfigForm({
     [tabStates]
   );
 
-  const configuredEnvs = ENV_ORDER.filter(
-    (e) => tabStates[e].repoPath.trim().length > 0
-  );
+  const isEnvConfigured = (env: EnvName) =>
+    tabStates[env].repoPath.trim().length > 0 ||
+    tabStates[env].endpoint.trim().length > 0;
+
+  const configuredEnvs = ENV_ORDER.filter(isEnvConfigured);
   const currentTab = tabStates[envTab];
 
   const handleOpenBrowserForCurrentTab = () => {
@@ -265,20 +258,22 @@ export function ProjectConfigForm({
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     const cleanedEnvs: Partial<Record<EnvName, string>> = {};
+    const hasConfigured: Partial<Record<EnvName, boolean>> = {};
     for (const env of ENV_ORDER) {
-      const val = tabStates[env].repoPath.trim();
-      if (val) cleanedEnvs[env] = val;
+      const repoVal = tabStates[env].repoPath.trim();
+      const epVal = tabStates[env].endpoint.trim();
+      if (repoVal) cleanedEnvs[env] = repoVal;
+      if (repoVal || epVal) hasConfigured[env] = true;
     }
-    if (Object.keys(cleanedEnvs).length === 0) {
+    if (Object.keys(hasConfigured).length === 0) {
       setSectionTab("environments");
       setError(
-        "Please configure at least one environment repository path."
+        "Please configure at least one environment (repository path, agent endpoint, or both)."
       );
       return;
     }
 
     for (const env of ENV_ORDER) {
-      if (!cleanedEnvs[env]) continue;
       const ep = tabStates[env].endpoint.trim();
       if (ep) {
         const det = detectEndpointTarget(ep);
@@ -291,16 +286,17 @@ export function ProjectConfigForm({
       }
     }
 
-    const chosenActiveEnv: EnvName = cleanedEnvs[defaultEnv]
+    const chosenActiveEnv: EnvName = hasConfigured[defaultEnv]
       ? defaultEnv
-      : (ENV_ORDER.find((env) => Boolean(cleanedEnvs[env])) as EnvName);
-    const targetName = name.trim() || inferProjectName(cleanedEnvs);
+      : (ENV_ORDER.find((env) => Boolean(hasConfigured[env])) as EnvName);
 
     const envEndpoints: ProjectConfigSavePayload["envEndpoints"] = {};
     for (const env of ENV_ORDER) {
-      if (!cleanedEnvs[env]) continue;
+      const ep = tabStates[env].endpoint.trim();
+      if (!hasConfigured[env] && mode !== "edit") continue;
+      if (!ep && !cleanedEnvs[env] && mode !== "edit") continue;
       envEndpoints[env] = {
-        endpoint: tabStates[env].endpoint.trim(),
+        endpoint: ep,
         resolvedEndpoint: tabStates[env].resolvedEndpoint || undefined,
         authOverride: tabStates[env].authOverride,
         requestOverride: tabStates[env].requestOverride,
@@ -309,6 +305,9 @@ export function ProjectConfigForm({
         displayName: tabStates[env].displayName || undefined,
       };
     }
+
+    const targetName =
+      name.trim() || inferProjectNameFromConfig(cleanedEnvs, envEndpoints);
 
     setSaving(true);
     setError(null);
@@ -505,7 +504,7 @@ export function ProjectConfigForm({
                       required
                       value={name}
                       onChange={(e) => setName(e.target.value)}
-                      placeholder="e.g. AskHR, AskLegal (auto-filled when selecting a folder)"
+                      placeholder="e.g. AskHR, AskLegal (auto-filled from folder or endpoint)"
                       className="input input-sm"
                     />
                   </div>
@@ -517,7 +516,7 @@ export function ProjectConfigForm({
                     <select
                       value={
                         configuredEnvs.length === 0 ||
-                        tabStates[defaultEnv].repoPath.trim()
+                        isEnvConfigured(defaultEnv)
                           ? defaultEnv
                           : configuredEnvs[0]
                       }
@@ -526,21 +525,21 @@ export function ProjectConfigForm({
                       }
                       className="select select-sm max-w-xs font-semibold"
                     >
-                      {ENV_ORDER.map((env) => (
-                        <option
-                          key={env}
-                          value={env}
-                          disabled={
-                            configuredEnvs.length > 0 &&
-                            !tabStates[env].repoPath.trim()
-                          }
-                        >
-                          {ENV_LABELS[env].toUpperCase() !== env.toUpperCase()
-                            ? `${env.toUpperCase()} (${ENV_LABELS[env]})`
-                            : env.toUpperCase()}
-                          {!tabStates[env].repoPath.trim() ? " — empty" : ""}
-                        </option>
-                      ))}
+                      {ENV_ORDER.map((env) => {
+                        const configured = isEnvConfigured(env);
+                        return (
+                          <option
+                            key={env}
+                            value={env}
+                            disabled={configuredEnvs.length > 0 && !configured}
+                          >
+                            {ENV_LABELS[env].toUpperCase() !== env.toUpperCase()
+                              ? `${env.toUpperCase()} (${ENV_LABELS[env]})`
+                              : env.toUpperCase()}
+                            {!configured ? " — empty" : ""}
+                          </option>
+                        );
+                      })}
                     </select>
                   </div>
                 </div>
@@ -555,7 +554,7 @@ export function ProjectConfigForm({
                   Environment Repositories &amp; Endpoints
                 </h2>
                 <p className="mt-0.5 text-xs text-bea-text-secondary">
-                  Configure at least one environment repository path and its target agent endpoint.
+                  Configure at least one environment with a repository path, a target agent endpoint, or both.
                 </p>
               </div>
 
@@ -569,6 +568,19 @@ export function ProjectConfigForm({
                     const isSelected = envTab === env;
                     const hasRepo = Boolean(tabStates[env].repoPath.trim());
                     const hasEndpoint = Boolean(tabStates[env].endpoint.trim());
+                    const isAnyConfigured = hasRepo || hasEndpoint;
+                    const dotTitle =
+                      hasRepo && hasEndpoint
+                        ? "Repo path & endpoint configured"
+                        : hasRepo
+                        ? "Repo path only (no endpoint)"
+                        : "Endpoint only (no local repo)";
+                    const dotClass =
+                      hasRepo && hasEndpoint
+                        ? "bg-bea-emerald"
+                        : hasRepo
+                        ? "bg-solar-orange"
+                        : "bg-bea-teal";
                     return (
                       <button
                         key={env}
@@ -587,16 +599,10 @@ export function ProjectConfigForm({
                             ({ENV_LABELS[env]})
                           </span>
                         )}
-                        {hasRepo && (
+                        {isAnyConfigured && (
                           <span
-                            title={
-                              hasEndpoint
-                                ? "Repo path & endpoint configured"
-                                : "Repo path configured (no endpoint)"
-                            }
-                            className={`size-2 shrink-0 rounded-full ${
-                              hasEndpoint ? "bg-bea-emerald" : "bg-solar-orange"
-                            }`}
+                            title={dotTitle}
+                            className={`size-2 shrink-0 rounded-full ${dotClass}`}
                           />
                         )}
                       </button>
@@ -628,6 +634,8 @@ export function ProjectConfigForm({
                         <span>
                           {currentTab.repoPath.trim()
                             ? "Configured"
+                            : currentTab.endpoint.trim()
+                            ? "Optional (endpoint-only)"
                             : "Not set"}
                         </span>
                       </span>
@@ -751,7 +759,7 @@ export function ProjectConfigForm({
                         },
                       }))
                     }
-                    onResolvedRemote={(resolved) =>
+                    onResolvedRemote={(resolved) => {
                       setTabStates((prev) => ({
                         ...prev,
                         [envTab]: {
@@ -765,8 +773,13 @@ export function ProjectConfigForm({
                               : "",
                           displayName: resolved.display_name || "",
                         },
-                      }))
-                    }
+                      }));
+                      const dn = (resolved.display_name || "").trim();
+                      if (dn && (!name.trim() || name === autoFilledName)) {
+                        setName(dn);
+                        setAutoFilledName(dn);
+                      }
+                    }}
                   />
                 </div>
               </div>

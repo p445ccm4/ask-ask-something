@@ -489,6 +489,11 @@ def compute_run_summary_from_rows(
 ENDPOINT_CONFIG_KEYS = ("endpoint", "source_target", "display_name", "auth", "request", "response")
 
 
+def _has_endpoint(ep_cfg: Any) -> bool:
+    """Return True when an endpoint config mapping specifies a non-empty endpoint target."""
+    return isinstance(ep_cfg, dict) and bool(str(ep_cfg.get("endpoint") or "").strip())
+
+
 def extract_endpoint_config(config: dict[str, Any] | None) -> dict[str, Any]:
     """Normalize and extract environment-level agent endpoint settings from a config dict."""
     if not isinstance(config, dict):
@@ -619,10 +624,8 @@ class AskWorkbenchDB:
                     next_run_number INTEGER NOT NULL DEFAULT 1,
                     created_at REAL NOT NULL,
                     updated_at REAL NOT NULL,
-                    UNIQUE(project_id, env, slug)
+                    UNIQUE(project_id, slug)
                 );
-                CREATE INDEX IF NOT EXISTS idx_eval_suites_proj_env
-                    ON eval_suites(project_id, env, updated_at DESC);
 
                 CREATE TABLE IF NOT EXISTS eval_cases (
                     suite_id TEXT NOT NULL REFERENCES eval_suites(id) ON DELETE CASCADE,
@@ -679,6 +682,7 @@ class AskWorkbenchDB:
 
                 CREATE TABLE IF NOT EXISTS eval_latest_results (
                     suite_id TEXT NOT NULL REFERENCES eval_suites(id) ON DELETE CASCADE,
+                    env TEXT NOT NULL DEFAULT 'dev' CHECK(env IN ('sbx','dev','uat','prod')),
                     case_id TEXT NOT NULL,
                     job_id TEXT,
                     status TEXT NOT NULL DEFAULT 'PENDING_REVIEW',
@@ -686,10 +690,8 @@ class AskWorkbenchDB:
                     notes TEXT NOT NULL DEFAULT '',
                     result_json TEXT NOT NULL DEFAULT '{}',
                     updated_at REAL NOT NULL,
-                    PRIMARY KEY (suite_id, case_id)
+                    PRIMARY KEY (suite_id, env, case_id)
                 );
-                CREATE INDEX IF NOT EXISTS idx_eval_latest_status
-                    ON eval_latest_results(suite_id, status, case_id);
 
                 CREATE TABLE IF NOT EXISTS eval_run_logs (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -704,7 +706,7 @@ class AskWorkbenchDB:
             self._migrate_existing_tables_locked(conn)
 
     def _migrate_existing_tables_locked(self, conn: sqlite3.Connection) -> None:
-        """Idempotently migrate existing SQLite schemas for multi-run history, archiving, run naming, per-env endpoints, and simplified eval results."""
+        """Idempotently migrate existing SQLite schemas for multi-run history, archiving, run naming, per-env endpoints, shared suites, and simplified eval results."""
         proj_env_cols = {
             row["name"]
             for row in conn.execute("PRAGMA table_info(project_environments)").fetchall()
@@ -885,11 +887,156 @@ class AskWorkbenchDB:
             self._migrate_simplified_eval_data_locked(conn)
             conn.execute("PRAGMA user_version = 2")
 
+        suite_table_sql_row = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='eval_suites'"
+        ).fetchone()
+        suite_table_sql = str(suite_table_sql_row["sql"] or "") if suite_table_sql_row else ""
+        latest_cols = {
+            row["name"]
+            for row in conn.execute("PRAGMA table_info(eval_latest_results)").fetchall()
+        }
+        needs_suite_rebuild = bool(
+            re.search(
+                r"UNIQUE\s*\(\s*project_id\s*,\s*env\s*,\s*slug\s*\)",
+                suite_table_sql,
+                re.IGNORECASE,
+            )
+        )
+        needs_latest_rebuild = "env" not in latest_cols
+        if needs_suite_rebuild or needs_latest_rebuild or user_version < 3:
+            if conn.in_transaction:
+                conn.commit()
+            conn.execute("PRAGMA foreign_keys=OFF;")
+            try:
+                if needs_suite_rebuild:
+                    all_suites = conn.execute(
+                        """
+                        SELECT * FROM eval_suites
+                        ORDER BY project_id ASC, is_default DESC, updated_at DESC, created_at ASC, id ASC
+                        """
+                    ).fetchall()
+                    seen_slugs: dict[str, set[str]] = {}
+                    renamed_rows: list[tuple[str, str, str]] = []
+                    for sr in all_suites:
+                        pid = str(sr["project_id"])
+                        orig_slug = str(sr["slug"])
+                        orig_name = str(sr["name"])
+                        env_tag = str(sr["env"] or "dev")
+                        used = seen_slugs.setdefault(pid, set())
+                        if orig_slug not in used:
+                            used.add(orig_slug)
+                        else:
+                            cand_slug = f"{orig_slug}-{env_tag}"
+                            idx = 2
+                            while cand_slug in used:
+                                cand_slug = f"{orig_slug}-{env_tag}-{idx}"
+                                idx += 1
+                            used.add(cand_slug)
+                            new_name = (
+                                orig_name
+                                if orig_name.endswith(f"({env_tag.upper()})")
+                                else f"{orig_name} ({env_tag.upper()})"
+                            )
+                            renamed_rows.append((str(sr["id"]), cand_slug, new_name))
+
+                    conn.execute("DROP INDEX IF EXISTS idx_eval_suites_proj_env")
+                    conn.execute("ALTER TABLE eval_suites RENAME TO eval_suites_legacy")
+                    conn.execute(
+                        """
+                        CREATE TABLE eval_suites (
+                            id TEXT PRIMARY KEY,
+                            project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                            env TEXT NOT NULL CHECK(env IN ('sbx','dev','uat','prod')),
+                            slug TEXT NOT NULL,
+                            name TEXT NOT NULL,
+                            description TEXT NOT NULL DEFAULT '',
+                            config_json TEXT NOT NULL DEFAULT '{}',
+                            rubric_md TEXT NOT NULL DEFAULT '',
+                            excel_mapping_json TEXT NOT NULL DEFAULT '{}',
+                            source_xlsx_name TEXT NOT NULL DEFAULT '',
+                            is_default INTEGER NOT NULL DEFAULT 0,
+                            next_run_number INTEGER NOT NULL DEFAULT 1,
+                            created_at REAL NOT NULL,
+                            updated_at REAL NOT NULL,
+                            UNIQUE(project_id, slug)
+                        )
+                        """
+                    )
+                    for sid, new_slug, new_name in renamed_rows:
+                        conn.execute(
+                            "UPDATE eval_suites_legacy SET slug = ?, name = ? WHERE id = ?",
+                            (new_slug, new_name, sid),
+                        )
+                    conn.execute(
+                        """
+                        INSERT INTO eval_suites(
+                            id, project_id, env, slug, name, description,
+                            config_json, rubric_md, excel_mapping_json, source_xlsx_name,
+                            is_default, next_run_number, created_at, updated_at
+                        )
+                        SELECT id, project_id, env, slug, name, description,
+                               config_json, rubric_md, excel_mapping_json, source_xlsx_name,
+                               is_default, COALESCE(next_run_number, 1), created_at, updated_at
+                        FROM eval_suites_legacy
+                        """
+                    )
+                    conn.execute("DROP TABLE eval_suites_legacy")
+
+                if needs_latest_rebuild:
+                    conn.execute("DROP INDEX IF EXISTS idx_eval_latest_status")
+                    conn.execute("ALTER TABLE eval_latest_results RENAME TO eval_latest_results_legacy")
+                    conn.execute(
+                        """
+                        CREATE TABLE eval_latest_results (
+                            suite_id TEXT NOT NULL REFERENCES eval_suites(id) ON DELETE CASCADE,
+                            env TEXT NOT NULL DEFAULT 'dev' CHECK(env IN ('sbx','dev','uat','prod')),
+                            case_id TEXT NOT NULL,
+                            job_id TEXT,
+                            status TEXT NOT NULL DEFAULT 'PENDING_REVIEW',
+                            score REAL NOT NULL DEFAULT 0.0,
+                            notes TEXT NOT NULL DEFAULT '',
+                            result_json TEXT NOT NULL DEFAULT '{}',
+                            updated_at REAL NOT NULL,
+                            PRIMARY KEY (suite_id, env, case_id)
+                        )
+                        """
+                    )
+                    conn.execute(
+                        """
+                        INSERT INTO eval_latest_results(
+                            suite_id, env, case_id, job_id, status, score, notes, result_json, updated_at
+                        )
+                        SELECT
+                            old.suite_id,
+                            COALESCE(
+                                (SELECT er.env FROM eval_runs er WHERE er.job_id = old.job_id),
+                                (SELECT s.env FROM eval_suites s WHERE s.id = old.suite_id),
+                                'dev'
+                            ),
+                            old.case_id, old.job_id, old.status, old.score, old.notes, old.result_json, old.updated_at
+                        FROM eval_latest_results_legacy old
+                        """
+                    )
+                    conn.execute("DROP TABLE eval_latest_results_legacy")
+            finally:
+                conn.execute("PRAGMA foreign_keys=ON;")
+            conn.execute("PRAGMA user_version = 3")
+
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_eval_suites_proj ON eval_suites(project_id, updated_at DESC)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_eval_latest_status ON eval_latest_results(suite_id, env, status, case_id)"
+        )
+
     def migrate_simplified_eval_data(self) -> dict[str, int]:
         """Publicly trigger idempotent migration stripping assertions/checks and normalizing notes."""
         with self._connect() as conn:
             stats = self._migrate_simplified_eval_data_locked(conn)
-            conn.execute("PRAGMA user_version = 2")
+            cur_ver_row = conn.execute("PRAGMA user_version").fetchone()
+            cur_ver = int(cur_ver_row[0]) if cur_ver_row else 0
+            if cur_ver < 2:
+                conn.execute("PRAGMA user_version = 2")
             return stats
 
     def _migrate_simplified_eval_data_locked(self, conn: sqlite3.Connection) -> dict[str, int]:
@@ -965,22 +1112,39 @@ class AskWorkbenchDB:
                 )
                 run_results_updated += 1
 
+        lr_cols = {
+            row["name"]
+            for row in conn.execute("PRAGMA table_info(eval_latest_results)").fetchall()
+        }
+        has_lr_env = "env" in lr_cols
         lr_rows = conn.execute(
-            "SELECT suite_id, case_id, status, score, notes, result_json FROM eval_latest_results"
+            "SELECT suite_id, env, case_id, status, score, notes, result_json FROM eval_latest_results"
+            if has_lr_env
+            else "SELECT suite_id, case_id, status, score, notes, result_json FROM eval_latest_results"
         ).fetchall()
         for row in lr_rows:
             changed, next_status, next_score, next_notes, next_json = _clean_result_row(
                 row["result_json"], row["status"], row["score"], row["notes"]
             )
             if changed:
-                conn.execute(
-                    """
-                    UPDATE eval_latest_results
-                    SET status = ?, score = ?, notes = ?, result_json = ?
-                    WHERE suite_id = ? AND case_id = ?
-                    """,
-                    (next_status, next_score, next_notes, next_json, row["suite_id"], row["case_id"]),
-                )
+                if has_lr_env:
+                    conn.execute(
+                        """
+                        UPDATE eval_latest_results
+                        SET status = ?, score = ?, notes = ?, result_json = ?
+                        WHERE suite_id = ? AND env = ? AND case_id = ?
+                        """,
+                        (next_status, next_score, next_notes, next_json, row["suite_id"], row["env"], row["case_id"]),
+                    )
+                else:
+                    conn.execute(
+                        """
+                        UPDATE eval_latest_results
+                        SET status = ?, score = ?, notes = ?, result_json = ?
+                        WHERE suite_id = ? AND case_id = ?
+                        """,
+                        (next_status, next_score, next_notes, next_json, row["suite_id"], row["case_id"]),
+                    )
                 latest_results_updated += 1
 
         return {
@@ -1007,26 +1171,32 @@ class AskWorkbenchDB:
             ).fetchall()
             env_map: dict[str, dict[str, str]] = {}
             ep_map: dict[str, dict[str, dict[str, Any]]] = {}
+            conf_map: dict[str, set[str]] = {}
             for er in env_rows:
-                env_map.setdefault(er["project_id"], {})[er["env"]] = er["repo_path"]
-                ep_map.setdefault(er["project_id"], {})[er["env"]] = self._safe_json_obj(
-                    er["endpoint_config_json"]
-                )
+                rp = str(er["repo_path"] or "").strip()
+                ep = self._safe_json_obj(er["endpoint_config_json"])
+                if not rp and not _has_endpoint(ep):
+                    continue
+                conf_map.setdefault(er["project_id"], set()).add(er["env"])
+                if rp:
+                    env_map.setdefault(er["project_id"], {})[er["env"]] = rp
+                ep_map.setdefault(er["project_id"], {})[er["env"]] = ep
 
             out: list[dict[str, Any]] = []
             for pr in proj_rows:
                 envs = env_map.get(pr["id"], {})
                 eps = ep_map.get(pr["id"], {})
+                conf_envs = conf_map.get(pr["id"], set())
                 active_env = pr["active_env"]
-                if active_env not in envs and envs:
-                    active_env = next((e for e in VALID_ENVS if e in envs), next(iter(envs)))
+                if active_env not in conf_envs and conf_envs:
+                    active_env = next((e for e in VALID_ENVS if e in conf_envs), next(iter(conf_envs)))
                 out.append(
                     {
                         "id": pr["id"],
                         "name": pr["name"],
                         "active_env": active_env,
                         "environments": {e: envs[e] for e in VALID_ENVS if e in envs},
-                        "env_endpoints": {e: eps.get(e, {}) for e in VALID_ENVS if e in envs},
+                        "env_endpoints": {e: eps.get(e, {}) for e in VALID_ENVS if e in conf_envs},
                         "created_at": pr["created_at"],
                         "updated_at": pr["updated_at"],
                     }
@@ -1045,17 +1215,27 @@ class AskWorkbenchDB:
                 "SELECT env, repo_path, endpoint_config_json FROM project_environments WHERE project_id = ?",
                 (project_id,),
             ).fetchall()
-            envs = {er["env"]: er["repo_path"] for er in env_rows}
-            eps = {er["env"]: self._safe_json_obj(er["endpoint_config_json"]) for er in env_rows}
+            envs: dict[str, str] = {}
+            eps: dict[str, dict[str, Any]] = {}
+            conf_envs: set[str] = set()
+            for er in env_rows:
+                rp = str(er["repo_path"] or "").strip()
+                ep = self._safe_json_obj(er["endpoint_config_json"])
+                if not rp and not _has_endpoint(ep):
+                    continue
+                conf_envs.add(er["env"])
+                if rp:
+                    envs[er["env"]] = rp
+                eps[er["env"]] = ep
             active_env = pr["active_env"]
-            if active_env not in envs and envs:
-                active_env = next((e for e in VALID_ENVS if e in envs), next(iter(envs)))
+            if active_env not in conf_envs and conf_envs:
+                active_env = next((e for e in VALID_ENVS if e in conf_envs), next(iter(conf_envs)))
             return {
                 "id": pr["id"],
                 "name": pr["name"],
                 "active_env": active_env,
                 "environments": {e: envs[e] for e in VALID_ENVS if e in envs},
-                "env_endpoints": {e: eps.get(e, {}) for e in VALID_ENVS if e in envs},
+                "env_endpoints": {e: eps.get(e, {}) for e in VALID_ENVS if e in conf_envs},
                 "created_at": pr["created_at"],
                 "updated_at": pr["updated_at"],
             }
@@ -1082,16 +1262,35 @@ class AskWorkbenchDB:
             raise ValueError(f"Invalid environment: {env}")
         norm = extract_endpoint_config(endpoint_config)
         with self._connect() as conn:
+            if not conn.execute("SELECT 1 FROM projects WHERE id = ?", (project_id,)).fetchone():
+                raise KeyError(f"Project not found: {project_id}")
             row = conn.execute(
-                "SELECT endpoint_config_json FROM project_environments WHERE project_id = ? AND env = ?",
+                "SELECT repo_path, endpoint_config_json FROM project_environments WHERE project_id = ? AND env = ?",
                 (project_id, env),
             ).fetchone()
             if not row:
-                raise KeyError(f"Environment '{env}' is not configured on project '{project_id}'.")
+                if not _has_endpoint(norm):
+                    return {}
+                conn.execute(
+                    "INSERT INTO project_environments(project_id, env, repo_path, endpoint_config_json) VALUES (?, ?, '', ?)",
+                    (project_id, env, json.dumps(norm, ensure_ascii=False)),
+                )
+                return norm
             if only_if_empty:
                 existing = self._safe_json_obj(row["endpoint_config_json"])
-                if existing:
+                if existing and _has_endpoint(existing):
                     return existing
+            if not str(row["repo_path"] or "").strip() and not _has_endpoint(norm):
+                other_cnt_row = conn.execute(
+                    "SELECT COUNT(*) AS cnt FROM project_environments WHERE project_id = ? AND env != ?",
+                    (project_id, env),
+                ).fetchone()
+                if int(other_cnt_row["cnt"] or 0) > 0:
+                    conn.execute(
+                        "DELETE FROM project_environments WHERE project_id = ? AND env = ?",
+                        (project_id, env),
+                    )
+                    return norm
             conn.execute(
                 "UPDATE project_environments SET endpoint_config_json = ? WHERE project_id = ? AND env = ?",
                 (json.dumps(norm, ensure_ascii=False), project_id, env),
@@ -1107,17 +1306,28 @@ class AskWorkbenchDB:
         active_env: str | None = None,
         env_endpoints: dict[str, dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
-        clean_envs = {
+        clean_repos = {
             e: str(environments[e]).strip()
             for e in VALID_ENVS
             if e in environments and str(environments[e] or "").strip()
         }
-        if not clean_envs:
-            raise ValueError("At least one environment repository path (sbx, dev, uat, or prod) must be provided.")
+        clean_eps = {
+            e: extract_endpoint_config(env_endpoints.get(e))
+            for e in VALID_ENVS
+            if env_endpoints and e in env_endpoints and env_endpoints.get(e) is not None
+        }
+        configured_envs = [
+            e for e in VALID_ENVS
+            if (e in clean_repos) or _has_endpoint(clean_eps.get(e))
+        ]
+        if not configured_envs:
+            raise ValueError(
+                "At least one environment (repository path or endpoint URL for sbx, dev, uat, or prod) must be provided."
+            )
 
-        chosen_env = active_env if active_env in clean_envs else None
+        chosen_env = active_env if active_env in configured_envs else None
         if not chosen_env:
-            chosen_env = "dev" if "dev" in clean_envs else next(e for e in VALID_ENVS if e in clean_envs)
+            chosen_env = "dev" if "dev" in configured_envs else configured_envs[0]
 
         now = time.time()
         with self._connect() as conn:
@@ -1135,8 +1345,9 @@ class AskWorkbenchDB:
                 "INSERT INTO projects(id, name, active_env, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
                 (final_id, name.strip() or final_id, chosen_env, now, now),
             )
-            for env, repo_path in clean_envs.items():
-                ep_cfg = extract_endpoint_config(env_endpoints.get(env) if env_endpoints else None)
+            for env in configured_envs:
+                repo_path = clean_repos.get(env, "")
+                ep_cfg = clean_eps.get(env, {})
                 conn.execute(
                     "INSERT INTO project_environments(project_id, env, repo_path, endpoint_config_json) VALUES (?, ?, ?, ?)",
                     (final_id, env, repo_path, json.dumps(ep_cfg, ensure_ascii=False)),
@@ -1155,70 +1366,62 @@ class AskWorkbenchDB:
         current = self.get_project(project_id)
         next_name = name.strip() if isinstance(name, str) and name.strip() else current["name"]
 
-        next_envs = dict(current["environments"])
-        if environments is not None:
-            rebuilt: dict[str, str] = {}
-            for env in VALID_ENVS:
-                if env in environments:
-                    val = str(environments[env] or "").strip()
-                    if val:
-                        rebuilt[env] = val
-                elif env in next_envs:
-                    rebuilt[env] = next_envs[env]
-            next_envs = rebuilt
-        if not next_envs:
-            raise ValueError("At least one environment repository path must remain configured.")
+        cur_repos = dict(current["environments"])
+        cur_eps = {k: dict(v) for k, v in (current.get("env_endpoints") or {}).items()}
+
+        next_repos: dict[str, str] = {}
+        next_eps: dict[str, dict[str, Any]] = {}
+        kept_envs: list[EnvName] = []
+
+        for env in VALID_ENVS:
+            if environments is not None and env in environments:
+                repo_val = str(environments[env] or "").strip()
+            else:
+                repo_val = str(cur_repos.get(env) or "").strip()
+
+            if env_endpoints is not None and env in env_endpoints:
+                ep_val = extract_endpoint_config(env_endpoints[env])
+            else:
+                ep_val = dict(cur_eps.get(env) or {})
+
+            if repo_val or _has_endpoint(ep_val):
+                kept_envs.append(env)
+                next_repos[env] = repo_val
+                next_eps[env] = ep_val
+
+        if not kept_envs:
+            raise ValueError(
+                "At least one environment (repository path or endpoint URL) must remain configured."
+            )
 
         next_active = current["active_env"]
         if active_env is not None:
-            if active_env not in next_envs:
+            if active_env not in kept_envs:
                 raise ValueError(f"Environment '{active_env}' is not configured on project '{next_name}'.")
             next_active = active_env
-        elif next_active not in next_envs:
-            next_active = "dev" if "dev" in next_envs else next(e for e in VALID_ENVS if e in next_envs)
+        elif next_active not in kept_envs:
+            next_active = "dev" if "dev" in kept_envs else kept_envs[0]
 
         now = time.time()
         with self._connect() as conn:
-            existing_ep_rows = conn.execute(
-                "SELECT env, endpoint_config_json FROM project_environments WHERE project_id = ?",
-                (project_id,),
-            ).fetchall()
-            preserved_ep_json = {
-                r["env"]: r["endpoint_config_json"] for r in existing_ep_rows
-            }
-
             conn.execute(
                 "UPDATE projects SET name = ?, active_env = ?, updated_at = ? WHERE id = ?",
                 (next_name, next_active, now, project_id),
             )
-            if environments is not None:
+            conn.execute(
+                "DELETE FROM project_environments WHERE project_id = ?",
+                (project_id,),
+            )
+            for env in kept_envs:
                 conn.execute(
-                    "DELETE FROM project_environments WHERE project_id = ?",
-                    (project_id,),
+                    "INSERT INTO project_environments(project_id, env, repo_path, endpoint_config_json) VALUES (?, ?, ?, ?)",
+                    (
+                        project_id,
+                        env,
+                        next_repos.get(env, ""),
+                        json.dumps(next_eps.get(env, {}), ensure_ascii=False),
+                    ),
                 )
-                for env, repo_path in next_envs.items():
-                    if env_endpoints is not None and env in env_endpoints:
-                        ep_str = json.dumps(
-                            extract_endpoint_config(env_endpoints[env]),
-                            ensure_ascii=False,
-                        )
-                    else:
-                        ep_str = preserved_ep_json.get(env, "{}")
-                    conn.execute(
-                        "INSERT INTO project_environments(project_id, env, repo_path, endpoint_config_json) VALUES (?, ?, ?, ?)",
-                        (project_id, env, repo_path, ep_str),
-                    )
-            elif env_endpoints is not None:
-                for env in next_envs:
-                    if env in env_endpoints:
-                        ep_str = json.dumps(
-                            extract_endpoint_config(env_endpoints[env]),
-                            ensure_ascii=False,
-                        )
-                        conn.execute(
-                            "UPDATE project_environments SET endpoint_config_json = ? WHERE project_id = ? AND env = ?",
-                            (ep_str, project_id, env),
-                        )
         return self.get_project(project_id)
 
     def delete_project(self, project_id: str) -> bool:
@@ -1229,13 +1432,29 @@ class AskWorkbenchDB:
     # ------------------------------------------------------------------
     # Eval Suites
     # ------------------------------------------------------------------
-    def _suite_id_for(self, project_id: str, env: str, slug: str) -> str:
-        return f"{project_id}__{env}__{slug}"
+    def _suite_id_for(self, project_id: str, slug: str) -> str:
+        return f"{project_id}__{slug}"
+
+    def _resolve_target_env_locked(
+        self,
+        conn: sqlite3.Connection,
+        suite_id: str,
+        env: EnvName | str | None = None,
+    ) -> str:
+        if env and str(env).strip():
+            return str(env).strip().lower()
+        s_row = conn.execute(
+            "SELECT env FROM eval_suites WHERE id = ?",
+            (suite_id,),
+        ).fetchone()
+        if s_row and s_row["env"]:
+            return str(s_row["env"]).lower()
+        return "dev"
 
     def list_suites(
         self,
         project_id: str,
-        env: EnvName,
+        env: EnvName | None = None,
         *,
         search: str = "",
         limit: int = 50,
@@ -1243,8 +1462,15 @@ class AskWorkbenchDB:
     ) -> dict[str, Any]:
         q = f"%{search.strip().lower()}%" if search.strip() else ""
         with self._connect() as conn:
-            where = "s.project_id = ? AND s.env = ?"
-            params: list[Any] = [project_id, env]
+            target_env = env
+            if not target_env:
+                prow = conn.execute(
+                    "SELECT active_env FROM projects WHERE id = ?", (project_id,)
+                ).fetchone()
+                target_env = prow["active_env"] if prow else "dev"
+
+            where = "s.project_id = ?"
+            params: list[Any] = [project_id]
             if q:
                 where += " AND (LOWER(s.name) LIKE ? OR LOWER(s.slug) LIKE ? OR LOWER(s.description) LIKE ?)"
                 params.extend([q, q, q])
@@ -1263,20 +1489,33 @@ class AskWorkbenchDB:
                     pe.endpoint_config_json AS env_endpoint_config_json,
                     (SELECT COUNT(*) FROM eval_cases c WHERE c.suite_id = s.id AND c.archived_at IS NULL) AS total_cases,
                     (SELECT COUNT(*) FROM eval_cases c WHERE c.suite_id = s.id AND c.archived_at IS NOT NULL) AS archived_cases,
-                    (SELECT COUNT(*) FROM eval_latest_results r JOIN eval_cases c ON c.suite_id = r.suite_id AND c.case_id = r.case_id WHERE r.suite_id = s.id AND c.archived_at IS NULL AND r.status IN ('PASS','PARTIAL','FAIL')) AS evaluated_cases,
-                    (SELECT COUNT(*) FROM eval_latest_results r JOIN eval_cases c ON c.suite_id = r.suite_id AND c.case_id = r.case_id WHERE r.suite_id = s.id AND c.archived_at IS NULL AND r.status = 'PASS') AS pass_count,
-                    (SELECT COUNT(*) FROM eval_latest_results r JOIN eval_cases c ON c.suite_id = r.suite_id AND c.case_id = r.case_id WHERE r.suite_id = s.id AND c.archived_at IS NULL AND r.status = 'PARTIAL') AS partial_count,
-                    (SELECT COUNT(*) FROM eval_latest_results r JOIN eval_cases c ON c.suite_id = r.suite_id AND c.case_id = r.case_id WHERE r.suite_id = s.id AND c.archived_at IS NULL AND r.status = 'FAIL') AS fail_count,
-                    (SELECT COALESCE(SUM(r.score), 0.0) FROM eval_latest_results r JOIN eval_cases c ON c.suite_id = r.suite_id AND c.case_id = r.case_id WHERE r.suite_id = s.id AND c.archived_at IS NULL AND r.status IN ('PASS','PARTIAL','FAIL')) AS total_score,
-                    (SELECT MAX(r.updated_at) FROM eval_latest_results r JOIN eval_cases c ON c.suite_id = r.suite_id AND c.case_id = r.case_id WHERE r.suite_id = s.id AND c.archived_at IS NULL) AS last_eval_at
+                    (SELECT COUNT(*) FROM eval_latest_results r JOIN eval_cases c ON c.suite_id = r.suite_id AND c.case_id = r.case_id WHERE r.suite_id = s.id AND r.env = ? AND c.archived_at IS NULL AND r.status IN ('PASS','PARTIAL','FAIL')) AS evaluated_cases,
+                    (SELECT COUNT(*) FROM eval_latest_results r JOIN eval_cases c ON c.suite_id = r.suite_id AND c.case_id = r.case_id WHERE r.suite_id = s.id AND r.env = ? AND c.archived_at IS NULL AND r.status = 'PASS') AS pass_count,
+                    (SELECT COUNT(*) FROM eval_latest_results r JOIN eval_cases c ON c.suite_id = r.suite_id AND c.case_id = r.case_id WHERE r.suite_id = s.id AND r.env = ? AND c.archived_at IS NULL AND r.status = 'PARTIAL') AS partial_count,
+                    (SELECT COUNT(*) FROM eval_latest_results r JOIN eval_cases c ON c.suite_id = r.suite_id AND c.case_id = r.case_id WHERE r.suite_id = s.id AND r.env = ? AND c.archived_at IS NULL AND r.status = 'FAIL') AS fail_count,
+                    (SELECT COALESCE(SUM(r.score), 0.0) FROM eval_latest_results r JOIN eval_cases c ON c.suite_id = r.suite_id AND c.case_id = r.case_id WHERE r.suite_id = s.id AND r.env = ? AND c.archived_at IS NULL AND r.status IN ('PASS','PARTIAL','FAIL')) AS total_score,
+                    (SELECT MAX(r.updated_at) FROM eval_latest_results r JOIN eval_cases c ON c.suite_id = r.suite_id AND c.case_id = r.case_id WHERE r.suite_id = s.id AND r.env = ? AND c.archived_at IS NULL) AS last_eval_at
                 FROM eval_suites s
                 LEFT JOIN project_environments pe
-                    ON pe.project_id = s.project_id AND pe.env = s.env
+                    ON pe.project_id = s.project_id AND pe.env = ?
                 WHERE {where}
-                ORDER BY s.updated_at DESC, s.created_at ASC, s.name ASC
+                ORDER BY s.is_default DESC, s.updated_at DESC, s.created_at ASC, s.name ASC
                 LIMIT ? OFFSET ?
                 """,
-                tuple([*params, max(1, min(limit, 500)), max(0, offset)]),
+                tuple(
+                    [
+                        target_env,
+                        target_env,
+                        target_env,
+                        target_env,
+                        target_env,
+                        target_env,
+                        target_env,
+                        *params,
+                        max(1, min(limit, 500)),
+                        max(0, offset),
+                    ]
+                ),
             ).fetchall()
 
             suites: list[dict[str, Any]] = []
@@ -1291,7 +1530,7 @@ class AskWorkbenchDB:
                     {
                         "id": row["id"],
                         "project_id": row["project_id"],
-                        "env": row["env"],
+                        "env": target_env,
                         "slug": row["slug"],
                         "name": row["name"],
                         "description": row["description"],
@@ -1351,16 +1590,19 @@ class AskWorkbenchDB:
                 "updated_at": row["updated_at"],
             }
 
-    def get_default_or_first_suite(self, project_id: str, env: EnvName) -> dict[str, Any] | None:
+    def get_default_or_first_suite(
+        self, project_id: str, env: EnvName | None = None
+    ) -> dict[str, Any] | None:
+        del env  # Suites are shared across all project environments
         with self._connect() as conn:
             row = conn.execute(
                 """
                 SELECT id FROM eval_suites
-                WHERE project_id = ? AND env = ?
-                ORDER BY updated_at DESC, created_at ASC
+                WHERE project_id = ?
+                ORDER BY is_default DESC, updated_at DESC, created_at ASC
                 LIMIT 1
                 """,
-                (project_id, env),
+                (project_id,),
             ).fetchone()
         if not row:
             return None
@@ -1391,19 +1633,15 @@ class AskWorkbenchDB:
                 existing_row = conn.execute(
                     "SELECT * FROM eval_suites WHERE id = ?", (clean_suite_id,)
                 ).fetchone()
-                if existing_row and (
-                    existing_row["project_id"] != project_id
-                    or existing_row["env"] != env
-                ):
+                if existing_row and existing_row["project_id"] != project_id:
                     raise ValueError(
                         f"Eval suite '{existing_row['id']}' belongs to project "
-                        f"'{existing_row['project_id']}' ({existing_row['env']}), "
-                        f"not '{project_id}' ({env})."
+                        f"'{existing_row['project_id']}', not '{project_id}'."
                     )
             elif slug:
                 existing_row = conn.execute(
-                    "SELECT * FROM eval_suites WHERE project_id = ? AND env = ? AND slug = ?",
-                    (project_id, env, slug),
+                    "SELECT * FROM eval_suites WHERE project_id = ? AND slug = ?",
+                    (project_id, slug),
                 ).fetchone()
 
             if existing_row:
@@ -1456,13 +1694,13 @@ class AskWorkbenchDB:
             final_slug = base_slug
             cnt = 2
             while conn.execute(
-                "SELECT 1 FROM eval_suites WHERE project_id = ? AND env = ? AND slug = ?",
-                (project_id, env, final_slug),
+                "SELECT 1 FROM eval_suites WHERE project_id = ? AND slug = ?",
+                (project_id, final_slug),
             ).fetchone():
                 final_slug = f"{base_slug}-{cnt}"
                 cnt += 1
 
-            final_id = clean_suite_id or self._suite_id_for(project_id, env, final_slug)
+            final_id = clean_suite_id or self._suite_id_for(project_id, final_slug)
             while conn.execute("SELECT 1 FROM eval_suites WHERE id = ?", (final_id,)).fetchone():
                 final_id = f"{final_id}-{cnt}"
                 cnt += 1
@@ -1593,11 +1831,12 @@ class AskWorkbenchDB:
                             (suite_id, cid),
                         )
                     else:
-                        latest_row = conn.execute(
-                            "SELECT result_json FROM eval_latest_results WHERE suite_id = ? AND case_id = ?",
+                        latest_rows = conn.execute(
+                            "SELECT env, result_json FROM eval_latest_results WHERE suite_id = ? AND case_id = ?",
                             (suite_id, cid),
-                        ).fetchone()
-                        if latest_row:
+                        ).fetchall()
+                        for latest_row in latest_rows:
+                            row_env = str(latest_row["env"])
                             res_obj = self._safe_json_obj(latest_row["result_json"])
                             kept_turns = [
                                 tr
@@ -1608,8 +1847,8 @@ class AskWorkbenchDB:
                             ]
                             if not kept_turns:
                                 conn.execute(
-                                    "DELETE FROM eval_latest_results WHERE suite_id = ? AND case_id = ?",
-                                    (suite_id, cid),
+                                    "DELETE FROM eval_latest_results WHERE suite_id = ? AND env = ? AND case_id = ?",
+                                    (suite_id, row_env, cid),
                                 )
                             else:
                                 updated_res = dict(res_obj)
@@ -1628,12 +1867,13 @@ class AskWorkbenchDB:
                                         notes = '',
                                         result_json = ?,
                                         updated_at = ?
-                                    WHERE suite_id = ? AND case_id = ?
+                                    WHERE suite_id = ? AND env = ? AND case_id = ?
                                     """,
                                     (
                                         json.dumps(updated_res, ensure_ascii=False),
                                         now,
                                         suite_id,
+                                        row_env,
                                         cid,
                                     ),
                                 )
@@ -1713,6 +1953,21 @@ class AskWorkbenchDB:
             )
             return cur.rowcount > 0
 
+    def has_env_eval_activity(self, suite_id: str, env: EnvName | str) -> bool:
+        target_env = str(env).strip().lower()
+        with self._connect() as conn:
+            r_row = conn.execute(
+                "SELECT 1 FROM eval_latest_results WHERE suite_id = ? AND env = ? LIMIT 1",
+                (suite_id, target_env),
+            ).fetchone()
+            if r_row:
+                return True
+            run_row = conn.execute(
+                "SELECT 1 FROM eval_runs WHERE suite_id = ? AND env = ? LIMIT 1",
+                (suite_id, target_env),
+            ).fetchone()
+            return bool(run_row)
+
     def _aggregate_case_iterations(self, rows: list[sqlite3.Row]) -> dict[str, Any]:
         """Compute per-case N-run summary statistics from eval_run_results rows ordered by run_index."""
         return aggregate_case_iterations(rows)
@@ -1760,7 +2015,11 @@ class AskWorkbenchDB:
             )
 
     def get_suite_summary(
-        self, suite_id: str, *, job_id: str | None = None
+        self,
+        suite_id: str,
+        *,
+        env: EnvName | str | None = None,
+        job_id: str | None = None,
     ) -> dict[str, Any]:
         with self._connect() as conn:
             arch_row = conn.execute(
@@ -1775,6 +2034,7 @@ class AskWorkbenchDB:
             return summary
 
         with self._connect() as conn:
+            target_env = self._resolve_target_env_locked(conn, suite_id, env)
             agg = conn.execute(
                 """
                 SELECT
@@ -1787,21 +2047,21 @@ class AskWorkbenchDB:
                     MAX(r.updated_at) AS updated_at
                 FROM eval_cases c
                 LEFT JOIN eval_latest_results r
-                    ON r.suite_id = c.suite_id AND r.case_id = c.case_id
+                    ON r.suite_id = c.suite_id AND r.env = ? AND r.case_id = c.case_id
                 WHERE c.suite_id = ? AND c.archived_at IS NULL
                 """,
-                (suite_id,),
+                (target_env, suite_id),
             ).fetchone()
             fail_rows = conn.execute(
                 """
                 SELECT c.case_id
                 FROM eval_cases c
                 JOIN eval_latest_results r
-                    ON r.suite_id = c.suite_id AND r.case_id = c.case_id
+                    ON r.suite_id = c.suite_id AND r.env = ? AND r.case_id = c.case_id
                 WHERE c.suite_id = ? AND c.archived_at IS NULL AND r.status IN ('FAIL', 'PARTIAL')
                 ORDER BY c.sort_order ASC, c.case_id ASC
                 """,
-                (suite_id,),
+                (target_env, suite_id),
             ).fetchall()
 
             # Check if latest cases come from a multi-run job to surface stability metrics in Latest view too
@@ -1809,11 +2069,11 @@ class AskWorkbenchDB:
                 """
                 SELECT job_id, runs_requested, summary_json
                 FROM eval_runs
-                WHERE suite_id = ? AND status IN ('completed', 'failed', 'cancelled')
+                WHERE suite_id = ? AND env = ? AND status IN ('completed', 'failed', 'cancelled')
                 ORDER BY started_at DESC
                 LIMIT 1
                 """,
-                (suite_id,),
+                (suite_id, target_env),
             ).fetchone()
 
             total_cases = int(agg["total_cases"] or 0) if agg else 0
@@ -1850,6 +2110,7 @@ class AskWorkbenchDB:
                     per_run = list(latest_sum.get("per_run") or [])
 
             return {
+                "env": target_env,
                 "job_id": latest_job_id,
                 "total_cases": total_cases,
                 "archived_cases": archived_cases,
@@ -1876,6 +2137,7 @@ class AskWorkbenchDB:
         self,
         suite_id: str,
         *,
+        env: EnvName | str | None = None,
         status: str = "ALL",
         turn_filter: str = "ALL",
         search: str = "",
@@ -1957,15 +2219,16 @@ class AskWorkbenchDB:
             order_sql = "c.case_id ASC"
 
         with self._connect() as conn:
+            target_env = self._resolve_target_env_locked(conn, suite_id, env)
             total_row = conn.execute(
                 f"""
                 SELECT COUNT(*) AS cnt
                 FROM eval_cases c
                 LEFT JOIN eval_latest_results r
-                    ON r.suite_id = c.suite_id AND r.case_id = c.case_id
+                    ON r.suite_id = c.suite_id AND r.env = ? AND r.case_id = c.case_id
                 WHERE {where_sql}
                 """,
-                tuple(params),
+                tuple([target_env, *params]),
             ).fetchone()
             total = int(total_row["cnt"]) if total_row else 0
 
@@ -1981,14 +2244,14 @@ class AskWorkbenchDB:
                 SELECT {select_cols}
                 FROM eval_cases c
                 LEFT JOIN eval_latest_results r
-                    ON r.suite_id = c.suite_id AND r.case_id = c.case_id
+                    ON r.suite_id = c.suite_id AND r.env = ? AND r.case_id = c.case_id
                 LEFT JOIN eval_runs er
                     ON er.job_id = r.job_id
                 WHERE {where_sql}
                 ORDER BY {order_sql}
                 LIMIT ? OFFSET ?
                 """,
-                tuple([*params, max(1, min(limit, 1000)), max(0, offset)]),
+                tuple([target_env, *params, max(1, min(limit, 1000)), max(0, offset)]),
             ).fetchall()
 
             # Batch fetch iteration stability metrics if any latest rows came from multi-run jobs
@@ -2282,7 +2545,12 @@ class AskWorkbenchDB:
             }
 
     def get_case_detail(
-        self, suite_id: str, case_id: str, *, job_id: str | None = None
+        self,
+        suite_id: str,
+        case_id: str,
+        *,
+        env: EnvName | str | None = None,
+        job_id: str | None = None,
     ) -> dict[str, Any]:
         clean_cid = case_id.strip()
         with self._connect() as conn:
@@ -2362,7 +2630,7 @@ class AskWorkbenchDB:
                     eval_updated_at = None
 
                 run_meta_row = conn.execute(
-                    "SELECT name, run_number FROM eval_runs WHERE job_id = ? AND suite_id = ?",
+                    "SELECT env, name, run_number FROM eval_runs WHERE job_id = ? AND suite_id = ?",
                     (job_id, suite_id),
                 ).fetchone()
                 run_num = int(run_meta_row["run_number"] or 0) if run_meta_row else 0
@@ -2371,10 +2639,12 @@ class AskWorkbenchDB:
                     if run_meta_row
                     else None
                 )
+                run_env = str(run_meta_row["env"]) if run_meta_row and run_meta_row["env"] else self._resolve_target_env_locked(conn, suite_id, env)
 
                 out: dict[str, Any] = {
                     "id": canonical_cid,
                     "suite_id": suite_id,
+                    "env": run_env,
                     "sort_order": sort_order,
                     "turn_count": len(primary_turns) or fallback_turn_count,
                     "tags": tags_list,
@@ -2405,6 +2675,7 @@ class AskWorkbenchDB:
                     )
                 return out
 
+            target_env = self._resolve_target_env_locked(conn, suite_id, env)
             row = conn.execute(
                 """
                 SELECT c.case_id, c.sort_order, c.first_question, c.turn_count,
@@ -2413,12 +2684,12 @@ class AskWorkbenchDB:
                        er.name AS run_name, er.run_number AS run_number
                 FROM eval_cases c
                 LEFT JOIN eval_latest_results r
-                    ON r.suite_id = c.suite_id AND r.case_id = c.case_id
+                    ON r.suite_id = c.suite_id AND r.env = ? AND r.case_id = c.case_id
                 LEFT JOIN eval_runs er
                     ON er.job_id = r.job_id
                 WHERE c.suite_id = ? AND LOWER(c.case_id) = LOWER(?)
                 """,
-                (suite_id, clean_cid),
+                (target_env, suite_id, clean_cid),
             ).fetchone()
             if not row:
                 raise KeyError(f"Eval case '{case_id}' not found in suite '{suite_id}'.")
@@ -2475,6 +2746,7 @@ class AskWorkbenchDB:
             out = {
                 "id": row["case_id"],
                 "suite_id": suite_id,
+                "env": target_env,
                 "sort_order": int(row["sort_order"]),
                 "turn_count": int(row["turn_count"]),
                 "tags": self._safe_json_list(row["tags_json"]),
@@ -2542,7 +2814,12 @@ class AskWorkbenchDB:
         return payloads
 
     def get_case_history(
-        self, suite_id: str, case_id: str, *, limit: int = 50
+        self,
+        suite_id: str,
+        case_id: str,
+        *,
+        env: EnvName | str | None = None,
+        limit: int = 50,
     ) -> list[dict[str, Any]]:
         """Return chronological per-run history summary for a single eval case."""
         clean_cid = case_id.strip()
@@ -2575,18 +2852,24 @@ class AskWorkbenchDB:
                     raise KeyError(f"Eval case '{case_id}' not found in suite '{suite_id}'.")
                 canonical_cid = str(hist_case_row["case_id"])
 
+            hist_where = "rr.suite_id = ? AND LOWER(rr.case_id) = LOWER(?)"
+            hist_params: list[Any] = [suite_id, canonical_cid]
+            if env and str(env).strip():
+                hist_where += " AND r.env = ?"
+                hist_params.append(str(env).strip().lower())
+
             rows = conn.execute(
-                """
+                f"""
                 SELECT
-                    r.job_id, r.name AS run_name, r.run_number, r.status AS run_status, r.runs_requested, r.git_sha,
+                    r.job_id, r.env, r.name AS run_name, r.run_number, r.status AS run_status, r.runs_requested, r.git_sha,
                     r.pinned, r.started_at, r.finished_at,
                     rr.run_index, rr.status, rr.score, rr.notes, rr.updated_at
                 FROM eval_run_results rr
                 JOIN eval_runs r ON r.job_id = rr.job_id
-                WHERE rr.suite_id = ? AND LOWER(rr.case_id) = LOWER(?)
+                WHERE {hist_where}
                 ORDER BY r.started_at DESC, rr.run_index ASC
                 """,
-                (suite_id, canonical_cid),
+                tuple(hist_params),
             ).fetchall()
 
         grouped: dict[str, list[sqlite3.Row]] = {}
@@ -2613,6 +2896,7 @@ class AskWorkbenchDB:
             history.append(
                 {
                     "job_id": jid,
+                    "env": meta["env"],
                     "run_name": r_name,
                     "run_number": r_num if r_num > 0 else None,
                     "case_id": canonical_cid,
@@ -2641,6 +2925,7 @@ class AskWorkbenchDB:
         self,
         suite_id: str,
         *,
+        env: EnvName | str | None = None,
         job_id: str | None = None,
         run_index: int | None = None,
         all_iterations: bool = False,
@@ -2768,6 +3053,7 @@ class AskWorkbenchDB:
                     )
                 return out
             else:
+                target_env = self._resolve_target_env_locked(conn, suite_id, env)
                 where_sql = "c.suite_id = ? AND c.archived_at IS NULL"
                 params = [suite_id]
                 if clean_case:
@@ -2778,11 +3064,11 @@ class AskWorkbenchDB:
                     SELECT c.case_id, c.turns_json, r.status, r.score, r.notes, r.result_json
                     FROM eval_cases c
                     LEFT JOIN eval_latest_results r
-                        ON r.suite_id = c.suite_id AND r.case_id = c.case_id
+                        ON r.suite_id = c.suite_id AND r.env = ? AND r.case_id = c.case_id
                     WHERE {where_sql}
                     ORDER BY c.sort_order ASC, c.case_id ASC
                     """,
-                    tuple(params),
+                    tuple([target_env, *params]),
                 ).fetchall()
 
             out = []
@@ -2811,12 +3097,13 @@ class AskWorkbenchDB:
         self,
         suite_id: str,
         *,
+        env: EnvName | str | None = None,
         source_job_id: str | None = None,
     ) -> tuple[dict[str, Any], str, str, list[dict[str, Any]], dict[str, dict[int, dict[str, Any]]]]:
         """Load suite config, rubric, display name, ordered cases, and cached prior turns for eval runner."""
         with self._connect() as conn:
             srow = conn.execute(
-                "SELECT config_json, rubric_md, name FROM eval_suites WHERE id = ?",
+                "SELECT env, config_json, rubric_md, name FROM eval_suites WHERE id = ?",
                 (suite_id,),
             ).fetchone()
             if not srow:
@@ -2849,9 +3136,14 @@ class AskWorkbenchDB:
                     (suite_id, clean_source_job),
                 ).fetchall()
             else:
+                target_env = (
+                    str(env).strip().lower()
+                    if env and str(env).strip()
+                    else str(srow["env"] or "dev").lower()
+                )
                 res_rows = conn.execute(
-                    "SELECT case_id, result_json FROM eval_latest_results WHERE suite_id = ?",
-                    (suite_id,),
+                    "SELECT case_id, result_json FROM eval_latest_results WHERE suite_id = ? AND env = ?",
+                    (suite_id, target_env),
                 ).fetchall()
             for row in res_rows:
                 rec = self._safe_json_obj(row["result_json"])
@@ -2975,9 +3267,10 @@ class AskWorkbenchDB:
         now = time.time()
         with self._connect() as conn:
             row = conn.execute(
-                "SELECT suite_id FROM eval_runs WHERE job_id = ?", (job_id,)
+                "SELECT suite_id, env FROM eval_runs WHERE job_id = ?", (job_id,)
             ).fetchone()
             suite_id = row["suite_id"] if row else None
+            run_env = row["env"] if row else None
             computed_sum = (
                 summary
                 if summary is not None
@@ -2993,7 +3286,7 @@ class AskWorkbenchDB:
                 (status, exit_code, sum_json, now, job_id),
             )
             if suite_id:
-                self._prune_old_runs_locked(conn, suite_id, keep=30)
+                self._prune_old_runs_locked(conn, suite_id, env=run_env, keep=30)
 
     def mark_interrupted_runs(self) -> int:
         """Mark any leftover in-progress runs from a previous crash/restart as interrupted."""
@@ -3030,6 +3323,7 @@ class AskWorkbenchDB:
         suite_id: str,
         case_id: str,
         record: dict[str, Any],
+        env: EnvName | str | None = None,
         job_id: str | None = None,
         run_index: int = 1,
         preserve_evaluated_latest: bool = False,
@@ -3044,6 +3338,17 @@ class AskWorkbenchDB:
         safe_run_idx = max(1, int(run_index))
 
         with self._connect() as conn:
+            target_env = str(env).strip().lower() if env and str(env).strip() else ""
+            if not target_env and job_id:
+                erow = conn.execute(
+                    "SELECT env FROM eval_runs WHERE job_id = ?",
+                    (job_id,),
+                ).fetchone()
+                if erow and erow["env"]:
+                    target_env = str(erow["env"]).lower()
+            if not target_env:
+                target_env = self._resolve_target_env_locked(conn, suite_id, None)
+
             if job_id:
                 conn.execute(
                     """
@@ -3067,9 +3372,9 @@ class AskWorkbenchDB:
             )
             conn.execute(
                 f"""
-                INSERT INTO eval_latest_results(suite_id, case_id, job_id, status, score, notes, result_json, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(suite_id, case_id) DO UPDATE SET
+                INSERT INTO eval_latest_results(suite_id, env, case_id, job_id, status, score, notes, result_json, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(suite_id, env, case_id) DO UPDATE SET
                     job_id = COALESCE(excluded.job_id, eval_latest_results.job_id),
                     status = excluded.status,
                     score = excluded.score,
@@ -3078,7 +3383,7 @@ class AskWorkbenchDB:
                     updated_at = excluded.updated_at
                 {where_clause}
                 """,
-                (suite_id, case_id, job_id, status, score, notes, res_json, now),
+                (suite_id, target_env, case_id, job_id, status, score, notes, res_json, now),
             )
 
     def get_run(self, job_id: str) -> dict[str, Any]:
@@ -3111,18 +3416,27 @@ class AskWorkbenchDB:
                 "finished_at": row["finished_at"],
             }
 
-    def list_runs(self, suite_id: str, limit: int = 30) -> list[dict[str, Any]]:
+    def list_runs(
+        self, suite_id: str, limit: int = 30, *, env: EnvName | str | None = None
+    ) -> list[dict[str, Any]]:
+        where_sql = "suite_id = ?"
+        params: list[Any] = [suite_id]
+        if env and str(env).strip():
+            where_sql += " AND env = ?"
+            params.append(str(env).strip().lower())
+        params.append(max(1, min(limit, 200)))
+
         with self._connect() as conn:
             rows = conn.execute(
-                """
+                f"""
                 SELECT job_id, project_id, env, suite_id, name, run_number, status, exit_code, endpoint, summary_json,
                        runs_requested, case_ids_filter, pinned, git_sha, triggered_by, started_at, finished_at
                 FROM eval_runs
-                WHERE suite_id = ?
+                WHERE {where_sql}
                 ORDER BY pinned DESC, started_at DESC
                 LIMIT ?
                 """,
-                (suite_id, max(1, min(limit, 200))),
+                tuple(params),
             ).fetchall()
             out: list[dict[str, Any]] = []
             for r in rows:
@@ -3290,21 +3604,45 @@ class AskWorkbenchDB:
             "unchanged_count": len(unchanged),
         }
 
-    def _prune_old_runs_locked(self, conn: sqlite3.Connection, suite_id: str, keep: int = 30) -> None:
-        conn.execute(
-            """
-            DELETE FROM eval_runs
-            WHERE suite_id = ?
-              AND COALESCE(pinned, 0) = 0
-              AND job_id NOT IN (
-                  SELECT job_id FROM eval_runs
-                  WHERE suite_id = ? AND COALESCE(pinned, 0) = 0
-                  ORDER BY started_at DESC
-                  LIMIT ?
-              )
-            """,
-            (suite_id, suite_id, keep),
-        )
+    def _prune_old_runs_locked(
+        self,
+        conn: sqlite3.Connection,
+        suite_id: str,
+        *,
+        env: str | None = None,
+        keep: int = 30,
+    ) -> None:
+        if env and str(env).strip():
+            clean_env = str(env).strip().lower()
+            conn.execute(
+                """
+                DELETE FROM eval_runs
+                WHERE suite_id = ? AND env = ?
+                  AND COALESCE(pinned, 0) = 0
+                  AND job_id NOT IN (
+                      SELECT job_id FROM eval_runs
+                      WHERE suite_id = ? AND env = ? AND COALESCE(pinned, 0) = 0
+                      ORDER BY started_at DESC
+                      LIMIT ?
+                  )
+                """,
+                (suite_id, clean_env, suite_id, clean_env, keep),
+            )
+        else:
+            conn.execute(
+                """
+                DELETE FROM eval_runs
+                WHERE suite_id = ?
+                  AND COALESCE(pinned, 0) = 0
+                  AND job_id NOT IN (
+                      SELECT job_id FROM eval_runs
+                      WHERE suite_id = ? AND COALESCE(pinned, 0) = 0
+                      ORDER BY started_at DESC
+                      LIMIT ?
+                  )
+                """,
+                (suite_id, suite_id, keep),
+            )
 
     # ------------------------------------------------------------------
     # Helpers

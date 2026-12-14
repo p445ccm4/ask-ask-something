@@ -195,7 +195,7 @@ export function ImportXlsxModal({
       <form
         role="dialog"
         aria-modal="true"
-        aria-label={`Import Excel Test Set (${env.toUpperCase()})`}
+        aria-label="Import Excel Test Set"
         onClick={(e) => e.stopPropagation()}
         onSubmit={handleImport}
         className="modal-panel flex max-h-[92vh] max-w-3xl flex-col gap-3.5 overflow-y-auto p-6"
@@ -208,11 +208,11 @@ export function ImportXlsxModal({
             />
             <div>
               <h3 className="text-section-title leading-tight">
-                Import Excel (.xlsx) Test Set ({env.toUpperCase()})
+                Import Excel (.xlsx) Test Set
               </h3>
               <p className="hint-text">
                 Inspects columns, stores the template securely in workbench data,
-                and imports test cases into SQLite DB.
+                and imports test cases shared across all environments.
               </p>
             </div>
           </div>
