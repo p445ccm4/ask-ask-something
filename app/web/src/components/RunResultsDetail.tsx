@@ -16,6 +16,7 @@ import {
 import { EvalMarkdown } from "@/components/EvalMarkdown";
 import { apiUrl } from "@/lib/basePath";
 import { sanitizeFilenamePart, triggerTextFileDownload } from "@/lib/caseExport";
+import { formatCaseIdsFilterDisplay } from "@/lib/caseSelection";
 import { formatRelativeTime, formatRunDateTime, formatRunDisplayName } from "@/lib/evalFormat";
 import type {
   EnvName,
@@ -281,14 +282,17 @@ export function RunResultsDetail({
                 <span>{activeRun.git_sha}</span>
               </span>
             )}
-            {activeRun.case_ids_filter && (
-              <span
-                title={activeRun.case_ids_filter}
-                className="max-w-[200px] truncate font-mono"
-              >
-                · Filter: {activeRun.case_ids_filter}
-              </span>
-            )}
+            {activeRun.case_ids_filter && (() => {
+              const filterLabel = formatCaseIdsFilterDisplay(activeRun.case_ids_filter);
+              return filterLabel ? (
+                <span
+                  title={filterLabel}
+                  className="max-w-[200px] truncate font-mono"
+                >
+                  · Filter: {filterLabel}
+                </span>
+              ) : null;
+            })()}
           </div>
         </div>
 

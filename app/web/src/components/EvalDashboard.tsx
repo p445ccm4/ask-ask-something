@@ -80,7 +80,8 @@ import {
   triggerTextFileDownload,
 } from "@/lib/caseExport";
 import {
-  formatCaseIdsParam,
+  dedupeCaseIds,
+  formatCaseIdsFilterDisplay,
   getVisibleSelectionState,
   orderSelectedCaseIds,
   pruneSelectionToKnownIds,
@@ -147,7 +148,7 @@ import type {
 
 export interface EvalStartRunRequest {
   suite_id?: string;
-  case_ids?: string;
+  case_ids?: string | string[];
   turn?: number;
   runs?: number;
   source_job_id?: string;
@@ -2092,7 +2093,7 @@ export function EvalDashboard({
             requestStartRun(
               {
                 suite_id: resolvedSuiteId,
-                case_ids: displayCaseDetail.id,
+                case_ids: [displayCaseDetail.id],
                 turn: turnNumber,
                 source_job_id: effectiveJobId || undefined,
               },
@@ -2144,7 +2145,7 @@ export function EvalDashboard({
               requestStartRun(
                 {
                   suite_id: resolvedSuiteId,
-                  case_ids: displayCaseDetail.id,
+                  case_ids: [displayCaseDetail.id],
                   ...(canReplayFromHere ? { turn: turnNumber } : {}),
                   source_job_id: effectiveJobId || undefined,
                 },
@@ -4340,7 +4341,7 @@ export function EvalDashboard({
                           requestStartRun(
                             {
                               suite_id: resolvedSuiteId,
-                              case_ids: failingIds.join(","),
+                              case_ids: failingIds,
                               runs: suiteRunCount,
                             },
                             `${failingIds.length} failing ${
@@ -4862,7 +4863,7 @@ export function EvalDashboard({
                               requestStartRun(
                                 {
                                   suite_id: resolvedSuiteId,
-                                  case_ids: displayCaseDetail.id,
+                                  case_ids: [displayCaseDetail.id],
                                   runs: caseRunCount,
                                   source_job_id: effectiveJobId || undefined,
                                 },
@@ -5684,7 +5685,7 @@ export function EvalDashboard({
                                       {
                                         suite_id: resolvedSuiteId,
                                         case_ids:
-                                          formatCaseIdsParam(
+                                          dedupeCaseIds(
                                             selectedOrderedIds
                                           ),
                                         runs: suiteRunCount,
@@ -6162,7 +6163,7 @@ export function EvalDashboard({
                                           requestStartRun(
                                             {
                                               suite_id: resolvedSuiteId,
-                                              case_ids: c.id,
+                                              case_ids: [c.id],
                                               runs: suiteRunCount,
                                             },
                                             `${c.id}${
@@ -6972,14 +6973,17 @@ export function EvalDashboard({
                             {r.runs_requested && r.runs_requested > 1 && (
                               <span className="font-mono">· {r.runs_requested}x</span>
                             )}
-                            {r.case_ids_filter && (
-                              <span
-                                title={r.case_ids_filter}
-                                className="max-w-[165px] truncate font-mono"
-                              >
-                                · {r.case_ids_filter}
-                              </span>
-                            )}
+                            {r.case_ids_filter && (() => {
+                              const filterLabel = formatCaseIdsFilterDisplay(r.case_ids_filter);
+                              return filterLabel ? (
+                                <span
+                                  title={filterLabel}
+                                  className="max-w-[165px] truncate font-mono"
+                                >
+                                  · {filterLabel}
+                                </span>
+                              ) : null;
+                            })()}
                           </div>
                         </button>
 
@@ -7178,13 +7182,14 @@ export function EvalDashboard({
                 hasConfig={Boolean(overview?.has_config)}
                 isEvalRunning={isEvalRunning}
                 onJumpToCaseSnapshot={jumpToCaseSnapshot}
-                onRunCases={(caseIdsCsv) => {
+                onRunCases={(caseIds) => {
                   setLogsModalOpen(false);
-                  const count = caseIdsCsv.split(",").filter(Boolean).length;
+                  const cleaned = dedupeCaseIds(caseIds);
+                  const count = cleaned.length;
                   requestStartRun(
                     {
                       suite_id: resolvedSuiteId,
-                      case_ids: caseIdsCsv,
+                      case_ids: cleaned,
                       runs: suiteRunCount,
                     },
                     `${count} ${count === 1 ? "case" : "cases"}${

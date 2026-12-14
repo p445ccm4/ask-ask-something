@@ -767,7 +767,7 @@ def build_host_tools(
         env: EnvName | None = None,
         suite_id: str | None = None,
     ) -> dict[str, Any]:
-        """Run Eval batch against the configured endpoint in SQLite for the active (or specified) environment. Pass comma-separated case_ids for targeted debugging, runs=N (e.g. 100) for concurrent stability/behavior analysis, or leave case_ids empty for full suite regression."""
+        """Run Eval batch against the configured endpoint in SQLite for the active (or specified) environment. Pass case_ids (a JSON array string like '["ID 1", "ID 2"]' when IDs contain commas, a single exact case ID, or comma-separated IDs) for targeted debugging, runs=N (e.g. 100) for concurrent stability/behavior analysis, or leave case_ids empty for full suite regression."""
         proj = _current_project()
         effective_concurrency = concurrency
         if effective_concurrency is None and runs >= 25:

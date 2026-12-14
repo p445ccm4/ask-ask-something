@@ -11,6 +11,7 @@ import {
   X,
   XCircle,
 } from "lucide-react";
+import { formatCaseIdsFilterDisplay } from "@/lib/caseSelection";
 import type { EvalRunStore } from "@/lib/evalRunStore";
 
 interface LiveRunBannerProps {
@@ -153,14 +154,17 @@ export const LiveRunBanner = React.memo(function LiveRunBanner({
             </span>
           )}
 
-          {snap.caseIdsFilter && (
-            <span
-              title={`Target filter: ${snap.caseIdsFilter}`}
-              className="max-w-[180px] truncate font-mono text-[11px] text-bea-text-secondary"
-            >
-              [{snap.caseIdsFilter}]
-            </span>
-          )}
+          {snap.caseIdsFilter && (() => {
+            const filterLabel = formatCaseIdsFilterDisplay(snap.caseIdsFilter);
+            return filterLabel ? (
+              <span
+                title={`Target filter: ${filterLabel}`}
+                className="max-w-[180px] truncate font-mono text-[11px] text-bea-text-secondary"
+              >
+                [{filterLabel}]
+              </span>
+            ) : null;
+          })()}
 
           {/* Progress meter */}
           <div className="flex min-w-[180px] items-center gap-2">

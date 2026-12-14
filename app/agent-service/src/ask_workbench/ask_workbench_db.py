@@ -8,7 +8,7 @@ import threading
 import time
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Iterator, Literal, Mapping, Sequence
+from typing import Any, Iterable, Iterator, Literal, Mapping, Sequence
 
 EnvName = Literal["sbx", "dev", "uat", "prod"]
 VALID_ENVS: tuple[EnvName, ...] = ("sbx", "dev", "uat", "prod")
@@ -122,8 +122,65 @@ def sanitize_result_record(record: dict[str, Any]) -> dict[str, Any]:
     return cleaned
 
 
-def parse_case_ids_filter(raw: str | None) -> set[str]:
-    return {s.strip() for s in str(raw or "").split(",") if s.strip()}
+def _dedupe_case_ids(items: Iterable[Any]) -> list[str]:
+    seen: set[str] = set()
+    out: list[str] = []
+    for item in items:
+        cid = str(item or "").strip()
+        if cid and cid not in seen:
+            seen.add(cid)
+            out.append(cid)
+    return out
+
+
+def parse_case_ids_list(raw: str | Sequence[str] | None) -> list[str]:
+    if raw is None:
+        return []
+    if not isinstance(raw, str):
+        return _dedupe_case_ids(raw)
+    text = raw.strip()
+    if not text:
+        return []
+    if text.startswith("["):
+        try:
+            parsed = json.loads(text)
+            if isinstance(parsed, list):
+                return _dedupe_case_ids(parsed)
+        except Exception:
+            pass
+    return _dedupe_case_ids(text.split(","))
+
+
+def parse_case_ids_filter(raw: str | Sequence[str] | None) -> set[str]:
+    return set(parse_case_ids_list(raw))
+
+
+def serialize_case_ids_filter(raw: str | Sequence[str] | None) -> str:
+    items = parse_case_ids_list(raw)
+    if not items:
+        return ""
+    if any("," in cid or cid.startswith("[") for cid in items):
+        return json.dumps(items, ensure_ascii=False)
+    return ",".join(items)
+
+
+def resolve_case_ids_filter(
+    raw: str | Sequence[str] | None,
+    *,
+    known_case_ids: Iterable[str] | None = None,
+) -> list[str]:
+    if raw is None:
+        return []
+    if not isinstance(raw, str):
+        return _dedupe_case_ids(raw)
+    text = raw.strip()
+    if not text:
+        return []
+    if known_case_ids is not None:
+        known_set = {str(cid).strip() for cid in known_case_ids if str(cid).strip()}
+        if text in known_set:
+            return [text]
+    return parse_case_ids_list(text)
 
 
 def slugify_id(text: str, fallback: str = "item") -> str:
@@ -3177,7 +3234,7 @@ class AskWorkbenchDB:
         endpoint: str = "",
         command: list[str] | None = None,
         runs_requested: int = 1,
-        case_ids_filter: str = "",
+        case_ids_filter: str | Sequence[str] = "",
         pinned: bool = False,
         git_sha: str = "",
         triggered_by: str = "",
@@ -3217,7 +3274,7 @@ class AskWorkbenchDB:
                     endpoint,
                     json.dumps(command or [], ensure_ascii=False),
                     max(1, int(runs_requested)),
-                    case_ids_filter.strip(),
+                    serialize_case_ids_filter(case_ids_filter),
                     1 if pinned else 0,
                     git_sha.strip(),
                     triggered_by.strip(),
@@ -3587,7 +3644,8 @@ class AskWorkbenchDB:
         scope_mismatch = bool(
             only_in_base
             or only_in_target
-            or (base_run.get("case_ids_filter") or "") != (target_run.get("case_ids_filter") or "")
+            or parse_case_ids_filter(base_run.get("case_ids_filter"))
+            != parse_case_ids_filter(target_run.get("case_ids_filter"))
         )
         return {
             "suite_id": suite_id,
