@@ -26,6 +26,9 @@ from .ask_workbench_db import (
     normalize_attachments,
     normalize_eval_review,
     parse_case_ids_filter,
+    parse_case_ids_list,
+    resolve_case_ids_filter,
+    serialize_case_ids_filter,
     slugify_id,
 )
 from .config import get_settings
@@ -58,7 +61,7 @@ def _read_git_sha(repo_path: Path) -> str:
 class EvalRunRequest(BaseModel):
     suite_id: str | None = None
     name: str = ""
-    case_ids: str = ""
+    case_ids: str | list[str] = ""
     turn: int | None = None
     runs: int = Field(default=1, ge=1, le=1000)
     limit: int | None = None
@@ -1625,8 +1628,16 @@ class EvalService:
         ]
         if job_id:
             cmd.extend(["--job-id", job_id])
-        if req.case_ids.strip():
-            cmd.extend(["--id", req.case_ids.strip()])
+        if isinstance(req.case_ids, list):
+            for cid in parse_case_ids_list(req.case_ids):
+                cmd.extend(["--id", cid])
+        elif str(req.case_ids or "").strip():
+            raw_ids = str(req.case_ids).strip()
+            if raw_ids.startswith("["):
+                for cid in parse_case_ids_list(raw_ids):
+                    cmd.extend(["--id", cid])
+            else:
+                cmd.extend(["--id", raw_ids])
         if req.turn is not None:
             cmd.extend(["--turn", str(req.turn)])
         if req.runs > 1:
@@ -1677,7 +1688,7 @@ class EvalService:
         clean_source_job_id = req.source_job_id.strip() if req.source_job_id and req.source_job_id.strip() else None
 
         def _prepare_and_create() -> tuple[
-            EnvName, dict[str, Any], dict[str, Any], str, list[str], list[str], dict[str, int], dict[str, Any]
+            EnvName, dict[str, Any], dict[str, Any], str, list[str], str, list[str], dict[str, int], dict[str, Any]
         ]:
             target_env, suite, runner_cfg, domain_rubric, cmd, git_sha = self._prepare_run(
                 proj, req, job_id=job_id
@@ -1685,8 +1696,15 @@ class EvalService:
             _, _, _, questions_data, _ = self._db.load_runner_inputs(
                 suite["id"], source_job_id=clean_source_job_id
             )
-            if req.case_ids and req.case_ids.strip():
-                allowed_ids = parse_case_ids_filter(req.case_ids)
+            has_raw_filter = (
+                any(str(x or "").strip() for x in req.case_ids)
+                if isinstance(req.case_ids, list)
+                else bool(str(req.case_ids or "").strip())
+            )
+            known_ids = [str(q.get("id")) for q in questions_data if q.get("id")]
+            requested_ids = resolve_case_ids_filter(req.case_ids, known_case_ids=known_ids)
+            if has_raw_filter:
+                allowed_ids = set(requested_ids)
                 questions_data = [
                     q for q in questions_data if str(q.get("id")) in allowed_ids
                 ]
@@ -1699,6 +1717,9 @@ class EvalService:
                 questions_data = questions_data[: req.limit]
             target_case_ids = [str(q.get("id")) for q in questions_data if q.get("id")]
             case_order = {cid: idx for idx, cid in enumerate(target_case_ids)}
+            canonical_filter_str = (
+                serialize_case_ids_filter(requested_ids) if has_raw_filter else ""
+            )
 
             endpoint = str(runner_cfg.get("endpoint") or "")
             run_meta = self._db.create_run(
@@ -1710,7 +1731,7 @@ class EvalService:
                 endpoint=endpoint,
                 command=cmd,
                 runs_requested=req.runs,
-                case_ids_filter=req.case_ids,
+                case_ids_filter=canonical_filter_str,
                 git_sha=git_sha,
                 triggered_by=clean_triggered_by,
                 config_snapshot=runner_cfg,
@@ -1722,6 +1743,7 @@ class EvalService:
                 runner_cfg,
                 domain_rubric,
                 cmd,
+                canonical_filter_str,
                 target_case_ids,
                 case_order,
                 run_meta,
@@ -1733,6 +1755,7 @@ class EvalService:
             runner_cfg,
             domain_rubric,
             cmd,
+            canonical_filter_str,
             target_case_ids,
             case_order,
             run_meta,
@@ -1755,7 +1778,7 @@ class EvalService:
             name=str(run_meta.get("name") or ""),
             run_number=int(run_meta.get("run_number") or 0),
             runs_requested=req.runs,
-            case_ids_filter=req.case_ids.strip(),
+            case_ids_filter=canonical_filter_str,
             triggered_by=clean_triggered_by,
             total_cases=len(target_case_ids),
             target_case_ids=target_case_ids,
@@ -2207,7 +2230,7 @@ class EvalService:
             )
             await eval_runner.run_eval_batch(
                 config=runner_cfg,
-                filter_id=req.case_ids.strip() or None,
+                filter_id=job.case_ids_filter or None,
                 limit=req.limit,
                 evaluate=not req.no_eval,
                 domain_rubric=domain_rubric,

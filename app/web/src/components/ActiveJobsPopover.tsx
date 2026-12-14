@@ -2,6 +2,7 @@
 
 import React, { useEffect, useRef, useState } from "react";
 import { ChevronDown, Eye, Square } from "lucide-react";
+import { formatCaseIdsFilterDisplay } from "@/lib/caseSelection";
 import { formatRelativeTime, formatRunDisplayName } from "@/lib/evalFormat";
 import type { EvalJobMeta } from "@/lib/types";
 
@@ -136,14 +137,17 @@ export const ActiveJobsPopover = React.memo(function ActiveJobsPopover({
                       {job.runs_requested > 1 && (
                         <span className="font-mono">{job.runs_requested}x</span>
                       )}
-                      {job.case_ids_filter && (
-                        <span
-                          title={job.case_ids_filter}
-                          className="max-w-[140px] truncate font-mono"
-                        >
-                          [{job.case_ids_filter}]
-                        </span>
-                      )}
+                      {job.case_ids_filter && (() => {
+                        const filterLabel = formatCaseIdsFilterDisplay(job.case_ids_filter);
+                        return filterLabel ? (
+                          <span
+                            title={filterLabel}
+                            className="max-w-[140px] truncate font-mono"
+                          >
+                            [{filterLabel}]
+                          </span>
+                        ) : null;
+                      })()}
                       {job.started_at && (
                         <span>{formatRelativeTime(job.started_at)}</span>
                       )}

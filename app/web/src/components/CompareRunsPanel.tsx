@@ -62,7 +62,7 @@ export interface CompareRunsPanelProps {
   hasConfig?: boolean;
   isEvalRunning?: boolean;
   onJumpToCaseSnapshot: (caseId: string, jobId: string) => void;
-  onRunCases?: (caseIdsCsv: string) => void;
+  onRunCases?: (caseIds: string[]) => void;
   onAskReference?: (token: string) => void;
 }
 
@@ -828,9 +828,7 @@ export function CompareRunsPanel({
                           disabled={isEvalRunning}
                           onClick={() =>
                             onRunCases(
-                              compareResult.regressions
-                                .map((r) => r.case_id)
-                                .join(",")
+                              compareResult.regressions.map((r) => r.case_id)
                             )
                           }
                           title={`Re-run all ${compareResult.regressions.length} tests that got worse`}
@@ -1053,7 +1051,7 @@ export function CompareRunsPanel({
                           <button
                             type="button"
                             disabled={isEvalRunning}
-                            onClick={() => onRunCases(activeCaseId)}
+                            onClick={() => onRunCases([activeCaseId])}
                             className="btn btn-sm btn-secondary text-[11px]"
                           >
                             <RotateCcw

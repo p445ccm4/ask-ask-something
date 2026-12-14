@@ -1,10 +1,14 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  dedupeCaseIds,
+  formatCaseIdsFilterDisplay,
   formatCaseIdsParam,
   getVisibleSelectionState,
   orderSelectedCaseIds,
+  parseCaseIdsFilter,
   pruneSelectionToKnownIds,
+  serializeCaseIdsFilter,
   toggleCaseSelection,
   toggleSelectAllVisible,
 } from "./caseSelection.ts";
@@ -75,4 +79,30 @@ test("formatCaseIdsParam trims, deduplicates, and joins case IDs", () => {
     formatCaseIdsParam([" HR-01 ", "HR-02", "HR-01", "", "HR-03"]),
     "HR-01,HR-02,HR-03"
   );
+});
+
+test("parseCaseIdsFilter and serializeCaseIdsFilter preserve commas and special characters", () => {
+  const commaId = "Show storyline, when prompting with document.";
+  const bracketId = "[Draft] Case, v2";
+
+  assert.deepEqual(dedupeCaseIds([` ${commaId} `, commaId, "", "PG-001"]), [
+    commaId,
+    "PG-001",
+  ]);
+  assert.deepEqual(parseCaseIdsFilter([commaId, "PG-001"]), [commaId, "PG-001"]);
+
+  const serializedSingle = serializeCaseIdsFilter([commaId]);
+  assert.equal(serializedSingle, JSON.stringify([commaId]));
+  assert.deepEqual(parseCaseIdsFilter(serializedSingle), [commaId]);
+  assert.equal(formatCaseIdsFilterDisplay(serializedSingle), commaId);
+
+  const serializedMulti = serializeCaseIdsFilter([commaId, bracketId]);
+  assert.deepEqual(parseCaseIdsFilter(serializedMulti), [commaId, bracketId]);
+  assert.equal(formatCaseIdsFilterDisplay(serializedMulti), `${commaId}, ${bracketId}`);
+
+  // Comma-free IDs stay plain text for backward compatibility
+  assert.equal(serializeCaseIdsFilter(["PG-001"]), "PG-001");
+  assert.equal(serializeCaseIdsFilter(["PG-001", "PG-002"]), "PG-001,PG-002");
+  assert.deepEqual(parseCaseIdsFilter("PG-001, PG-002"), ["PG-001", "PG-002"]);
+  assert.equal(formatCaseIdsFilterDisplay("PG-001,PG-002"), "PG-001, PG-002");
 });

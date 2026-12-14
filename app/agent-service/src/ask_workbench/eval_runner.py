@@ -13,7 +13,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import base64
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 import importlib.util
 import json
 import os
@@ -37,7 +37,9 @@ from .ask_workbench_db import (
     merge_env_endpoint_into_config,
     merge_expected_fields,
     normalize_attachments,
+    resolve_case_ids_filter,
     score_from_status,
+    serialize_case_ids_filter,
     slugify_id,
 )
 from .config import get_settings
@@ -3018,7 +3020,7 @@ async def run_eval_batch(
     output_path: Path | None = None,
     config: dict[str, Any],
     explicit_token: str | None = None,
-    filter_id: str | None = None,
+    filter_id: str | Sequence[str] | None = None,
     limit: int | None = None,
     evaluate: bool = True,
     domain_rubric: str = "",
@@ -3064,6 +3066,10 @@ async def run_eval_batch(
         # Only snapshot pre-run turns for explicit --turn N replay
         cached_turns_by_id = db_cached if (target_turn is not None and target_turn > 1) else {}
         if job_id:
+            known_ids = [str(q.get("id")) for q in questions_data if q.get("id")]
+            resolved_for_run = resolve_case_ids_filter(filter_id, known_case_ids=known_ids)
+            canonical_filter = serialize_case_ids_filter(resolved_for_run)
+
             def _ensure_run_row() -> bool:
                 try:
                     resolved_db.get_run(job_id)
@@ -3077,7 +3083,7 @@ async def run_eval_batch(
                         suite_id=suite_id,
                         endpoint=str(config.get("endpoint") or ""),
                         runs_requested=total_runs,
-                        case_ids_filter=str(filter_id or ""),
+                        case_ids_filter=canonical_filter,
                     )
                     return True
 
@@ -3090,8 +3096,14 @@ async def run_eval_batch(
             raise ValueError("Input JSON must be a list of question objects.")
         cached_turns_by_id = _load_cached_turns(target_turn, from_results, output_path)
 
-    if filter_id:
-        allowed_ids = {s.strip() for s in str(filter_id).split(",") if s.strip()}
+    has_raw_filter = (
+        any(str(x or "").strip() for x in filter_id)
+        if isinstance(filter_id, Sequence) and not isinstance(filter_id, str)
+        else bool(str(filter_id or "").strip())
+    )
+    if has_raw_filter:
+        known_ids = [str(q.get("id")) for q in questions_data if q.get("id")]
+        allowed_ids = set(resolve_case_ids_filter(filter_id, known_case_ids=known_ids))
         questions_data = [q for q in questions_data if str(q.get("id")) in allowed_ids]
 
     if limit is not None and limit > 0:
@@ -3835,7 +3847,12 @@ def main() -> None:
     )
     parser.add_argument("--adapter", type=Path, default=None, help="Optional Python adapter with build_request()/parse_response()")
     parser.add_argument("--rubric", type=Path, default=None, help="Optional markdown file with domain-specific judge rules")
-    parser.add_argument("--id", type=str, default=None, help="Comma-separated case IDs to run (e.g. Q1,E003)")
+    parser.add_argument(
+        "--id",
+        action="append",
+        default=None,
+        help="Case ID to run (repeatable, or comma-separated e.g. Q1,E003)",
+    )
     parser.add_argument("--turn", type=int, default=None, help="Run only up to turn N, replaying earlier turns from DB or --from-results")
     parser.add_argument("--from-results", type=Path, default=None, help="Prior results JSON for --turn replay")
     parser.add_argument("--source-job-id", type=str, default=None, help="Prior job_id in DB to replay earlier turns from")
@@ -3872,6 +3889,7 @@ def main() -> None:
         },
     )
     adapter = _load_adapter(args.adapter)
+    resolved_cli_id = args.id[0] if (args.id and len(args.id) == 1) else args.id
 
     asyncio.run(
         run_eval_batch(
@@ -3879,7 +3897,7 @@ def main() -> None:
             output_path=args.output,
             config=config,
             explicit_token=args.token,
-            filter_id=args.id,
+            filter_id=resolved_cli_id,
             limit=args.limit,
             evaluate=not args.no_eval,
             domain_rubric=domain_rubric,

@@ -109,15 +109,58 @@ export function orderSelectedCaseIds(
   return ordered;
 }
 
-export function formatCaseIdsParam(caseIds: readonly string[]): string {
+export function dedupeCaseIds(caseIds: readonly string[]): string[] {
   const seen = new Set<string>();
   const cleaned: string[] = [];
   for (const raw of caseIds) {
-    const id = raw.trim();
+    const id = String(raw || "").trim();
     if (id && !seen.has(id)) {
       seen.add(id);
       cleaned.push(id);
     }
   }
-  return cleaned.join(",");
+  return cleaned;
+}
+
+export function parseCaseIdsFilter(
+  raw: string | readonly string[] | null | undefined
+): string[] {
+  if (!raw) return [];
+  if (Array.isArray(raw)) {
+    return dedupeCaseIds(raw);
+  }
+  const text = String(raw).trim();
+  if (!text) return [];
+  if (text.startsWith("[")) {
+    try {
+      const parsed = JSON.parse(text);
+      if (Array.isArray(parsed)) {
+        return dedupeCaseIds(parsed.map((item) => String(item ?? "")));
+      }
+    } catch {
+      // Fall back to comma splitting below.
+    }
+  }
+  return dedupeCaseIds(text.split(","));
+}
+
+export function serializeCaseIdsFilter(
+  raw: string | readonly string[] | null | undefined
+): string {
+  const items = parseCaseIdsFilter(raw);
+  if (items.length === 0) return "";
+  if (items.some((cid) => cid.includes(",") || cid.startsWith("["))) {
+    return JSON.stringify(items);
+  }
+  return items.join(",");
+}
+
+export function formatCaseIdsFilterDisplay(
+  raw: string | readonly string[] | null | undefined
+): string {
+  return parseCaseIdsFilter(raw).join(", ");
+}
+
+export function formatCaseIdsParam(caseIds: readonly string[]): string {
+  return dedupeCaseIds(caseIds).join(",");
 }

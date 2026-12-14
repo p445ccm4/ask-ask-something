@@ -45,6 +45,10 @@ import {
   shouldPollLiveEvalJobOnEvent,
 } from "@/lib/evalToolSync";
 import {
+  parseCaseIdsFilter,
+  serializeCaseIdsFilter,
+} from "@/lib/caseSelection";
+import {
   deleteProjectById,
   saveProjectAndSyncSuites,
 } from "@/lib/projectConfigClient";
@@ -133,7 +137,12 @@ const askToolSummarizer: ToolSummarizer = (name, args) => {
     };
   }
   if (name === "run_eval_check") {
-    const caseIds = typeof args?.case_ids === "string" ? args.case_ids.trim() : "";
+    const rawCaseIds = args?.case_ids;
+    const caseIds = Array.isArray(rawCaseIds)
+      ? rawCaseIds.map((x) => String(x || "").trim()).filter(Boolean).join(", ")
+      : typeof rawCaseIds === "string"
+        ? parseCaseIdsFilter(rawCaseIds).join(", ") || rawCaseIds.trim()
+        : "";
     const runs = typeof args?.runs === "number" ? args.runs : undefined;
     const base = caseIds ? `Cases: ${caseIds}` : "Full Eval suite";
     const prefixed = envTag ? `${envTag}: ${base}` : base;
@@ -865,7 +874,7 @@ export function ProjectWorkbenchView({
   const handleStartEvalRun = async (req: {
     suite_id?: string;
     name?: string;
-    case_ids?: string;
+    case_ids?: string | string[];
     turn?: number;
     runs?: number;
     source_job_id?: string;
@@ -873,12 +882,13 @@ export function ProjectWorkbenchView({
   }) => {
     if (!activeProjectId || startingRun) return;
     const chosenSuiteId = req.suite_id || activeSuiteId;
-    const filterList = req.case_ids
-      ? req.case_ids
-          .split(",")
-          .map((s) => s.trim())
-          .filter(Boolean)
-      : [];
+    const filterList = parseCaseIdsFilter(req.case_ids);
+    const requestCaseIds = Array.isArray(req.case_ids)
+      ? filterList
+      : req.case_ids || "";
+    const serializedCaseIdsFilter = Array.isArray(req.case_ids)
+      ? serializeCaseIdsFilter(filterList)
+      : req.case_ids || "";
     const estimatedCases =
       filterList.length > 0 ? filterList.length : overview?.questions_count || 0;
 
@@ -893,7 +903,7 @@ export function ProjectWorkbenchView({
             env: activeEnv,
             suite_id: chosenSuiteId || undefined,
             name: req.name?.trim() || "",
-            case_ids: req.case_ids || "",
+            case_ids: requestCaseIds,
             turn: req.turn,
             runs: req.runs ?? 1,
             source_job_id: req.source_job_id || undefined,
@@ -937,7 +947,7 @@ export function ProjectWorkbenchView({
         runName: data.name || req.name?.trim() || "",
         runNumber: typeof data.run_number === "number" ? data.run_number : 0,
         runsRequested: req.runs ?? 1,
-        caseIdsFilter: req.case_ids || "",
+        caseIdsFilter: serializedCaseIdsFilter,
         triggeredBy: data.triggered_by || req.triggered_by || "",
         totalCases: estimatedCases,
       });
