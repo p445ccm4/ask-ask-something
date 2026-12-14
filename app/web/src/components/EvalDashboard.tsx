@@ -18,6 +18,8 @@ import {
   Check,
   CheckCircle2,
   ChevronDown,
+  ChevronLeft,
+  ChevronRight,
   ChevronUp,
   Clock,
   Download,
@@ -32,7 +34,6 @@ import {
   Layers,
   ListChecks,
   Loader2,
-  PanelLeftClose,
   Paperclip,
   Pencil,
   Pin,
@@ -68,6 +69,7 @@ import { LatestRunSummaryPane } from "@/components/LatestRunSummaryPane";
 import { LiveCaseStageStepper } from "@/components/LiveCaseStageStepper";
 import { LiveElapsedTimer } from "@/components/LiveElapsedTimer";
 import { LiveRunBanner } from "@/components/LiveRunBanner";
+import { RepeatedRunsTabBar } from "@/components/RepeatedRunsTabBar";
 import { RunResultsDetail } from "@/components/RunResultsDetail";
 import { SuiteSwitcher } from "@/components/SuiteSwitcher";
 import { TargetAgentComposer } from "@/components/TargetAgentComposer";
@@ -238,13 +240,13 @@ function getStatusDotClass(status?: string): string {
 function getBubbleToneClass(status?: string): string {
   const s = (status || "PENDING").toUpperCase();
   if (s === "PASS") {
-    return "border-bea-emerald/45 border-l-4 border-l-bea-emerald bg-bea-emerald/[0.04]";
+    return "border-bea-border border-l-4 border-l-bea-emerald bg-bea-card";
   }
   if (s === "PARTIAL") {
-    return "border-solar-orange/50 border-l-4 border-l-solar-orange bg-solar-orange/[0.05]";
+    return "border-bea-border border-l-4 border-l-solar-orange bg-bea-card";
   }
   if (s === "FAIL") {
-    return "border-solar-red/45 border-l-4 border-l-solar-red bg-solar-red/[0.04]";
+    return "border-bea-border border-l-4 border-l-solar-red bg-bea-card";
   }
   return "border-bea-border bg-bea-card";
 }
@@ -257,6 +259,20 @@ function getReviewBannerStripeClass(status?: string): string {
   return "border-l-bea-border-strong";
 }
 
+function getCaseHeroBannerClass(status?: string): string {
+  const s = (status || "PENDING").toUpperCase();
+  if (s === "PASS") {
+    return "border-l-[5px] border-l-bea-emerald border-b-2 border-b-bea-emerald/40 bg-gradient-to-r from-bea-emerald/[0.08] via-bea-card to-bea-card";
+  }
+  if (s === "PARTIAL") {
+    return "border-l-[5px] border-l-solar-orange border-b-2 border-b-solar-orange/45 bg-gradient-to-r from-solar-orange/[0.09] via-bea-card to-bea-card";
+  }
+  if (s === "FAIL") {
+    return "border-l-[5px] border-l-solar-red border-b-2 border-b-solar-red/40 bg-gradient-to-r from-solar-red/[0.08] via-bea-card to-bea-card";
+  }
+  return "border-l-[5px] border-l-bea-border-strong border-b border-bea-border bg-bea-card";
+}
+
 function getSidebarCardToneClass(
   status: string | undefined,
   isSelected: boolean,
@@ -267,27 +283,22 @@ function getSidebarCardToneClass(
   const borderKind = isDraft ? "border-dashed" : "";
   if (isLive) {
     return isSelected
-      ? `border-solar-orange ${borderKind} border-l-4 bg-bea-card shadow-xs ring-1 ring-solar-orange/20`
+      ? `border-solar-orange ${borderKind} border-l-4 bg-solar-orange/[0.08] shadow-xs ring-1 ring-solar-orange/25`
       : `border-solar-orange/60 ${borderKind} bg-bea-card hover:border-solar-orange`;
   }
+  if (!isSelected) {
+    return `border-bea-border ${borderKind} bg-bea-card hover:border-bea-border-strong`;
+  }
   if (s === "PASS") {
-    return isSelected
-      ? `border-bea-emerald ${borderKind} border-l-4 bg-bea-card shadow-xs ring-1 ring-bea-emerald/20`
-      : `border-bea-emerald/45 ${borderKind} bg-bea-card hover:border-bea-emerald/80`;
+    return `border-bea-emerald ${borderKind} border-l-4 bg-bea-emerald/[0.06] shadow-xs ring-1 ring-bea-emerald/25`;
   }
   if (s === "PARTIAL") {
-    return isSelected
-      ? `border-solar-orange ${borderKind} border-l-4 bg-bea-card shadow-xs ring-1 ring-solar-orange/20`
-      : `border-solar-orange/50 ${borderKind} bg-bea-card hover:border-solar-orange`;
+    return `border-solar-orange ${borderKind} border-l-4 bg-solar-orange/[0.07] shadow-xs ring-1 ring-solar-orange/25`;
   }
   if (s === "FAIL") {
-    return isSelected
-      ? `border-solar-red ${borderKind} border-l-4 bg-bea-card shadow-xs ring-1 ring-solar-red/20`
-      : `border-solar-red/45 ${borderKind} bg-bea-card hover:border-solar-red/80`;
+    return `border-solar-red ${borderKind} border-l-4 bg-solar-red/[0.06] shadow-xs ring-1 ring-solar-red/25`;
   }
-  return isSelected
-    ? `border-bea-border-strong ${borderKind} border-l-4 bg-bea-card shadow-xs ring-1 ring-bea-border-strong/25`
-    : `border-bea-border ${borderKind} bg-bea-card hover:border-bea-border-strong`;
+  return `border-bea-border-strong ${borderKind} border-l-4 bg-bea-card shadow-xs ring-1 ring-bea-border-strong/25`;
 }
 
 function renderStatusSemanticIcon(status?: string, sizeClass = "size-3.5") {
@@ -344,7 +355,7 @@ function isImageEvalAttachment(att: EvalAttachment): boolean {
 function renderUserAttachmentsFooter(atts?: EvalAttachment[]) {
   if (!atts || atts.length === 0) return null;
   return (
-    <div className="mt-2.5 flex flex-wrap gap-2 border-t border-white/25 pt-2">
+    <div className="mt-2.5 flex flex-wrap gap-2 border-t border-bea-border pt-2">
       {atts.map((att, ai) => {
         const attUrl = resolveArtifactWebUrl(
           att.url ||
@@ -354,7 +365,7 @@ function renderUserAttachmentsFooter(atts?: EvalAttachment[]) {
         return (
           <div
             key={`${att.fixture_id || att.name}-${ai}`}
-            className="flex items-center gap-2 rounded border border-white/25 bg-black/15 px-2 py-1 text-xs text-white"
+            className="flex items-center gap-2 rounded border border-bea-border bg-bea-card px-2 py-1 text-xs text-bea-text-strong"
           >
             {isImg && attUrl ? (
               <a
@@ -371,7 +382,10 @@ function renderUserAttachmentsFooter(atts?: EvalAttachment[]) {
                 />
               </a>
             ) : (
-              <Paperclip className="size-3.5 shrink-0" aria-hidden="true" />
+              <Paperclip
+                className="size-3.5 shrink-0 text-bea-text-secondary"
+                aria-hidden="true"
+              />
             )}
             {attUrl ? (
               <a
@@ -379,7 +393,7 @@ function renderUserAttachmentsFooter(atts?: EvalAttachment[]) {
                 target="_blank"
                 rel="noopener noreferrer"
                 title={att.gcs_uri || att.name}
-                className="max-w-[220px] truncate font-mono text-xs underline decoration-white/75 underline-offset-2 hover:decoration-white"
+                className="max-w-[220px] truncate font-mono text-xs underline decoration-bea-text-secondary/60 underline-offset-2 hover:decoration-bea-text-strong"
               >
                 {att.name}
               </a>
@@ -595,9 +609,6 @@ export function EvalDashboard({
   const [selectedIterRun, setSelectedIterRun] = useState<number | null>(
     urlRunIndex
   );
-  const [iterStatusFilter, setIterStatusFilter] = useState<
-    "ALL" | "PASS" | "PARTIAL" | "FAIL"
-  >("ALL");
   const [detailLoading, setDetailLoading] = useState(false);
   const [detailError, setDetailError] = useState<string | null>(null);
   const pendingJumpCaseIdRef = useRef<string | null>(null);
@@ -958,7 +969,6 @@ export function EvalDashboard({
       setSidebarCollapsed(false);
       setSuiteRunCount(1);
       setCaseRunCount(1);
-      setIterStatusFilter("ALL");
       setJudgeSummaryExpanded(false);
       setHydratedStorageKey("");
       return;
@@ -975,7 +985,6 @@ export function EvalDashboard({
     setSidebarCollapsed(saved.sidebarCollapsed);
     setSuiteRunCount(saved.suiteRunCount);
     setCaseRunCount(saved.caseRunCount);
-    setIterStatusFilter(saved.iterStatusFilter);
     setJudgeSummaryExpanded(saved.judgeSummaryExpanded);
     setHydratedStorageKey(storageKey);
   }, [storageKey]);
@@ -992,7 +1001,7 @@ export function EvalDashboard({
       sidebarCollapsed,
       suiteRunCount,
       caseRunCount,
-      iterStatusFilter,
+      iterStatusFilter: "ALL",
       judgeSummaryExpanded,
     });
   }, [
@@ -1006,7 +1015,6 @@ export function EvalDashboard({
     sidebarCollapsed,
     suiteRunCount,
     caseRunCount,
-    iterStatusFilter,
     judgeSummaryExpanded,
   ]);
 
@@ -1047,7 +1055,6 @@ export function EvalDashboard({
     ) {
       prevNavRef.current = { selectedCaseId, selectedJobId };
       setJudgeSummaryExpanded(false);
-      setIterStatusFilter("ALL");
     }
   }, [selectedCaseId, selectedJobId, resolvedSuiteId]);
 
@@ -1824,7 +1831,7 @@ export function EvalDashboard({
       return (
         <div
           onClick={(e) => e.stopPropagation()}
-          className="mt-1 space-y-1.5 rounded-lg border border-white/35 bg-bea-card p-2 text-bea-text-strong shadow-xs"
+          className="mt-1 space-y-1.5 rounded-lg border border-bea-border bg-bea-card p-2 text-bea-text-strong shadow-xs"
         >
           <textarea
             rows={3}
@@ -1914,21 +1921,23 @@ export function EvalDashboard({
             onStartEdit();
           }
         }}
-        className="group/prompt -mx-1.5 -my-1 cursor-pointer rounded-md border border-transparent px-1.5 py-1 text-left transition-colors hover:border-white/35 hover:bg-white/10 focus-visible:border-white/60 focus-visible:outline-none"
+        className="group/prompt -mx-1.5 -my-1 cursor-pointer rounded-md border border-transparent px-1.5 py-1 text-left transition-colors hover:border-bea-border hover:bg-bea-card focus-visible:border-solar-red/60 focus-visible:outline-none"
       >
         <div className="flex items-start justify-between gap-2">
           <div className="min-w-0 flex-1 whitespace-pre-wrap break-words">
             {text ? (
               <LinkifiedText
                 text={text}
-                linkClassName="underline decoration-white/80 underline-offset-2 hover:decoration-white break-all"
+                linkClassName="underline decoration-bea-text-secondary/60 underline-offset-2 hover:text-bea-text-strong break-all"
               />
             ) : (
-              <span className="italic text-white/75">Empty prompt</span>
+              <span className="italic text-bea-text-secondary">
+                Empty prompt
+              </span>
             )}
           </div>
           <Pencil
-            className="mt-0.5 size-3 shrink-0 text-white/85 opacity-0 transition-opacity group-hover/prompt:opacity-100 group-focus-visible/prompt:opacity-100"
+            className="mt-0.5 size-3 shrink-0 text-bea-text-secondary opacity-0 transition-opacity group-hover/prompt:opacity-100 group-focus-visible/prompt:opacity-100"
             aria-hidden="true"
           />
         </div>
@@ -1998,7 +2007,7 @@ export function EvalDashboard({
             className={`size-3.5 shrink-0 ${botToneClass}`}
             aria-hidden="true"
           />
-          <span className="font-semibold text-bea-text-strong">Assistant</span>
+          <span className="font-bold text-bea-text-strong">Agent Result</span>
           {isTurnStreaming ? (
             <span className="inline-flex items-center gap-1 text-[11px] font-medium text-solar-orange">
               <Loader2
@@ -2029,7 +2038,7 @@ export function EvalDashboard({
       const { turn, turnNumber } = meta;
       if (msg.role === "user") {
         return (
-          <span className="font-mono text-[11px] font-medium text-white/85 tabular-nums">
+          <span className="font-mono text-[11px] font-medium text-bea-text-secondary tabular-nums">
             Turn {turnNumber}
           </span>
         );
@@ -3217,7 +3226,7 @@ export function EvalDashboard({
             className={`size-3.5 shrink-0 ${botToneClass}`}
             aria-hidden="true"
           />
-          <span className="font-semibold text-bea-text-strong">Assistant</span>
+          <span className="font-bold text-bea-text-strong">Agent Result</span>
         </>
       );
     },
@@ -3231,7 +3240,7 @@ export function EvalDashboard({
       const { turn, turnNumber } = meta;
       if (msg.role === "user") {
         return (
-          <span className="font-mono text-[11px] font-medium text-white/85 tabular-nums">
+          <span className="font-mono text-[11px] font-medium text-bea-text-secondary tabular-nums">
             Turn {turnNumber}
           </span>
         );
@@ -3383,6 +3392,20 @@ export function EvalDashboard({
       renderInlinePromptEditor,
       replayDraftFromTurn,
     ]
+  );
+
+  const isEditingDraftPrompt = useCallback(
+    (_msg: ChatMessage, idx: number) => {
+      if (!activeDraft || activeDraft.streaming || activeDraft.judging) {
+        return false;
+      }
+      const meta = activeDraftTranscript.metaByMsgIndex[idx];
+      if (!meta) return false;
+      return (
+        editingPromptKey === `draft:${activeDraft.draftId}:${meta.turnNumber}`
+      );
+    },
+    [activeDraft, activeDraftTranscript, editingPromptKey]
   );
 
   const renderDraftFooter = useCallback(
@@ -3654,28 +3677,22 @@ export function EvalDashboard({
       )}
 
       {/* WORKSPACE HERO & COMMAND BAR */}
-      <div className="shrink-0 border-b border-bea-border bg-bea-surface-subtle px-5 py-2">
+      <div
+        className={`min-h-[88px] shrink-0 px-5 py-4 transition-colors ${
+          activeDraft
+            ? getCaseHeroBannerClass(activeDraft.review?.status)
+            : isCaseHeroActive
+            ? getCaseHeroBannerClass(caseStatus)
+            : "border-b border-bea-border bg-bea-card"
+        }`}
+      >
         <div className="flex flex-wrap items-center justify-between gap-4 lg:flex-nowrap">
           {activeDraft ? (
             <>
-              {/* Morphed Draft Hero Left: <- Suite + Draft Score + Draft ID + Unsaved + From Source + Inline Tags */}
-              <div className="flex min-w-0 flex-1 flex-wrap items-center gap-3 sm:flex-nowrap">
-                <button
-                  type="button"
-                  onClick={() => {
-                    closeAllMenus();
-                    selectCase("", null);
-                  }}
-                  title="Return to Suite Triage Overview"
-                  aria-label="Back to Suite Overview"
-                  className="btn btn-sm btn-secondary shrink-0"
-                >
-                  <ArrowLeft className="size-3.5 shrink-0" aria-hidden="true" />
-                  <span>Suite</span>
-                </button>
-
+              {/* Morphed Draft Hero Left: Draft Score + Draft ID/Metadata + <- Suite */}
+              <div className="flex min-w-0 flex-1 flex-wrap items-center gap-3.5 sm:flex-nowrap">
                 {/* Draft Score Hero */}
-                <div className="shrink-0">
+                <div className="shrink-0 sm:w-[136px]">
                   <div className="flex items-center gap-1.5 text-[10px] font-semibold tracking-wide text-bea-text-secondary uppercase">
                     {activeDraft.streaming ? (
                       <Loader2
@@ -3687,9 +3704,9 @@ export function EvalDashboard({
                     )}
                     <span>Draft Score</span>
                   </div>
-                  <div className="mt-0.5 flex items-baseline gap-1.5">
+                  <div className="mt-1 flex items-baseline gap-1.5">
                     <span
-                      className={`text-xl leading-none font-extrabold tabular-nums ${getCaseScoreToneClass(
+                      className={`text-[26px] leading-none font-extrabold tabular-nums ${getCaseScoreToneClass(
                         activeDraft.review?.score,
                         activeDraft.review?.status
                       )}`}
@@ -3705,7 +3722,7 @@ export function EvalDashboard({
                     )}
                   </div>
                   {typeof activeDraft.review?.score === "number" && (
-                    <div className="mt-1 h-1 w-24 overflow-hidden rounded bg-bea-border">
+                    <div className="mt-1.5 h-1.5 w-28 overflow-hidden rounded bg-bea-border">
                       <div
                         className={`h-full rounded transition-all ${
                           activeDraft.review.status === "PASS"
@@ -3725,12 +3742,12 @@ export function EvalDashboard({
                   )}
                 </div>
 
-                <div className="hidden h-8 w-px shrink-0 bg-bea-border sm:block" />
+                <div className="hidden h-10 w-px shrink-0 bg-bea-border sm:block" />
 
                 {/* Draft ID, Unsaved Text, Source Case Badge & Env/Turn Metadata */}
-                <div className="min-w-0 flex-1 space-y-0.5">
+                <div className="min-w-0 flex-1 space-y-1">
                   <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-                    <span className="inline-flex items-center font-mono text-sm leading-none font-bold text-bea-text-strong">
+                    <span className="inline-flex items-center font-mono text-[17px] leading-none font-bold text-bea-text-strong">
                       {activeDraft.draftId}
                     </span>
                     <span className="inline-flex items-center text-[11px] leading-none font-medium text-bea-text-secondary">
@@ -3743,7 +3760,7 @@ export function EvalDashboard({
                     )}
                   </div>
 
-                  <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-bea-text-secondary">
+                  <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-bea-text-secondary">
                     {activeSuite?.name && (
                       <span
                         title={activeSuite.name}
@@ -3761,10 +3778,24 @@ export function EvalDashboard({
                     </span>
                   </div>
                 </div>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    closeAllMenus();
+                    selectCase("", null);
+                  }}
+                  title="Return to Test Set Overview"
+                  aria-label="Back to Test Set Overview"
+                  className="btn btn-sm btn-secondary shrink-0"
+                >
+                  <ArrowLeft className="size-3.5 shrink-0" aria-hidden="true" />
+                  <span>Test Set</span>
+                </button>
               </div>
 
               {/* Morphed Draft Hero Right: Dynamic Continuous White-on-Solar Split CTA (AI Review / Save) + Discard */}
-              <div className="flex shrink-0 flex-wrap items-center gap-1.5 lg:flex-nowrap">
+              <div className="flex shrink-0 flex-wrap items-center gap-2 lg:flex-nowrap">
                 {(() => {
                   const isDraftReviewed = Boolean(activeDraft.review);
                   const isPrimaryDisabled = isDraftReviewed
@@ -3801,7 +3832,7 @@ export function EvalDashboard({
                                 : "Evaluate draft turns using AI Review"
                             }
                             aria-label="AI Review"
-                            className={`inline-flex min-h-[var(--control-height-sm)] items-center justify-center gap-1.5 bg-transparent px-2.5 text-xs font-semibold leading-none whitespace-nowrap text-white transition hover:bg-black/10 active:translate-y-px disabled:cursor-not-allowed ${
+                            className={`inline-flex min-h-[var(--control-height)] items-center justify-center gap-2 bg-transparent px-3.5 text-sm font-semibold leading-none whitespace-nowrap text-white transition hover:bg-black/10 active:translate-y-px disabled:cursor-not-allowed ${
                               isPrimaryDisabled && !isDropdownDisabled
                                 ? "opacity-55"
                                 : ""
@@ -3809,12 +3840,12 @@ export function EvalDashboard({
                           >
                             {activeDraft.judging ? (
                               <Loader2
-                                className="size-3.5 shrink-0 animate-spin"
+                                className="size-4 shrink-0 animate-spin"
                                 aria-hidden="true"
                               />
                             ) : (
                               <Scale
-                                className="size-3.5 shrink-0"
+                                className="size-4 shrink-0"
                                 aria-hidden="true"
                               />
                             )}
@@ -3833,14 +3864,14 @@ export function EvalDashboard({
                             }
                             title={`Save ${activeDraft.draftId} and create a Latest Result record`}
                             aria-label={`Save ${activeDraft.draftId}`}
-                            className={`inline-flex min-h-[var(--control-height-sm)] items-center justify-center gap-1.5 bg-transparent px-2.5 text-xs font-semibold leading-none whitespace-nowrap text-white transition hover:bg-black/10 active:translate-y-px disabled:cursor-not-allowed ${
+                            className={`inline-flex min-h-[var(--control-height)] items-center justify-center gap-2 bg-transparent px-3.5 text-sm font-semibold leading-none whitespace-nowrap text-white transition hover:bg-black/10 active:translate-y-px disabled:cursor-not-allowed ${
                               isPrimaryDisabled && !isDropdownDisabled
                                 ? "opacity-55"
                                 : ""
                             }`}
                           >
                             <Save
-                              className="size-3.5 shrink-0"
+                              className="size-4 shrink-0"
                               aria-hidden="true"
                             />
                             <span>Save</span>
@@ -3858,10 +3889,10 @@ export function EvalDashboard({
                             closeAllMenus();
                             setDraftActionMenuOpen(next);
                           }}
-                          className="inline-flex min-h-[var(--control-height-sm)] items-center justify-center border-l border-white/25 bg-transparent px-1.5 text-white transition hover:bg-black/10 active:translate-y-px disabled:cursor-not-allowed"
+                          className="inline-flex min-h-[var(--control-height)] items-center justify-center border-l border-white/25 bg-transparent px-2 text-white transition hover:bg-black/10 active:translate-y-px disabled:cursor-not-allowed"
                         >
                           <ChevronDown
-                            className={`size-3.5 shrink-0 transition-transform ${
+                            className={`size-4 shrink-0 transition-transform ${
                               draftActionMenuOpen ? "rotate-180" : ""
                             }`}
                             aria-hidden="true"
@@ -3930,9 +3961,9 @@ export function EvalDashboard({
                   onClick={() => handleDiscardDraftCase(activeDraft.draftId)}
                   title={`Discard ${activeDraft.draftId}`}
                   aria-label={`Discard ${activeDraft.draftId}`}
-                  className="btn btn-sm btn-secondary text-solar-red hover:border-solar-red/50"
+                  className="btn btn-secondary text-solar-red hover:border-solar-red/50"
                 >
-                  <Trash2 className="size-3.5 shrink-0" aria-hidden="true" />
+                  <Trash2 className="size-4 shrink-0" aria-hidden="true" />
                   <span>Discard</span>
                 </button>
               </div>
@@ -3942,7 +3973,7 @@ export function EvalDashboard({
               {/* Left: Suite Mean/Overall Score + Combined Stats & Metadata Column */}
               <div className="flex min-w-0 flex-1 flex-wrap items-center gap-3.5 sm:flex-nowrap">
                 {/* Overall Score Hero */}
-                <div className="shrink-0">
+                <div className="shrink-0 sm:w-[136px]">
                   <div className="flex items-center gap-1.5 text-[10px] font-semibold tracking-wide text-bea-text-secondary uppercase">
                     <span>
                       {isMultiRunSummary
@@ -3950,9 +3981,9 @@ export function EvalDashboard({
                         : "Overall Score"}
                     </span>
                   </div>
-                  <div className="mt-0.5 flex items-baseline gap-2">
+                  <div className="mt-1 flex items-baseline gap-2">
                     <span
-                      className={`text-xl leading-none font-extrabold tabular-nums ${getScoreToneClass(
+                      className={`text-[26px] leading-none font-extrabold tabular-nums ${getScoreToneClass(
                         scorePct,
                         evaluatedCases
                       )}`}
@@ -3976,7 +4007,7 @@ export function EvalDashboard({
                     )}
                   </div>
                   {evaluatedCases > 0 && (
-                    <div className="mt-1 h-1 w-28 overflow-hidden rounded bg-bea-border">
+                    <div className="mt-1.5 h-1.5 w-28 overflow-hidden rounded bg-bea-border">
                       <div
                         className={`h-full rounded transition-all ${
                           scorePct >= 80
@@ -3993,10 +4024,10 @@ export function EvalDashboard({
                   )}
                 </div>
 
-                <div className="hidden h-8 w-px shrink-0 bg-bea-border sm:block" />
+                <div className="hidden h-10 w-px shrink-0 bg-bea-border sm:block" />
 
                 {/* Combined Stats (PASS/PARTIAL/FAIL) & Test Set/Endpoint Metadata Column */}
-                <div className="min-w-0 flex-1 space-y-0.5">
+                <div className="min-w-0 flex-1 space-y-1">
                   {/* Direct Color-Coded PASS / PARTIAL / FAIL Counters */}
                   <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5">
                     <span
@@ -4032,18 +4063,19 @@ export function EvalDashboard({
                     </span>
                   </div>
 
-                  {/* Test Set Switcher & Timing (single compact line) */}
-                  <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-bea-text-secondary">
-                    <SuiteSwitcher
-                      suites={overview?.suites || []}
-                      activeSuite={activeSuite ?? null}
-                      activeSuiteId={resolvedSuiteId}
-                      disabled={isEvalRunning}
-                      onSelectSuite={onSelectSuite}
-                      onOpenCreateSuite={onOpenCreateSuite}
-                      onOpenImportXlsx={onOpenImportXlsx}
-                      onOpenEditSuite={onOpenEditSuite}
-                    />
+                  {/* Test Set Name & Timing (SuiteSwitcher lives in Sidebar header) */}
+                  <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-bea-text-secondary">
+                    {activeSuite?.name && (
+                      <span
+                        title={activeSuite.name}
+                        className="max-w-[240px] truncate font-semibold text-bea-text-primary"
+                      >
+                        {activeSuite.name}
+                      </span>
+                    )}
+                    <span className="font-mono uppercase">
+                      {activeSuite?.name ? `· ${activeEnv}` : activeEnv}
+                    </span>
                     <span className="shrink-0">
                       ·{" "}
                       {isViewingLiveRun
@@ -4066,12 +4098,13 @@ export function EvalDashboard({
               </div>
 
               {/* Right: Test Set Toolbar (Active Jobs + History + Export/Import + Run/Rerun Tests + Ask) */}
-              <div className="flex shrink-0 flex-wrap items-center gap-1.5 lg:flex-nowrap">
+              <div className="flex shrink-0 flex-wrap items-center gap-2 lg:flex-nowrap">
                 <ActiveJobsPopover
                   activeJobs={suiteActiveJobs}
                   selectedJobId={selectedJobId}
                   onWatchJob={(jid) => onSelectJobId?.(jid)}
                   onCancelJob={(jid) => onCancelRun?.(jid)}
+                  buttonSize="md"
                 />
 
                 <button
@@ -4080,10 +4113,10 @@ export function EvalDashboard({
                   onClick={() => openRunHistoryModal("logs")}
                   title="View Run History, Results & Compare Runs"
                   aria-label="Run History"
-                  className="btn btn-sm btn-icon btn-secondary"
+                  className="btn btn-icon btn-secondary"
                 >
                   <History
-                    className="size-3.5 shrink-0 text-bea-text-secondary"
+                    className="size-4 shrink-0 text-bea-text-secondary"
                     aria-hidden="true"
                   />
                 </button>
@@ -4102,18 +4135,18 @@ export function EvalDashboard({
                     }}
                     title="Export or import Excel / CSV"
                     aria-label="Export or import"
-                    className={`btn btn-sm gap-1 px-2 ${
+                    className={`btn gap-1.5 px-2.5 ${
                       exportMenuOpen ? "btn-primary" : "btn-secondary"
                     }`}
                   >
                     <Download
-                      className={`size-3.5 shrink-0 ${
+                      className={`size-4 shrink-0 ${
                         exportMenuOpen ? "" : "text-bea-text-secondary"
                       }`}
                       aria-hidden="true"
                     />
                     <ChevronDown
-                      className={`size-3 shrink-0 transition-transform ${
+                      className={`size-3.5 shrink-0 transition-transform ${
                         exportMenuOpen
                           ? "rotate-180"
                           : "text-bea-text-secondary"
@@ -4211,14 +4244,14 @@ export function EvalDashboard({
                             : "Run Tests (1x, 5x, 10x, or custom N)"
                     }
                     aria-label={evaluatedCases > 0 ? "Rerun Tests" : "Run Tests"}
-                    className="btn btn-sm btn-primary"
+                    className="btn btn-primary"
                   >
                     {isStartingRun ? (
-                      <Loader2 className="size-3.5 shrink-0 animate-spin" aria-hidden="true" />
+                      <Loader2 className="size-4 shrink-0 animate-spin" aria-hidden="true" />
                     ) : evaluatedCases > 0 ? (
-                      <RotateCcw className="size-3.5 shrink-0" aria-hidden="true" />
+                      <RotateCcw className="size-4 shrink-0" aria-hidden="true" />
                     ) : (
-                      <Play className="size-3.5 shrink-0" aria-hidden="true" />
+                      <Play className="size-4 shrink-0" aria-hidden="true" />
                     )}
                     <span>{evaluatedCases > 0 ? "Rerun" : "Run"}</span>
                     {(suiteActiveJobs.length > 0 || isEvalRunning) && !isStartingRun && (
@@ -4405,10 +4438,10 @@ export function EvalDashboard({
                       : "Open AI Assistant chat"
                   }
                   aria-label={`Ask AI Assistant about test set ${activeSuite?.name || resolvedSuiteId}`}
-                  className="btn btn-sm btn-secondary"
+                  className="btn btn-secondary"
                 >
                   <Sparkles
-                    className="size-3.5 shrink-0 text-solar-red"
+                    className="size-4 shrink-0 text-solar-red"
                     aria-hidden="true"
                   />
                   <span>Ask</span>
@@ -4417,24 +4450,10 @@ export function EvalDashboard({
             </>
           ) : (
             <>
-              {/* Morphed Case Hero Left: <- Test Set + Case Score + Case ID & Read-Only Metadata */}
-              <div className="flex min-w-0 flex-1 flex-wrap items-center gap-3 sm:flex-nowrap">
-                <button
-                  type="button"
-                  onClick={() => {
-                    closeAllMenus();
-                    selectCase("", null);
-                  }}
-                  title="Return to Test Set Overview"
-                  aria-label="Back to Test Set Overview"
-                  className="btn btn-sm btn-secondary shrink-0"
-                >
-                  <ArrowLeft className="size-3.5 shrink-0" aria-hidden="true" />
-                  <span>Test Set</span>
-                </button>
-
+              {/* Morphed Case Hero Left: Case Score + Case ID & Read-Only Metadata + <- Test Set */}
+              <div className="flex min-w-0 flex-1 flex-wrap items-center gap-3.5 sm:flex-nowrap">
                 {/* Case Score Hero */}
-                <div className="shrink-0">
+                <div className="shrink-0 sm:w-[136px]">
                   <div className="flex items-center gap-1.5 text-[10px] font-semibold tracking-wide text-bea-text-secondary uppercase">
                     {renderStatusSemanticIcon(caseStatus, "size-3.5")}
                     <span>
@@ -4443,9 +4462,9 @@ export function EvalDashboard({
                         : "Case Score"}
                     </span>
                   </div>
-                  <div className="mt-0.5 flex items-baseline gap-1.5">
+                  <div className="mt-1 flex items-baseline gap-1.5">
                     <span
-                      className={`text-xl leading-none font-extrabold tabular-nums ${getCaseScoreToneClass(
+                      className={`text-[26px] leading-none font-extrabold tabular-nums ${getCaseScoreToneClass(
                         caseScoreRaw,
                         caseStatus
                       )}`}
@@ -4459,7 +4478,7 @@ export function EvalDashboard({
                     )}
                   </div>
                   {caseScorePct !== null && (
-                    <div className="mt-1 h-1 w-24 overflow-hidden rounded bg-bea-border">
+                    <div className="mt-1.5 h-1.5 w-28 overflow-hidden rounded bg-bea-border">
                       <div
                         className={`h-full rounded transition-all ${
                           caseStatus === "PASS"
@@ -4478,16 +4497,16 @@ export function EvalDashboard({
                   )}
                 </div>
 
-                <div className="hidden h-8 w-px shrink-0 bg-bea-border sm:block" />
+                <div className="hidden h-10 w-px shrink-0 bg-bea-border sm:block" />
 
                 {/* Case ID, Read-Only Tags, Multi-run Info & Test Set/Env Metadata */}
-                <div className="min-w-0 flex-1 space-y-0.5">
+                <div className="min-w-0 flex-1 space-y-1">
                   <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-                    <span className="font-mono text-sm font-bold text-bea-text-strong">
+                    <span className="font-mono text-[17px] leading-none font-bold text-bea-text-strong">
                       {selectedCaseId}
                     </span>
                     {caseRunsCount > 1 && (
-                      <span className="font-mono text-[11px] font-semibold text-bea-text-secondary tabular-nums">
+                      <span className="font-mono text-xs font-semibold text-bea-text-secondary tabular-nums">
                         {caseRunPassCount}/{caseRunsCount} pass
                       </span>
                     )}
@@ -4519,7 +4538,7 @@ export function EvalDashboard({
                     )}
                   </div>
 
-                  <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-bea-text-secondary">
+                  <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-bea-text-secondary">
                     {activeSuite?.name && (
                       <span
                         title={activeSuite.name}
@@ -4573,11 +4592,24 @@ export function EvalDashboard({
                       })()}
                   </div>
                 </div>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    closeAllMenus();
+                    selectCase("", null);
+                  }}
+                  title="Return to Test Set Overview"
+                  aria-label="Back to Test Set Overview"
+                  className="btn btn-sm btn-secondary shrink-0"
+                >
+                  <ArrowLeft className="size-3.5 shrink-0" aria-hidden="true" />
+                  <span>Test Set</span>
+                </button>
               </div>
 
               {/* Morphed Case Hero Right: History + Copy to Playground (Edit) + Export + Rerun + Ask */}
-              <div className="flex shrink-0 flex-wrap items-center gap-1.5 lg:flex-nowrap">
-
+              <div className="flex shrink-0 flex-wrap items-center gap-2 lg:flex-nowrap">
                 <button
                   type="button"
                   disabled={!displayCaseDetail}
@@ -4587,10 +4619,10 @@ export function EvalDashboard({
                   }}
                   title={`Run History for ${selectedCaseId}`}
                   aria-label="Case Run History"
-                  className="btn btn-sm btn-icon btn-secondary"
+                  className="btn btn-icon btn-secondary"
                 >
                   <History
-                    className="size-3.5 shrink-0 text-bea-text-secondary"
+                    className="size-4 shrink-0 text-bea-text-secondary"
                     aria-hidden="true"
                   />
                 </button>
@@ -4601,10 +4633,10 @@ export function EvalDashboard({
                   onClick={handleOpenCaseInPlayground}
                   title={`Copy ${selectedCaseId} to Playground to edit`}
                   aria-label={`Copy ${selectedCaseId} to Playground to edit`}
-                  className="btn btn-sm btn-icon btn-secondary"
+                  className="btn btn-icon btn-secondary"
                 >
                   <Pencil
-                    className="size-3.5 shrink-0 text-bea-text-secondary"
+                    className="size-4 shrink-0 text-bea-text-secondary"
                     aria-hidden="true"
                   />
                 </button>
@@ -4623,18 +4655,18 @@ export function EvalDashboard({
                     }}
                     title={`Export ${selectedCaseId} (CSV, Markdown, JSON)`}
                     aria-label="Export Case"
-                    className={`btn btn-sm gap-1 px-2 ${
+                    className={`btn gap-1.5 px-2.5 ${
                       detailExportMenuOpen ? "btn-primary" : "btn-secondary"
                     }`}
                   >
                     <Download
-                      className={`size-3.5 shrink-0 ${
+                      className={`size-4 shrink-0 ${
                         detailExportMenuOpen ? "" : "text-bea-text-secondary"
                       }`}
                       aria-hidden="true"
                     />
                     <ChevronDown
-                      className={`size-3 shrink-0 transition-transform ${
+                      className={`size-3.5 shrink-0 transition-transform ${
                         detailExportMenuOpen
                           ? "rotate-180"
                           : "text-bea-text-secondary"
@@ -4718,10 +4750,10 @@ export function EvalDashboard({
                       onClick={() => openArchiveConfirm([displayCaseDetail.id])}
                       title={`Archive ${displayCaseDetail.id}`}
                       aria-label={`Archive ${displayCaseDetail.id}`}
-                      className="btn btn-sm btn-icon btn-secondary"
+                      className="btn btn-icon btn-secondary"
                     >
                       <Archive
-                        className="size-3.5 shrink-0 text-bea-text-secondary"
+                        className="size-4 shrink-0 text-bea-text-secondary"
                         aria-hidden="true"
                       />
                     </button>
@@ -4741,16 +4773,16 @@ export function EvalDashboard({
                     }
                     title={`Restore ${displayCaseDetail.id} to Working Cases`}
                     aria-label={`Restore ${displayCaseDetail.id}`}
-                    className="btn btn-sm btn-primary"
+                    className="btn btn-primary"
                   >
                     {mutatingArchive ? (
                       <Loader2
-                        className="size-3.5 shrink-0 animate-spin"
+                        className="size-4 shrink-0 animate-spin"
                         aria-hidden="true"
                       />
                     ) : (
                       <ArchiveRestore
-                        className="size-3.5 shrink-0"
+                        className="size-4 shrink-0"
                         aria-hidden="true"
                       />
                     )}
@@ -4776,16 +4808,16 @@ export function EvalDashboard({
                             : `Rerun ${selectedCaseId} (creates a new run result)`
                         }
                         aria-label={`Rerun ${selectedCaseId}`}
-                        className="btn btn-sm btn-primary"
+                        className="btn btn-primary"
                       >
                         {isStartingRun ? (
                           <Loader2
-                            className="size-3.5 shrink-0 animate-spin"
+                            className="size-4 shrink-0 animate-spin"
                             aria-hidden="true"
                           />
                         ) : (
                           <RotateCcw
-                            className="size-3.5 shrink-0"
+                            className="size-4 shrink-0"
                             aria-hidden="true"
                           />
                         )}
@@ -4903,10 +4935,10 @@ export function EvalDashboard({
                   }}
                   title={`Add @case:${displayCaseDetail?.id || selectedCaseId} to AI Assistant chat`}
                   aria-label={`Ask AI Assistant about ${displayCaseDetail?.id || selectedCaseId}`}
-                  className="btn btn-sm btn-secondary"
+                  className="btn btn-secondary"
                 >
                   <Sparkles
-                    className="size-3.5 shrink-0 text-solar-red"
+                    className="size-4 shrink-0 text-solar-red"
                     aria-hidden="true"
                   />
                   <span>Ask</span>
@@ -4919,7 +4951,7 @@ export function EvalDashboard({
         {/* Morphed Draft Hero Row 2: Errors */}
         {activeDraft &&
           (activeDraft.error || (promptError && !editingPromptKey)) && (
-            <div className="mt-2 space-y-1.5 border-t border-bea-border/70 pt-2">
+            <div className="mt-2.5 space-y-1.5 border-t border-bea-border/70 pt-2.5">
               {promptError && !editingPromptKey && (
                 <div className="alert alert-danger items-start gap-3 py-1.5 text-xs">
                   <AlertTriangle
@@ -4964,226 +4996,48 @@ export function EvalDashboard({
               )}
             </div>
           )}
-
-        {/* Morphed Case Hero Row 2: Iteration Tabs (R1/R2/...) */}
-        {isCaseHeroActive &&
-          displayCaseDetail &&
-          activeIterations.length > 1 &&
-          (() => {
-            const totalIters = activeIterations.length;
-            const passIters = activeIterations.filter(
-              (it) => (it.eval_review?.status || "").toUpperCase() === "PASS"
-            );
-            const partialIters = activeIterations.filter(
-              (it) =>
-                (it.eval_review?.status || "").toUpperCase() === "PARTIAL"
-            );
-            const failIters = activeIterations.filter(
-              (it) => (it.eval_review?.status || "").toUpperCase() === "FAIL"
-            );
-            const filteredIterations =
-              iterStatusFilter === "ALL"
-                ? activeIterations
-                : activeIterations.filter(
-                    (it) =>
-                      (it.eval_review?.status || "").toUpperCase() ===
-                      iterStatusFilter
-                  );
-            const visibleIterations =
-              filteredIterations.length > 0
-                ? filteredIterations
-                : activeIterations;
-            const applyIterFilter = (
-              nextFilter: "ALL" | "PASS" | "PARTIAL" | "FAIL"
-            ) => {
-              setIterStatusFilter(nextFilter);
-              if (nextFilter !== "ALL") {
-                const firstMatch = activeIterations.find(
-                  (it) =>
-                    (it.eval_review?.status || "").toUpperCase() === nextFilter
-                );
-                if (firstMatch) {
-                  selectIterRun(firstMatch.run_index);
-                }
-              }
-            };
-            return (
-              <div className="mt-2 space-y-1.5 border-t border-bea-border/70 pt-2">
-                {totalIters > 12 && (
-                  <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
-                    <div className="flex flex-wrap items-center gap-1">
-                      <button
-                        type="button"
-                        onClick={() => applyIterFilter("ALL")}
-                        className={`btn btn-sm h-6 min-h-0 px-2 font-mono text-[10px] ${
-                          iterStatusFilter === "ALL"
-                            ? "btn-primary"
-                            : "btn-secondary"
-                        }`}
-                      >
-                        All ({totalIters})
-                      </button>
-                      {passIters.length > 0 && (
-                        <button
-                          type="button"
-                          onClick={() => applyIterFilter("PASS")}
-                          className={`btn btn-sm h-6 min-h-0 px-2 font-mono text-[10px] ${
-                            iterStatusFilter === "PASS"
-                              ? "btn-primary"
-                              : "btn-secondary"
-                          }`}
-                        >
-                          PASS ({passIters.length} ·{" "}
-                          {Math.round((passIters.length / totalIters) * 100)}%)
-                        </button>
-                      )}
-                      {partialIters.length > 0 && (
-                        <button
-                          type="button"
-                          onClick={() => applyIterFilter("PARTIAL")}
-                          className={`btn btn-sm h-6 min-h-0 px-2 font-mono text-[10px] ${
-                            iterStatusFilter === "PARTIAL"
-                              ? "btn-primary"
-                              : "btn-secondary"
-                          }`}
-                        >
-                          PARTIAL ({partialIters.length} ·{" "}
-                          {Math.round(
-                            (partialIters.length / totalIters) * 100
-                          )}
-                          %)
-                        </button>
-                      )}
-                      {failIters.length > 0 && (
-                        <button
-                          type="button"
-                          onClick={() => applyIterFilter("FAIL")}
-                          className={`btn btn-sm h-6 min-h-0 px-2 font-mono text-[10px] ${
-                            iterStatusFilter === "FAIL"
-                              ? "btn-primary"
-                              : "btn-secondary"
-                          }`}
-                        >
-                          FAIL ({failIters.length} ·{" "}
-                          {Math.round((failIters.length / totalIters) * 100)}%)
-                        </button>
-                      )}
-                    </div>
-                    <label className="inline-flex items-center gap-1.5 font-mono text-[10px] text-bea-text-secondary">
-                      <span>Jump:</span>
-                      <select
-                        aria-label="Jump to iteration"
-                        value={activeIteration?.run_index ?? 1}
-                        onChange={(e) =>
-                          selectIterRun(Number(e.target.value))
-                        }
-                        className="input input-sm h-6 min-h-0 w-auto py-0 pr-6 pl-2 font-mono text-[11px]"
-                      >
-                        {activeIterations.map((it) => {
-                          const st = (
-                            it.eval_review?.status || "PENDING"
-                          ).toUpperCase();
-                          return (
-                            <option key={it.run_index} value={it.run_index}>
-                              R{it.run_index} · {st}
-                              {typeof it.eval_review?.score === "number"
-                                ? ` (${it.eval_review.score})`
-                                : ""}
-                            </option>
-                          );
-                        })}
-                      </select>
-                    </label>
-                  </div>
-                )}
-                <div
-                  role="tablist"
-                  aria-label="Case iterations"
-                  className="tabs-list max-w-full flex-nowrap gap-1 overflow-x-auto pb-1"
-                >
-                  {visibleIterations.map((it) => {
-                    const itStatus = (
-                      it.eval_review?.status || "PENDING"
-                    ).toUpperCase();
-                    const isLiveIter =
-                      Boolean(it.live_stage) && itStatus === "PENDING";
-                    const isCurrent =
-                      (activeIteration?.run_index ?? 1) === it.run_index;
-                    const iterBadge = isLiveIter
-                      ? it.live_stage === "running_turn"
-                        ? it.total_turns
-                          ? `T${it.current_turn || 1}/${it.total_turns}`
-                          : `T${it.current_turn || 1}`
-                        : it.live_stage === "judging"
-                        ? "Judging"
-                        : "Live"
-                      : null;
-                    return (
-                      <button
-                        key={it.run_index}
-                        type="button"
-                        role="tab"
-                        aria-selected={isCurrent}
-                        onClick={() => selectIterRun(it.run_index)}
-                        title={`Run #${it.run_index}: ${
-                          isLiveIter ? iterBadge : itStatus
-                        }${
-                          !isLiveIter &&
-                          typeof it.eval_review?.score === "number"
-                            ? ` (${it.eval_review.score})`
-                            : ""
-                        }`}
-                        className="tab-item shrink-0 px-2.5 py-1 font-mono text-xs"
-                      >
-                        <span
-                          className={`size-1.5 shrink-0 rounded-full ${
-                            isLiveIter
-                              ? "animate-pulse bg-solar-orange"
-                              : getStatusDotClass(itStatus)
-                          }`}
-                        />
-                        <span>R{it.run_index}</span>
-                        {iterBadge ? (
-                          <span className="text-[10px] font-semibold text-solar-orange">
-                            {iterBadge}
-                          </span>
-                        ) : (
-                          typeof it.eval_review?.score === "number" && (
-                            <span className="text-[11px] opacity-75">
-                              {it.eval_review.score}
-                            </span>
-                          )
-                        )}
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-            );
-          })()}
       </div>
 
       {/* MAIN BODY: Unified Sidebar (Unsaved Drafts + Saved Cases) & Test Set Overview / Live Draft / Case Detail Pane */}
       <div className="relative flex min-h-0 flex-1 overflow-hidden">
-        {sidebarCollapsed && (
-          <div className="pointer-events-none absolute top-3 left-0 z-30">
-            <button
-              type="button"
-              onClick={() => setSidebarCollapsed(false)}
-              title="Show Test Cases sidebar"
-              aria-label="Show Test Cases sidebar"
-              className="widget-shadow pointer-events-auto flex cursor-pointer flex-col items-center gap-2 rounded-r-xl rounded-l-none border border-l-0 border-[var(--bea-border-strong)] bg-bea-card py-3 pr-2 pl-2 text-xs font-bold text-bea-text-strong transition-[padding,border-color,background-color] hover:border-solar-red hover:bg-bea-surface-subtle hover:pr-2.5"
-            >
-              <ListChecks
+        {/* Persistent Sliding Edge Tab (same direction open/collapsed, arrow-only icon + vertical text) */}
+        <div
+          className={`pointer-events-none absolute top-3 z-30 transition-[left] duration-200 ease-out motion-reduce:transition-none ${
+            sidebarCollapsed ? "left-0" : "left-[330px]"
+          }`}
+        >
+          <button
+            type="button"
+            onClick={() => setSidebarCollapsed((prev) => !prev)}
+            title={
+              sidebarCollapsed
+                ? "Expand Test Cases sidebar"
+                : "Collapse Test Cases sidebar"
+            }
+            aria-label={
+              sidebarCollapsed
+                ? "Expand Test Cases sidebar"
+                : "Collapse Test Cases sidebar"
+            }
+            aria-expanded={!sidebarCollapsed}
+            className="widget-shadow pointer-events-auto flex cursor-pointer flex-col items-center gap-1.5 rounded-r-xl rounded-l-none border border-l-0 border-[var(--bea-border-strong)] bg-bea-card py-3 pr-2 pl-1.5 text-xs font-bold text-bea-text-strong transition-[padding,border-color,background-color] hover:border-solar-red hover:bg-bea-surface-subtle hover:pr-2.5"
+          >
+            {sidebarCollapsed ? (
+              <ChevronRight
                 className="size-3.5 shrink-0 text-solar-red"
                 aria-hidden="true"
               />
-              <span className="block max-h-44 overflow-hidden leading-snug whitespace-nowrap text-ellipsis [writing-mode:vertical-rl]">
-                Test Cases
-              </span>
-            </button>
-          </div>
-        )}
+            ) : (
+              <ChevronLeft
+                className="size-3.5 shrink-0 text-bea-text-secondary"
+                aria-hidden="true"
+              />
+            )}
+            <span className="block max-h-44 overflow-hidden leading-snug whitespace-nowrap text-ellipsis [writing-mode:vertical-rl]">
+              Test Cases
+            </span>
+          </button>
+        </div>
 
         {/* Left Collapsible Sidebar */}
         <aside
@@ -5196,41 +5050,33 @@ export function EvalDashboard({
           }`}
         >
           <div className="flex min-h-0 w-[330px] flex-1 flex-col">
-            <div className="flex items-center justify-between border-b border-bea-border px-3 py-2.5">
-              <div className="flex items-center gap-2">
-                <span className="text-xs font-bold text-bea-text-strong">
-                  Test Cases
-                </span>
-                <span className="font-mono text-xs font-semibold text-bea-text-secondary tabular-nums">
-                  ({casesTotal + (caseViewMode === "active" ? draftCases.length : 0)})
-                </span>
-              </div>
-              <div className="flex items-center gap-1">
-                {resolvedSuiteId && caseViewMode === "active" && (
-                  <button
-                    type="button"
-                    onClick={handleCreateDraftCase}
-                    title="New Test Case Draft (chat live with target agent)"
-                    aria-label="New Test Case Draft"
-                    className="btn btn-sm btn-primary"
-                  >
-                    <Plus
-                      className="size-3.5 shrink-0"
-                      aria-hidden="true"
-                    />
-                    <span>New</span>
-                  </button>
-                )}
+            <div className="flex items-center gap-2 border-b border-bea-border bg-bea-card px-3 py-2.5">
+              <SuiteSwitcher
+                className="min-w-0 flex-1"
+                suites={overview?.suites || []}
+                activeSuite={activeSuite ?? null}
+                activeSuiteId={resolvedSuiteId}
+                disabled={isEvalRunning}
+                onSelectSuite={onSelectSuite}
+                onOpenCreateSuite={onOpenCreateSuite}
+                onOpenImportXlsx={onOpenImportXlsx}
+                onOpenEditSuite={onOpenEditSuite}
+              />
+              {resolvedSuiteId && caseViewMode === "active" && (
                 <button
                   type="button"
-                  onClick={() => setSidebarCollapsed(true)}
-                  title="Collapse Test Cases sidebar"
-                  aria-label="Collapse Test Cases sidebar"
-                  className="btn btn-sm btn-icon btn-ghost"
+                  onClick={handleCreateDraftCase}
+                  title="New Test Case Draft (chat live with target agent)"
+                  aria-label="New Test Case Draft"
+                  className="btn btn-sm btn-primary shrink-0"
                 >
-                  <PanelLeftClose className="size-4 shrink-0" aria-hidden="true" />
+                  <Plus
+                    className="size-3.5 shrink-0"
+                    aria-hidden="true"
+                  />
+                  <span>New</span>
                 </button>
-              </div>
+              )}
             </div>
 
             {!effectiveJobId &&
@@ -5270,32 +5116,44 @@ export function EvalDashboard({
               )}
 
             <div className="flex min-h-0 flex-1 flex-col">
-              {/* Sidebar Search + Single Icon Filter Button */}
-              <div className="flex items-center gap-2 border-b border-bea-border p-3">
-                <div className="relative min-w-0 flex-1">
-                  <Search
-                    className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-bea-text-secondary"
-                    aria-hidden="true"
-                  />
-                  <input
-                    type="text"
-                    value={caseSearch}
-                    onChange={(e) => setCaseSearch(e.target.value)}
-                    placeholder="Search ID, question, notes..."
-                    className="input input-sm pr-7 pl-8"
-                  />
-                  {caseSearch && (
-                    <button
-                      type="button"
-                      onClick={() => setCaseSearch("")}
-                      title="Clear search"
-                      aria-label="Clear search"
-                      className="btn btn-sm btn-icon btn-ghost absolute top-1/2 right-1 h-6 min-h-0 w-6 -translate-y-1/2"
-                    >
-                      <X className="size-3.5 shrink-0" aria-hidden="true" />
-                    </button>
-                  )}
+              {/* Sidebar Case Count + Search + Single Icon Filter Button */}
+              <div className="space-y-2 border-b border-bea-border p-3">
+                <div className="flex items-center justify-between text-[11px]">
+                  <span className="font-bold tracking-wide text-bea-text-secondary uppercase">
+                    {caseViewMode === "archived"
+                      ? "Archived Cases"
+                      : "Test Cases"}
+                  </span>
+                  <span className="font-mono font-semibold text-bea-text-secondary tabular-nums">
+                    {casesTotal + (caseViewMode === "active" ? draftCases.length : 0)}{" "}
+                    total
+                  </span>
                 </div>
+                <div className="flex items-center gap-2">
+                  <div className="relative min-w-0 flex-1">
+                    <Search
+                      className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-bea-text-secondary"
+                      aria-hidden="true"
+                    />
+                    <input
+                      type="text"
+                      value={caseSearch}
+                      onChange={(e) => setCaseSearch(e.target.value)}
+                      placeholder="Search ID, question, notes..."
+                      className="input input-sm pr-7 pl-8"
+                    />
+                    {caseSearch && (
+                      <button
+                        type="button"
+                        onClick={() => setCaseSearch("")}
+                        title="Clear search"
+                        aria-label="Clear search"
+                        className="btn btn-sm btn-icon btn-ghost absolute top-1/2 right-1 h-6 min-h-0 w-6 -translate-y-1/2"
+                      >
+                        <X className="size-3.5 shrink-0" aria-hidden="true" />
+                      </button>
+                    )}
+                  </div>
 
                 {/* Single Sidebar Filter Button (icon-only) */}
                 <div className="relative shrink-0" ref={sidebarFilterRef}>
@@ -5519,6 +5377,7 @@ export function EvalDashboard({
                     </div>
                   )}
                 </div>
+              </div>
               </div>
 
               {/* Select All & Contextual Batch Action Bar (visible once >=1 case is checked) */}
@@ -6245,17 +6104,13 @@ export function EvalDashboard({
         </aside>
 
         {/* Right Case Detail / Live Draft Pane */}
-        <main className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-bea-canvas/45">
+        <main className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-bea-canvas">
           {!resolvedSuiteId ||
           (!activeDraft &&
             !overview?.has_questions &&
             !casesLoading &&
             casesTotal === 0) ? (
-            <div
-              className={`flex-1 overflow-y-auto p-5 transition-[padding] duration-200 ease-out motion-reduce:transition-none ${
-                sidebarCollapsed ? "pl-12" : ""
-              }`}
-            >
+            <div className="flex-1 overflow-y-auto p-5 pl-12">
               <div className="card mx-auto mt-10 max-w-xl space-y-4 border-dashed p-8 text-center">
                 <div className="text-section-title">
                   {resolvedSuiteId
@@ -6300,7 +6155,7 @@ export function EvalDashboard({
             </div>
           ) : activeDraft ? (
             <>
-              {/* Draft Case-level AI Review Strip (spans main transcript area only) */}
+              {/* Draft Case-level AI Summary Card (elevated white card on bg-bea-canvas) */}
               {activeDraft.review &&
                 (() => {
                   const draftNotes = activeDraft.review.notes || "";
@@ -6313,13 +6168,9 @@ export function EvalDashboard({
                     draftNotes.includes("\n") ||
                     /\s\|\sTurn\s+\d+:/.test(draftNotes);
                   return (
-                    <div
-                      className={`shrink-0 border-b border-bea-border bg-bea-card py-2 transition-[padding] duration-200 ease-out motion-reduce:transition-none ${
-                        sidebarCollapsed ? "pr-4 pl-12" : "px-4"
-                      }`}
-                    >
+                    <div className="shrink-0 bg-bea-canvas pt-3 pr-4 pb-1 pl-12">
                       <div
-                        className={`rounded-lg border border-bea-border border-l-[3px] bg-bea-surface-subtle px-3 py-2 ${getReviewBannerStripeClass(
+                        className={`rounded-xl border border-bea-border border-l-[5px] bg-bea-card px-4 py-3 shadow-xs ${getReviewBannerStripeClass(
                           activeDraft.review.status
                         )}`}
                       >
@@ -6331,7 +6182,7 @@ export function EvalDashboard({
                                   className="size-3.5 shrink-0 text-bea-text-secondary"
                                   aria-hidden="true"
                                 />
-                                <span>AI Review</span>
+                                <span>AI Summary</span>
                               </span>
                             </div>
                             <EvalMarkdown
@@ -6351,13 +6202,13 @@ export function EvalDashboard({
                               aria-expanded={judgeSummaryExpanded}
                               aria-label={
                                 judgeSummaryExpanded
-                                  ? "Collapse AI Review"
-                                  : "Expand AI Review"
+                                  ? "Collapse AI Summary"
+                                  : "Expand AI Summary"
                               }
                               title={
                                 judgeSummaryExpanded
-                                  ? "Collapse AI Review"
-                                  : "Expand AI Review"
+                                  ? "Collapse AI Summary"
+                                  : "Expand AI Summary"
                               }
                               className="btn btn-sm btn-icon btn-ghost shrink-0 text-bea-text-secondary hover:text-bea-text-strong"
                             >
@@ -6389,12 +6240,13 @@ export function EvalDashboard({
                   initialScrollPosition="bottom"
                   hideLeftMargin={!showCommentsColumn}
                   onToggleLeftMargin={toggleCommentsColumn}
-                  hasOuterLeftTab={sidebarCollapsed}
+                  hasOuterLeftTab={true}
                   renderLeftMargin={renderDraftLeftAside}
                   renderHeaderStart={renderDraftHeaderStart}
                   renderHeaderEnd={renderDraftHeaderEnd}
                   renderFloatingActions={renderDraftFloatingActions}
                   renderUserBody={renderDraftUserBody}
+                  isEditingUserPrompt={isEditingDraftPrompt}
                   renderFooter={renderDraftFooter}
                   getAssistantBubbleClassName={getDraftBubbleClassName}
                   renderEmptyState={renderDraftEmptyState}
@@ -6428,11 +6280,7 @@ export function EvalDashboard({
               />
             </>
           ) : !selectedCaseId ? (
-            <div
-              className={`flex flex-1 items-center justify-center p-6 transition-[padding] duration-200 ease-out motion-reduce:transition-none ${
-                sidebarCollapsed ? "pl-12" : ""
-              }`}
-            >
+            <div className="flex flex-1 items-center justify-center p-6 pl-12">
               {caseViewMode === "active" &&
               totalCases === 0 &&
               archivedCasesCount > 0 &&
@@ -6478,41 +6326,38 @@ export function EvalDashboard({
               )}
             </div>
           ) : detailLoading && !displayCaseDetail ? (
-            <div className="flex flex-1 items-center justify-center p-5">
+            <div className="flex flex-1 items-center justify-center p-5 pl-12">
               <div className="inline-flex items-center gap-2 text-xs text-bea-text-secondary">
                 <Loader2 className="size-4 shrink-0 animate-spin" aria-hidden="true" />
                 <span>Loading case detail...</span>
               </div>
             </div>
           ) : detailError ? (
-            <div
-              className={`flex-1 overflow-y-auto p-5 transition-[padding] duration-200 ease-out motion-reduce:transition-none ${
-                sidebarCollapsed ? "pl-12" : ""
-              }`}
-            >
+            <div className="flex-1 overflow-y-auto p-5 pl-12">
               <div className="alert alert-danger mx-auto max-w-2xl text-xs">
                 <AlertTriangle className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
                 <span>{detailError}</span>
               </div>
             </div>
           ) : !displayCaseDetail ? (
-            <div
-              className={`flex-1 overflow-y-auto p-5 transition-[padding] duration-200 ease-out motion-reduce:transition-none ${
-                sidebarCollapsed ? "pl-12" : ""
-              }`}
-            >
+            <div className="flex-1 overflow-y-auto p-5 pl-12">
               <div className="py-16 text-center text-xs text-bea-text-secondary">
                 Unable to load case detail for {selectedCaseId}.
               </div>
             </div>
           ) : (
             <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+              {activeIterations.length > 1 && (
+                <RepeatedRunsTabBar
+                  iterations={activeIterations}
+                  activeRunIndex={activeIteration?.run_index ?? 1}
+                  onSelectRun={selectIterRun}
+                  clearLeftEdgeTab={true}
+                />
+              )}
+
               {displayCaseDetail.archived && (
-                <div
-                  className={`border-b border-bea-border bg-bea-canvas py-2.5 transition-[padding] duration-200 ease-out motion-reduce:transition-none ${
-                    sidebarCollapsed ? "pr-4 pl-12" : "px-4"
-                  }`}
-                >
+                <div className="border-b border-bea-border bg-bea-canvas py-2.5 pr-4 pl-12">
                   <div className="alert alert-warning items-center justify-between gap-3 py-2 text-xs">
                     <div className="flex min-w-0 items-center gap-2">
                       <Archive className="size-4 shrink-0" aria-hidden="true" />
@@ -6551,7 +6396,7 @@ export function EvalDashboard({
                 </div>
               )}
 
-              {/* Saved Case-level AI Review Strip (spans main transcript area only) */}
+              {/* Saved Case-level AI Summary Card (elevated white card on bg-bea-canvas) */}
               {(activeIteration?.eval_review?.notes ||
                 displayCaseDetail.eval_review?.notes) &&
                 (() => {
@@ -6585,13 +6430,9 @@ export function EvalDashboard({
                       ? activeIteration?.eval_review?.status
                       : undefined) || displayCaseDetail.eval_review?.status;
                   return (
-                    <div
-                      className={`shrink-0 border-b border-bea-border bg-bea-card py-2 transition-[padding] duration-200 ease-out motion-reduce:transition-none ${
-                        sidebarCollapsed ? "pr-4 pl-12" : "px-4"
-                      }`}
-                    >
+                    <div className="shrink-0 bg-bea-canvas pt-3 pr-4 pb-1 pl-12">
                       <div
-                        className={`rounded-lg border border-bea-border border-l-[3px] bg-bea-surface-subtle px-3 py-2 ${getReviewBannerStripeClass(
+                        className={`rounded-xl border border-bea-border border-l-[5px] bg-bea-card px-4 py-3 shadow-xs ${getReviewBannerStripeClass(
                           bannerStatus
                         )}`}
                       >
@@ -6603,7 +6444,7 @@ export function EvalDashboard({
                                   className="size-3.5 shrink-0 text-bea-text-secondary"
                                   aria-hidden="true"
                                 />
-                                <span>AI Review</span>
+                                <span>AI Summary</span>
                               </span>
                             </div>
                             {showRunNotes && activeIteration && (
@@ -6663,13 +6504,13 @@ export function EvalDashboard({
                               aria-expanded={judgeSummaryExpanded}
                               aria-label={
                                 judgeSummaryExpanded
-                                  ? "Collapse AI Review"
-                                  : "Expand AI Review"
+                                  ? "Collapse AI Summary"
+                                  : "Expand AI Summary"
                               }
                               title={
                                 judgeSummaryExpanded
-                                  ? "Collapse AI Review"
-                                  : "Expand AI Review"
+                                  ? "Collapse AI Summary"
+                                  : "Expand AI Summary"
                               }
                               className="btn btn-sm btn-icon btn-ghost shrink-0 text-bea-text-secondary hover:text-bea-text-strong"
                             >
@@ -6699,7 +6540,7 @@ export function EvalDashboard({
                   totalTurns={
                     effectiveActiveCaseProgress.total_turns || caseTurnCount
                   }
-                  sidebarCollapsed={sidebarCollapsed}
+                  sidebarCollapsed={true}
                 />
               ) : isViewingLiveRun &&
                 liveSnapshot.status === "running" &&
@@ -6708,9 +6549,7 @@ export function EvalDashboard({
                 <div
                   role="status"
                   aria-live="polite"
-                  className={`flex shrink-0 items-center justify-between gap-3 border-b border-bea-border bg-bea-surface-subtle/75 py-2 text-xs text-bea-text-secondary transition-[padding] duration-200 ease-out motion-reduce:transition-none ${
-                    sidebarCollapsed ? "pr-4 pl-12" : "px-4"
-                  }`}
+                  className="flex shrink-0 items-center justify-between gap-3 border-b border-bea-border bg-bea-surface-subtle/75 py-2 pr-4 pl-12 text-xs text-bea-text-secondary"
                 >
                   <div className="flex min-w-0 items-center gap-2">
                     <Clock
@@ -6737,7 +6576,7 @@ export function EvalDashboard({
                 initialScrollPosition="top"
                 hideLeftMargin={!showCommentsColumn}
                 onToggleLeftMargin={toggleCommentsColumn}
-                hasOuterLeftTab={sidebarCollapsed}
+                hasOuterLeftTab={true}
                 renderLeftMargin={renderCaseLeftAside}
                 renderHeaderStart={renderCaseHeaderStart}
                 renderHeaderEnd={renderCaseHeaderEnd}

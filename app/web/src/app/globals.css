@@ -857,6 +857,14 @@
   margin-top: 0.125rem;
 }
 
+.eval-markdown-clamped-3 {
+  max-height: 4.125rem;
+  overflow: hidden;
+}
+.eval-markdown-clamped-3 > div > * + * {
+  margin-top: 0.125rem;
+}
+
 @keyframes eval-skeleton-shimmer {
   0% {
     background-position: 200% 0;

@@ -11,6 +11,7 @@ interface ActiveJobsPopoverProps {
   selectedJobId?: string;
   onWatchJob: (jobId: string) => void;
   onCancelJob: (jobId: string) => void;
+  buttonSize?: "sm" | "md";
 }
 
 export const ActiveJobsPopover = React.memo(function ActiveJobsPopover({
@@ -18,6 +19,7 @@ export const ActiveJobsPopover = React.memo(function ActiveJobsPopover({
   selectedJobId = "",
   onWatchJob,
   onCancelJob,
+  buttonSize = "sm",
 }: ActiveJobsPopoverProps) {
   const [open, setOpen] = useState(false);
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -61,7 +63,7 @@ export const ActiveJobsPopover = React.memo(function ActiveJobsPopover({
         title={`${activeJobs.length} active eval ${
           activeJobs.length === 1 ? "run" : "runs"
         } on this suite`}
-        className={`btn btn-sm gap-1.5 px-2.5 text-xs ${
+        className={`btn ${buttonSize === "sm" ? "btn-sm px-2.5 text-xs" : "px-3 text-xs"} gap-1.5 ${
           open
             ? "btn-primary"
             : "border-solar-orange/45 bg-solar-orange/10 text-bea-text-strong hover:border-solar-orange"
