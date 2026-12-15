@@ -18,7 +18,7 @@ wheels = [
 
 [[package]]
 name = "ag-workbench"
-version = "1.8.13"
+version = "1.9.2"
 source = { editable = "../vendor/antigravity-workbench/backend" }
 dependencies = [
     { name = "fastapi" },
@@ -79,7 +79,7 @@ wheels = [
 
 [[package]]
 name = "ask-workbench"
-version = "1.26.2"
+version = "1.26.3"
 source = { editable = "." }
 dependencies = [
     { name = "ag-workbench" },
