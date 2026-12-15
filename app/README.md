@@ -206,9 +206,11 @@ After pulling updates, check `git diff --name-only ORIG_HEAD HEAD`:
 # Python backend tests
 cd app/agent-service && UV_PYTHON_INSTALL_DIR=/tmp/uv-python uv run pytest -v
 
-# Next.js lint & production build
-cd app/web && npm run lint && npm run build
+# Next.js typecheck, lint & unit tests (safe while ./app/dev.sh is running)
+cd app/web && npx tsc --noEmit && npm run lint && node --experimental-strip-types --test src/lib/turnScrollerWindow.test.mjs
 ```
+
+> **Note:** Do **not** run `npm run build` (`next build`) in the root/main checkout while `./app/dev.sh` or `./app/prod.sh` is running — it overwrites `app/web/.next` in place and breaks the running server. Running `npm run build` inside an isolated git worktree (`.worktrees/<name>`, after `./app/setup_mounts.sh --mounts-only` on low-disk hosts) is safe, or use `./app/prod.sh` when restarting in production mode.
 
 ## Production Blue-Green CI/CD
 

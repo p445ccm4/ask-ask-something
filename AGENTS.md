@@ -25,5 +25,7 @@
 
 ## Verification
 
-- **Frontend (`app/web/`):** `npx tsc --noEmit`, `npm run lint`, `node --experimental-strip-types --test src/lib/turnScrollerWindow.test.mjs`, `npm run build`
+- **Frontend (`app/web/`):**
+  - **In the root / main checkout:** Run `npx tsc --noEmit`, `npm run lint`, `node --experimental-strip-types --test src/lib/turnScrollerWindow.test.mjs`. **NEVER run `npm run build` or `next build` in the root/main tree** (even to "refresh" `.next`) — `./app/dev.sh` / `./app/prod.sh` uses the root `app/web/.next/` directory, and running `next build` there overwrites it and breaks the live server (e.g., `Cannot find module './vendor-chunks/...'`).
+  - **In a worktree (`.worktrees/<name>`):** Running `npm run build` **is allowed** inside an isolated git worktree (ensure `./app/setup_mounts.sh` / `--mounts-only` has been run if on Cloud Shell / low disk), since its `.next/` is isolated from the root checkout.
 - **Backend (`app/agent-service/`):** `.venv/bin/pytest -q` (or `uv run --no-sync pytest -q`)

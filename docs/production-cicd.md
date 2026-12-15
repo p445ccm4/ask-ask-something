@@ -84,9 +84,9 @@ When creating the Prod Workbench instance:
 
 ## 5. CI & Release Workflow (Dev -> Prod)
 
-1. **Develop & run full CI on the Dev Workbench** (do **not** run full slow `pytest` suites on the Prod machine during live traffic):
+1. **Develop & run full CI on the Dev Workbench** (do **not** run full slow `pytest` suites on the Prod machine during live traffic; if `./app/dev.sh` is running in the main checkout, run `npm run build` inside an isolated git worktree with `./app/setup_mounts.sh --mounts-only` or stop `dev.sh` first so `app/web/.next` is not overwritten):
    ```bash
-   # Frontend verification
+   # Frontend verification (omit `npm run build` if dev.sh is running in this checkout)
    (cd app/web && npx tsc --noEmit && npm run lint && \
      node --experimental-strip-types --test src/lib/turnScrollerWindow.test.mjs && \
      npm run build)

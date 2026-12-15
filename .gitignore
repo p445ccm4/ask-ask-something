@@ -14,4 +14,4 @@ app/**/.env
 app/**/.env.local
 app/agent-service/.data/
 .worktrees
-
+.ipynb_checkpoints/
