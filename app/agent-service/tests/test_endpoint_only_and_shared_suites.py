@@ -585,3 +585,521 @@ def test_sqlite_v3_migration_dedups_slugs_and_partitions_latest_results_by_env(t
         assert dev_summary["total_cases"] == 1
     finally:
         db.close()
+
+
+def test_sqlite_v3_migration_preserves_child_fk_references_with_real_fks(tmp_path: Path) -> None:
+    db_path = tmp_path / "v2_real_fk.db"
+    now = time.time()
+    conn = sqlite3.connect(str(db_path))
+    conn.executescript(
+        """
+        PRAGMA foreign_keys = ON;
+        PRAGMA user_version = 2;
+        CREATE TABLE projects (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            active_env TEXT NOT NULL DEFAULT 'dev',
+            created_at REAL NOT NULL,
+            updated_at REAL NOT NULL
+        );
+        CREATE TABLE project_environments (
+            project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+            env TEXT NOT NULL,
+            repo_path TEXT NOT NULL DEFAULT '',
+            endpoint_config_json TEXT NOT NULL DEFAULT '{}',
+            PRIMARY KEY (project_id, env)
+        );
+        CREATE TABLE eval_suites (
+            id TEXT PRIMARY KEY,
+            project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+            env TEXT NOT NULL,
+            slug TEXT NOT NULL,
+            name TEXT NOT NULL,
+            description TEXT NOT NULL DEFAULT '',
+            config_json TEXT NOT NULL DEFAULT '{}',
+            rubric_md TEXT NOT NULL DEFAULT '',
+            excel_mapping_json TEXT NOT NULL DEFAULT '{}',
+            source_xlsx_name TEXT NOT NULL DEFAULT '',
+            is_default INTEGER NOT NULL DEFAULT 0,
+            next_run_number INTEGER NOT NULL DEFAULT 1,
+            created_at REAL NOT NULL,
+            updated_at REAL NOT NULL,
+            UNIQUE (project_id, env, slug)
+        );
+        CREATE TABLE eval_cases (
+            suite_id TEXT NOT NULL REFERENCES eval_suites(id) ON DELETE CASCADE,
+            case_id TEXT NOT NULL,
+            sort_order INTEGER NOT NULL DEFAULT 0,
+            first_question TEXT NOT NULL DEFAULT '',
+            turn_count INTEGER NOT NULL DEFAULT 1,
+            turns_json TEXT NOT NULL DEFAULT '[]',
+            tags_json TEXT NOT NULL DEFAULT '[]',
+            updated_at REAL NOT NULL,
+            archived_at REAL,
+            PRIMARY KEY (suite_id, case_id)
+        );
+        CREATE INDEX idx_eval_cases_order ON eval_cases(suite_id, sort_order, case_id);
+        CREATE TABLE eval_runs (
+            job_id TEXT PRIMARY KEY,
+            project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+            env TEXT NOT NULL,
+            suite_id TEXT NOT NULL REFERENCES eval_suites(id) ON DELETE CASCADE,
+            name TEXT NOT NULL DEFAULT '',
+            run_number INTEGER NOT NULL DEFAULT 0,
+            status TEXT NOT NULL DEFAULT 'running',
+            exit_code INTEGER,
+            endpoint TEXT NOT NULL DEFAULT '',
+            command_json TEXT NOT NULL DEFAULT '[]',
+            summary_json TEXT NOT NULL DEFAULT '{}',
+            runs_requested INTEGER NOT NULL DEFAULT 1,
+            case_ids_filter TEXT NOT NULL DEFAULT '',
+            pinned INTEGER NOT NULL DEFAULT 0,
+            git_sha TEXT NOT NULL DEFAULT '',
+            triggered_by TEXT NOT NULL DEFAULT '',
+            config_snapshot_json TEXT NOT NULL DEFAULT '{}',
+            rubric_snapshot_md TEXT NOT NULL DEFAULT '',
+            started_at REAL NOT NULL,
+            finished_at REAL
+        );
+        CREATE INDEX idx_eval_runs_suite ON eval_runs(suite_id, started_at DESC);
+        CREATE TABLE eval_run_results (
+            job_id TEXT NOT NULL REFERENCES eval_runs(job_id) ON DELETE CASCADE,
+            run_index INTEGER NOT NULL DEFAULT 1,
+            suite_id TEXT NOT NULL REFERENCES eval_suites(id) ON DELETE CASCADE,
+            case_id TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'PENDING_REVIEW',
+            score REAL NOT NULL DEFAULT 0.0,
+            notes TEXT NOT NULL DEFAULT '',
+            result_json TEXT NOT NULL DEFAULT '{}',
+            updated_at REAL NOT NULL,
+            PRIMARY KEY (job_id, run_index, case_id)
+        );
+        CREATE TABLE eval_latest_results (
+            suite_id TEXT NOT NULL REFERENCES eval_suites(id) ON DELETE CASCADE,
+            case_id TEXT NOT NULL,
+            job_id TEXT,
+            status TEXT NOT NULL DEFAULT 'PENDING_REVIEW',
+            score REAL NOT NULL DEFAULT 0.0,
+            notes TEXT NOT NULL DEFAULT '',
+            result_json TEXT NOT NULL DEFAULT '{}',
+            updated_at REAL NOT NULL,
+            PRIMARY KEY (suite_id, case_id)
+        );
+        CREATE TABLE eval_run_logs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            job_id TEXT NOT NULL REFERENCES eval_runs(job_id) ON DELETE CASCADE,
+            seq INTEGER NOT NULL,
+            line TEXT NOT NULL
+        );
+        """
+    )
+    conn.execute("INSERT INTO projects VALUES ('p1', 'Proj', 'dev', ?, ?)", (now, now))
+    conn.execute("INSERT INTO project_environments VALUES ('p1', 'dev', '/tmp/dev', '{}')")
+    conn.execute(
+        "INSERT INTO eval_suites(id, project_id, env, slug, name, is_default, created_at, updated_at) "
+        "VALUES ('p1__dev__default', 'p1', 'dev', 'default', 'Default Dev', 1, ?, ?)",
+        (now, now),
+    )
+    conn.execute(
+        "INSERT INTO eval_cases VALUES ('p1__dev__default', 'C1', 0, 'Q1', 1, '[{\"question\":\"Q1\"}]', '[]', ?, NULL)",
+        (now,),
+    )
+    conn.execute(
+        "INSERT INTO eval_runs(job_id, project_id, env, suite_id, name, run_number, status, started_at, finished_at) "
+        "VALUES ('job_old', 'p1', 'dev', 'p1__dev__default', 'Run 1', 1, 'completed', ?, ?)",
+        (now, now),
+    )
+    conn.execute(
+        "INSERT INTO eval_run_results VALUES ('job_old', 1, 'p1__dev__default', 'C1', 'PASS', 1.0, 'ok', '{}', ?)",
+        (now,),
+    )
+    conn.execute(
+        "INSERT INTO eval_latest_results VALUES ('p1__dev__default', 'C1', 'job_old', 'PASS', 1.0, 'ok', '{}', ?)",
+        (now,),
+    )
+    conn.execute("INSERT INTO eval_run_logs(job_id, seq, line) VALUES ('job_old', 1, 'done')")
+    conn.commit()
+    conn.close()
+
+    db = AskWorkbenchDB(db_path)
+    try:
+        with db._connect() as c:
+            assert c.execute("PRAGMA foreign_keys").fetchone()[0] == 1
+            assert c.execute("PRAGMA legacy_alter_table").fetchone()[0] == 0
+            assert c.execute("PRAGMA foreign_key_check").fetchall() == []
+            legacy_refs = c.execute(
+                "SELECT name, sql FROM sqlite_master WHERE sql LIKE '%legacy%'"
+            ).fetchall()
+            assert legacy_refs == []
+
+        # Inserting a new run & result must succeed with foreign_keys=ON
+        db.create_run(job_id="job_new", project_id="p1", env="dev", suite_id="p1__dev__default")
+        db.record_case_result(
+            suite_id="p1__dev__default",
+            case_id="C1",
+            env="dev",
+            job_id="job_new",
+            record={"id": "C1", "turns": [], "eval_review": {"status": "PASS", "score": 1.0, "notes": "ok"}},
+        )
+        db.append_run_log("job_new", 1, "ok")
+        assert db.delete_suite("p1__dev__default") is True
+        with db._connect() as c:
+            assert c.execute("SELECT COUNT(*) FROM eval_cases").fetchone()[0] == 0
+            assert c.execute("SELECT COUNT(*) FROM eval_runs").fetchone()[0] == 0
+            assert c.execute("SELECT COUNT(*) FROM eval_run_results").fetchone()[0] == 0
+            assert c.execute("SELECT COUNT(*) FROM eval_run_logs").fetchone()[0] == 0
+    finally:
+        db.close()
+
+
+def test_sqlite_startup_repairs_corrupted_eval_suites_legacy_foreign_keys(tmp_path: Path) -> None:
+    db_path = tmp_path / "corrupted_v3.db"
+    now = time.time()
+    conn = sqlite3.connect(str(db_path))
+    conn.executescript(
+        """
+        PRAGMA user_version = 3;
+        CREATE TABLE projects (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            active_env TEXT NOT NULL DEFAULT 'dev' CHECK(active_env IN ('sbx','dev','uat','prod')),
+            created_at REAL NOT NULL,
+            updated_at REAL NOT NULL
+        );
+        CREATE TABLE project_environments (
+            project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+            env TEXT NOT NULL CHECK(env IN ('sbx','dev','uat','prod')),
+            repo_path TEXT NOT NULL,
+            endpoint_config_json TEXT NOT NULL DEFAULT '{}',
+            PRIMARY KEY (project_id, env)
+        );
+        CREATE TABLE eval_suites (
+            id TEXT PRIMARY KEY,
+            project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+            env TEXT NOT NULL CHECK(env IN ('sbx','dev','uat','prod')),
+            slug TEXT NOT NULL,
+            name TEXT NOT NULL,
+            description TEXT NOT NULL DEFAULT '',
+            config_json TEXT NOT NULL DEFAULT '{}',
+            rubric_md TEXT NOT NULL DEFAULT '',
+            excel_mapping_json TEXT NOT NULL DEFAULT '{}',
+            source_xlsx_name TEXT NOT NULL DEFAULT '',
+            is_default INTEGER NOT NULL DEFAULT 0,
+            next_run_number INTEGER NOT NULL DEFAULT 1,
+            created_at REAL NOT NULL,
+            updated_at REAL NOT NULL,
+            UNIQUE(project_id, slug)
+        );
+        CREATE INDEX idx_eval_suites_proj ON eval_suites(project_id, updated_at DESC);
+        CREATE TABLE eval_cases (
+            suite_id TEXT NOT NULL REFERENCES "eval_suites_legacy"(id) ON DELETE CASCADE,
+            case_id TEXT NOT NULL,
+            sort_order INTEGER NOT NULL DEFAULT 0,
+            first_question TEXT NOT NULL DEFAULT '',
+            turn_count INTEGER NOT NULL DEFAULT 1,
+            turns_json TEXT NOT NULL DEFAULT '[]',
+            tags_json TEXT NOT NULL DEFAULT '[]',
+            updated_at REAL NOT NULL,
+            archived_at REAL,
+            PRIMARY KEY (suite_id, case_id)
+        );
+        CREATE INDEX idx_eval_cases_order ON eval_cases(suite_id, sort_order, case_id);
+        CREATE INDEX idx_eval_cases_archived ON eval_cases(suite_id, archived_at, sort_order, case_id);
+        CREATE TABLE eval_runs (
+            job_id TEXT PRIMARY KEY,
+            project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+            env TEXT NOT NULL CHECK(env IN ('sbx','dev','uat','prod')),
+            suite_id TEXT NOT NULL REFERENCES "eval_suites_legacy"(id) ON DELETE CASCADE,
+            status TEXT NOT NULL DEFAULT 'running',
+            exit_code INTEGER,
+            endpoint TEXT NOT NULL DEFAULT '',
+            command_json TEXT NOT NULL DEFAULT '[]',
+            summary_json TEXT NOT NULL DEFAULT '{}',
+            started_at REAL NOT NULL,
+            finished_at REAL,
+            runs_requested INTEGER NOT NULL DEFAULT 1,
+            case_ids_filter TEXT NOT NULL DEFAULT '',
+            pinned INTEGER NOT NULL DEFAULT 0,
+            git_sha TEXT NOT NULL DEFAULT '',
+            config_snapshot_json TEXT NOT NULL DEFAULT '{}',
+            rubric_snapshot_md TEXT NOT NULL DEFAULT '',
+            triggered_by TEXT NOT NULL DEFAULT '',
+            name TEXT NOT NULL DEFAULT '',
+            run_number INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX idx_eval_runs_suite ON eval_runs(suite_id, started_at DESC);
+        CREATE TABLE eval_run_results (
+            job_id TEXT NOT NULL REFERENCES eval_runs(job_id) ON DELETE CASCADE,
+            run_index INTEGER NOT NULL DEFAULT 1,
+            suite_id TEXT NOT NULL REFERENCES "eval_suites_legacy"(id) ON DELETE CASCADE,
+            case_id TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'PENDING_REVIEW',
+            score REAL NOT NULL DEFAULT 0.0,
+            notes TEXT NOT NULL DEFAULT '',
+            result_json TEXT NOT NULL DEFAULT '{}',
+            updated_at REAL NOT NULL,
+            PRIMARY KEY (job_id, run_index, case_id)
+        );
+        CREATE INDEX idx_eval_run_results_job_case ON eval_run_results(job_id, case_id, run_index);
+        CREATE TABLE eval_latest_results (
+            suite_id TEXT NOT NULL REFERENCES eval_suites(id) ON DELETE CASCADE,
+            env TEXT NOT NULL DEFAULT 'dev' CHECK(env IN ('sbx','dev','uat','prod')),
+            case_id TEXT NOT NULL,
+            job_id TEXT,
+            status TEXT NOT NULL DEFAULT 'PENDING_REVIEW',
+            score REAL NOT NULL DEFAULT 0.0,
+            notes TEXT NOT NULL DEFAULT '',
+            result_json TEXT NOT NULL DEFAULT '{}',
+            updated_at REAL NOT NULL,
+            PRIMARY KEY (suite_id, env, case_id)
+        );
+        CREATE INDEX idx_eval_latest_status ON eval_latest_results(suite_id, env, status, case_id);
+        CREATE TABLE eval_run_logs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            job_id TEXT NOT NULL REFERENCES eval_runs(job_id) ON DELETE CASCADE,
+            seq INTEGER NOT NULL,
+            line TEXT NOT NULL
+        );
+        CREATE INDEX idx_eval_run_logs_job_seq ON eval_run_logs(job_id, seq);
+        """
+    )
+    conn.execute("INSERT INTO projects VALUES ('p1', 'AskHR', 'dev', ?, ?)", (now, now))
+    conn.execute("INSERT INTO project_environments VALUES ('p1', 'dev', '/tmp/dev', '{}')")
+    conn.execute(
+        "INSERT INTO eval_suites(id, project_id, env, slug, name, is_default, next_run_number, created_at, updated_at) "
+        "VALUES ('s1', 'p1', 'dev', 'default', 'Default', 1, 2, ?, ?)",
+        (now, now),
+    )
+    conn.execute(
+        "INSERT INTO eval_cases VALUES ('s1', 'B009', 0, 'Leave?', 1, '[{\"question\":\"Leave?\"}]', '[]', ?, NULL)",
+        (now,),
+    )
+    conn.execute(
+        "INSERT INTO eval_runs(job_id, project_id, env, suite_id, status, started_at, finished_at, name, run_number) "
+        "VALUES ('job_1', 'p1', 'dev', 's1', 'completed', ?, ?, 'Run 1', 1)",
+        (now, now),
+    )
+    conn.execute(
+        "INSERT INTO eval_run_results VALUES ('job_1', 1, 's1', 'B009', 'PASS', 1.0, 'good', '{}', ?)",
+        (now,),
+    )
+    conn.execute(
+        "INSERT INTO eval_latest_results VALUES ('s1', 'dev', 'B009', 'job_1', 'PASS', 1.0, 'good', '{}', ?)",
+        (now,),
+    )
+    conn.execute("INSERT INTO eval_run_logs(job_id, seq, line) VALUES ('job_1', 1, 'line1')")
+    # Also simulate pre-existing orphan rows left when eval_suites delete didn't cascade due to broken FK
+    conn.execute(
+        "INSERT INTO eval_cases VALUES ('deleted_suite', 'ORPH1', 0, 'Old?', 1, '[]', '[]', ?, NULL)",
+        (now,),
+    )
+    conn.execute(
+        "INSERT INTO eval_runs(job_id, project_id, env, suite_id, status, started_at, name, run_number) "
+        "VALUES ('job_orph', 'p1', 'dev', 'deleted_suite', 'completed', ?, 'Run 1', 1)",
+        (now,),
+    )
+    conn.execute(
+        "INSERT INTO eval_run_results VALUES ('job_orph', 1, 'deleted_suite', 'ORPH1', 'PASS', 1.0, '', '{}', ?)",
+        (now,),
+    )
+    conn.commit()
+    conn.close()
+
+    # First startup repairs schema in-place
+    db = AskWorkbenchDB(db_path)
+    try:
+        with db._connect() as c:
+            assert c.execute("PRAGMA foreign_keys").fetchone()[0] == 1
+            assert c.execute("PRAGMA legacy_alter_table").fetchone()[0] == 0
+            bad = c.execute(
+                "SELECT type, name, sql FROM sqlite_master WHERE sql LIKE '%_legacy%' OR sql LIKE '%_repair_tmp_%'"
+            ).fetchall()
+            assert bad == []
+            idx_names = {
+                r["name"]
+                for r in c.execute("SELECT name FROM sqlite_master WHERE type='index'").fetchall()
+            }
+            assert {
+                "idx_eval_cases_order",
+                "idx_eval_cases_archived",
+                "idx_eval_runs_suite",
+                "idx_eval_run_results_job_case",
+                "idx_eval_run_logs_job_seq",
+                "idx_eval_latest_status",
+                "idx_eval_suites_proj",
+            }.issubset(idx_names)
+
+            # All data rows preserved
+            assert c.execute("SELECT COUNT(*) FROM eval_cases").fetchone()[0] == 2
+            assert c.execute("SELECT COUNT(*) FROM eval_runs").fetchone()[0] == 2
+            assert c.execute("SELECT COUNT(*) FROM eval_run_results").fetchone()[0] == 2
+            assert c.execute("SELECT COUNT(*) FROM eval_run_logs").fetchone()[0] == 1
+
+            # Ensure eval_run_logs & eval_run_results still reference eval_runs(job_id), not a temp table
+            for tbl in ("eval_run_logs", "eval_run_results"):
+                tbl_sql = c.execute(
+                    "SELECT sql FROM sqlite_master WHERE type='table' AND name=?", (tbl,)
+                ).fetchone()["sql"]
+                assert "REFERENCES eval_runs(job_id)" in tbl_sql
+            for tbl in ("eval_cases", "eval_runs", "eval_run_results"):
+                tbl_sql = c.execute(
+                    "SELECT sql FROM sqlite_master WHERE type='table' AND name=?", (tbl,)
+                ).fetchone()["sql"]
+                assert "REFERENCES eval_suites(id)" in tbl_sql
+
+        # Creating a run and recording a result works cleanly now
+        created = db.create_run(job_id="job_2", project_id="p1", env="dev", suite_id="s1")
+        assert created["run_number"] == 2
+        db.record_case_result(
+            suite_id="s1",
+            case_id="B009",
+            env="dev",
+            job_id="job_2",
+            record={"id": "B009", "turns": [], "eval_review": {"status": "PASS", "score": 1.0, "notes": "ok"}},
+        )
+        db.append_run_log("job_2", 1, "ok2")
+        assert db.get_run("job_1")["name"] == "Run 1"
+        assert db.get_run("job_2")["name"] == "Run 2"
+
+        # Deleting s1 cascades cleanly to all child tables
+        assert db.delete_suite("s1") is True
+        with db._connect() as c:
+            assert c.execute("SELECT COUNT(*) FROM eval_cases WHERE suite_id = 's1'").fetchone()[0] == 0
+            assert c.execute("SELECT COUNT(*) FROM eval_runs WHERE suite_id = 's1'").fetchone()[0] == 0
+            assert c.execute("SELECT COUNT(*) FROM eval_run_results WHERE suite_id = 's1'").fetchone()[0] == 0
+            assert c.execute("SELECT COUNT(*) FROM eval_run_logs WHERE job_id IN ('job_1','job_2')").fetchone()[0] == 0
+    finally:
+        db.close()
+
+    # Second startup is idempotent
+    db2 = AskWorkbenchDB(db_path)
+    try:
+        with db2._connect() as c:
+            assert c.execute("PRAGMA foreign_keys").fetchone()[0] == 1
+            assert c.execute("PRAGMA legacy_alter_table").fetchone()[0] == 0
+    finally:
+        db2.close()
+
+
+def test_sqlite_run_index_migration_preserves_fk_and_restores_pragmas(tmp_path: Path) -> None:
+    db_path = tmp_path / "v1_no_run_index.db"
+    now = time.time()
+    conn = sqlite3.connect(str(db_path))
+    conn.executescript(
+        """
+        PRAGMA user_version = 1;
+        CREATE TABLE projects (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            active_env TEXT NOT NULL DEFAULT 'dev',
+            created_at REAL NOT NULL,
+            updated_at REAL NOT NULL
+        );
+        CREATE TABLE project_environments (
+            project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+            env TEXT NOT NULL,
+            repo_path TEXT NOT NULL DEFAULT '',
+            endpoint_config_json TEXT NOT NULL DEFAULT '{}',
+            PRIMARY KEY (project_id, env)
+        );
+        CREATE TABLE eval_suites (
+            id TEXT PRIMARY KEY,
+            project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+            env TEXT NOT NULL,
+            slug TEXT NOT NULL,
+            name TEXT NOT NULL,
+            description TEXT NOT NULL DEFAULT '',
+            config_json TEXT NOT NULL DEFAULT '{}',
+            rubric_md TEXT NOT NULL DEFAULT '',
+            excel_mapping_json TEXT NOT NULL DEFAULT '{}',
+            source_xlsx_name TEXT NOT NULL DEFAULT '',
+            is_default INTEGER NOT NULL DEFAULT 0,
+            next_run_number INTEGER NOT NULL DEFAULT 1,
+            created_at REAL NOT NULL,
+            updated_at REAL NOT NULL,
+            UNIQUE (project_id, slug)
+        );
+        CREATE TABLE eval_cases (
+            suite_id TEXT NOT NULL REFERENCES eval_suites(id) ON DELETE CASCADE,
+            case_id TEXT NOT NULL,
+            sort_order INTEGER NOT NULL DEFAULT 0,
+            first_question TEXT NOT NULL DEFAULT '',
+            turn_count INTEGER NOT NULL DEFAULT 1,
+            turns_json TEXT NOT NULL DEFAULT '[]',
+            tags_json TEXT NOT NULL DEFAULT '[]',
+            updated_at REAL NOT NULL,
+            archived_at REAL,
+            PRIMARY KEY (suite_id, case_id)
+        );
+        CREATE TABLE eval_runs (
+            job_id TEXT PRIMARY KEY,
+            project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+            env TEXT NOT NULL,
+            suite_id TEXT NOT NULL REFERENCES eval_suites(id) ON DELETE CASCADE,
+            name TEXT NOT NULL DEFAULT '',
+            run_number INTEGER NOT NULL DEFAULT 0,
+            status TEXT NOT NULL DEFAULT 'running',
+            exit_code INTEGER,
+            endpoint TEXT NOT NULL DEFAULT '',
+            command_json TEXT NOT NULL DEFAULT '[]',
+            summary_json TEXT NOT NULL DEFAULT '{}',
+            runs_requested INTEGER NOT NULL DEFAULT 1,
+            case_ids_filter TEXT NOT NULL DEFAULT '',
+            pinned INTEGER NOT NULL DEFAULT 0,
+            git_sha TEXT NOT NULL DEFAULT '',
+            triggered_by TEXT NOT NULL DEFAULT '',
+            config_snapshot_json TEXT NOT NULL DEFAULT '{}',
+            rubric_snapshot_md TEXT NOT NULL DEFAULT '',
+            started_at REAL NOT NULL,
+            finished_at REAL
+        );
+        CREATE TABLE eval_run_results (
+            job_id TEXT NOT NULL REFERENCES eval_runs(job_id) ON DELETE CASCADE,
+            suite_id TEXT NOT NULL REFERENCES eval_suites(id) ON DELETE CASCADE,
+            case_id TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'PENDING_REVIEW',
+            score REAL NOT NULL DEFAULT 0.0,
+            comment TEXT NOT NULL DEFAULT '',
+            result_json TEXT NOT NULL DEFAULT '{}',
+            updated_at REAL NOT NULL,
+            PRIMARY KEY (job_id, case_id)
+        );
+        CREATE TABLE eval_latest_results (
+            suite_id TEXT NOT NULL REFERENCES eval_suites(id) ON DELETE CASCADE,
+            env TEXT NOT NULL DEFAULT 'dev',
+            case_id TEXT NOT NULL,
+            job_id TEXT,
+            status TEXT NOT NULL DEFAULT 'PENDING_REVIEW',
+            score REAL NOT NULL DEFAULT 0.0,
+            notes TEXT NOT NULL DEFAULT '',
+            result_json TEXT NOT NULL DEFAULT '{}',
+            updated_at REAL NOT NULL,
+            PRIMARY KEY (suite_id, env, case_id)
+        );
+        CREATE TABLE eval_run_logs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            job_id TEXT NOT NULL REFERENCES eval_runs(job_id) ON DELETE CASCADE,
+            seq INTEGER NOT NULL,
+            line TEXT NOT NULL
+        );
+        """
+    )
+    conn.execute("INSERT INTO projects VALUES ('p1', 'Proj', 'dev', ?, ?)", (now, now))
+    conn.execute("INSERT INTO eval_suites(id, project_id, env, slug, name, created_at, updated_at) VALUES ('s1', 'p1', 'dev', 'default', 'Default', ?, ?)", (now, now))
+    conn.execute("INSERT INTO eval_runs(job_id, project_id, env, suite_id, name, run_number, status, started_at) VALUES ('j1', 'p1', 'dev', 's1', 'Run 1', 1, 'completed', ?)", (now,))
+    conn.execute("INSERT INTO eval_run_results VALUES ('j1', 's1', 'C1', 'PASS', 1.0, 'legacy note', '{}', ?)", (now,))
+    conn.commit()
+    conn.close()
+
+    db = AskWorkbenchDB(db_path)
+    try:
+        with db._connect() as c:
+            assert c.execute("PRAGMA foreign_keys").fetchone()[0] == 1
+            assert c.execute("PRAGMA legacy_alter_table").fetchone()[0] == 0
+            assert c.execute("PRAGMA foreign_key_check").fetchall() == []
+            row = c.execute("SELECT run_index, notes FROM eval_run_results WHERE job_id='j1'").fetchone()
+            assert row["run_index"] == 1
+            assert row["notes"] == "legacy note"
+    finally:
+        db.close()
+

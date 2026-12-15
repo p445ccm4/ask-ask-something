@@ -890,13 +890,11 @@ class AskWorkbenchDB:
             for row in conn.execute("PRAGMA table_info(eval_run_results)").fetchall()
         }
         if "run_index" not in res_cols:
-            if conn.in_transaction:
-                conn.commit()
-            conn.execute("PRAGMA foreign_keys=OFF;")
-            try:
-                legacy_notes_col = "comment" if "comment" in res_cols else "notes"
-                conn.execute("ALTER TABLE eval_run_results RENAME TO eval_run_results_legacy")
-                conn.execute(
+            legacy_notes_col = "comment" if "comment" in res_cols else "notes"
+
+            def _rebuild_run_results_with_run_index(c: sqlite3.Connection) -> None:
+                c.execute("ALTER TABLE eval_run_results RENAME TO eval_run_results_legacy")
+                c.execute(
                     """
                     CREATE TABLE eval_run_results (
                         job_id TEXT NOT NULL REFERENCES eval_runs(job_id) ON DELETE CASCADE,
@@ -912,7 +910,7 @@ class AskWorkbenchDB:
                     )
                     """
                 )
-                conn.execute(
+                c.execute(
                     f"""
                     INSERT INTO eval_run_results(
                         job_id, run_index, suite_id, case_id, status, score, notes, result_json, updated_at
@@ -921,9 +919,9 @@ class AskWorkbenchDB:
                     FROM eval_run_results_legacy
                     """
                 )
-                conn.execute("DROP TABLE eval_run_results_legacy")
-            finally:
-                conn.execute("PRAGMA foreign_keys=ON;")
+                c.execute("DROP TABLE eval_run_results_legacy")
+
+            self._run_legacy_alter_rebuild_locked(conn, _rebuild_run_results_with_run_index)
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_eval_run_results_job_case ON eval_run_results(job_id, case_id, run_index)"
         )
@@ -961,12 +959,9 @@ class AskWorkbenchDB:
         )
         needs_latest_rebuild = "env" not in latest_cols
         if needs_suite_rebuild or needs_latest_rebuild or user_version < 3:
-            if conn.in_transaction:
-                conn.commit()
-            conn.execute("PRAGMA foreign_keys=OFF;")
-            try:
+            def _rebuild_v3_tables(c: sqlite3.Connection) -> None:
                 if needs_suite_rebuild:
-                    all_suites = conn.execute(
+                    all_suites = c.execute(
                         """
                         SELECT * FROM eval_suites
                         ORDER BY project_id ASC, is_default DESC, updated_at DESC, created_at ASC, id ASC
@@ -996,9 +991,9 @@ class AskWorkbenchDB:
                             )
                             renamed_rows.append((str(sr["id"]), cand_slug, new_name))
 
-                    conn.execute("DROP INDEX IF EXISTS idx_eval_suites_proj_env")
-                    conn.execute("ALTER TABLE eval_suites RENAME TO eval_suites_legacy")
-                    conn.execute(
+                    c.execute("DROP INDEX IF EXISTS idx_eval_suites_proj_env")
+                    c.execute("ALTER TABLE eval_suites RENAME TO eval_suites_legacy")
+                    c.execute(
                         """
                         CREATE TABLE eval_suites (
                             id TEXT PRIMARY KEY,
@@ -1020,11 +1015,11 @@ class AskWorkbenchDB:
                         """
                     )
                     for sid, new_slug, new_name in renamed_rows:
-                        conn.execute(
+                        c.execute(
                             "UPDATE eval_suites_legacy SET slug = ?, name = ? WHERE id = ?",
                             (new_slug, new_name, sid),
                         )
-                    conn.execute(
+                    c.execute(
                         """
                         INSERT INTO eval_suites(
                             id, project_id, env, slug, name, description,
@@ -1037,12 +1032,12 @@ class AskWorkbenchDB:
                         FROM eval_suites_legacy
                         """
                     )
-                    conn.execute("DROP TABLE eval_suites_legacy")
+                    c.execute("DROP TABLE eval_suites_legacy")
 
                 if needs_latest_rebuild:
-                    conn.execute("DROP INDEX IF EXISTS idx_eval_latest_status")
-                    conn.execute("ALTER TABLE eval_latest_results RENAME TO eval_latest_results_legacy")
-                    conn.execute(
+                    c.execute("DROP INDEX IF EXISTS idx_eval_latest_status")
+                    c.execute("ALTER TABLE eval_latest_results RENAME TO eval_latest_results_legacy")
+                    c.execute(
                         """
                         CREATE TABLE eval_latest_results (
                             suite_id TEXT NOT NULL REFERENCES eval_suites(id) ON DELETE CASCADE,
@@ -1058,7 +1053,7 @@ class AskWorkbenchDB:
                         )
                         """
                     )
-                    conn.execute(
+                    c.execute(
                         """
                         INSERT INTO eval_latest_results(
                             suite_id, env, case_id, job_id, status, score, notes, result_json, updated_at
@@ -1074,10 +1069,12 @@ class AskWorkbenchDB:
                         FROM eval_latest_results_legacy old
                         """
                     )
-                    conn.execute("DROP TABLE eval_latest_results_legacy")
-            finally:
-                conn.execute("PRAGMA foreign_keys=ON;")
+                    c.execute("DROP TABLE eval_latest_results_legacy")
+
+            self._run_legacy_alter_rebuild_locked(conn, _rebuild_v3_tables)
             conn.execute("PRAGMA user_version = 3")
+
+        self._repair_legacy_fk_references_locked(conn)
 
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_eval_suites_proj ON eval_suites(project_id, updated_at DESC)"
@@ -1085,6 +1082,208 @@ class AskWorkbenchDB:
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_eval_latest_status ON eval_latest_results(suite_id, env, status, case_id)"
         )
+
+    def _run_legacy_alter_rebuild_locked(
+        self,
+        conn: sqlite3.Connection,
+        fn: Any,
+    ) -> None:
+        """Atomically run a table-rename rebuild with FK checks disabled and legacy_alter_table enabled.
+
+        SQLite ignores PRAGMA foreign_keys changes inside an active transaction, so any
+        pending transaction is committed before toggling pragmas and again before restoring them.
+        """
+        if conn.in_transaction:
+            conn.commit()
+        conn.execute("PRAGMA foreign_keys=OFF;")
+        conn.execute("PRAGMA legacy_alter_table=ON;")
+        try:
+            conn.execute("BEGIN IMMEDIATE;")
+            fn(conn)
+            if conn.in_transaction:
+                conn.commit()
+        except Exception:
+            if conn.in_transaction:
+                conn.rollback()
+            raise
+        finally:
+            if conn.in_transaction:
+                conn.commit()
+            conn.execute("PRAGMA legacy_alter_table=OFF;")
+            conn.execute("PRAGMA foreign_keys=ON;")
+
+    def _repair_legacy_fk_references_locked(self, conn: sqlite3.Connection) -> None:
+        """Idempotently repair tables whose DDL foreign keys were rewritten to *_legacy tables."""
+        legacy_ref_re = re.compile(
+            r'REFERENCES\s+["\']?(?:\w+_legacy|_repair_tmp_\w+)["\']?',
+            re.IGNORECASE,
+        )
+        broken_tables: set[str] = set()
+        for row in conn.execute(
+            "SELECT name, sql FROM sqlite_master WHERE type = 'table' AND sql IS NOT NULL"
+        ).fetchall():
+            if legacy_ref_re.search(str(row["sql"])):
+                broken_tables.add(str(row["name"]))
+        if not broken_tables:
+            return
+
+        def _rebuild_broken(c: sqlite3.Connection) -> None:
+            if "eval_cases" in broken_tables:
+                cols = (
+                    "suite_id, case_id, sort_order, first_question, turn_count, "
+                    "turns_json, tags_json, updated_at, archived_at"
+                )
+                c.execute("DROP TABLE IF EXISTS _repair_tmp_eval_cases")
+                c.execute("ALTER TABLE eval_cases RENAME TO _repair_tmp_eval_cases")
+                c.execute(
+                    """
+                    CREATE TABLE eval_cases (
+                        suite_id TEXT NOT NULL REFERENCES eval_suites(id) ON DELETE CASCADE,
+                        case_id TEXT NOT NULL,
+                        sort_order INTEGER NOT NULL DEFAULT 0,
+                        first_question TEXT NOT NULL DEFAULT '',
+                        turn_count INTEGER NOT NULL DEFAULT 1,
+                        turns_json TEXT NOT NULL DEFAULT '[]',
+                        tags_json TEXT NOT NULL DEFAULT '[]',
+                        updated_at REAL NOT NULL,
+                        archived_at REAL,
+                        PRIMARY KEY (suite_id, case_id)
+                    )
+                    """
+                )
+                c.execute(
+                    f"INSERT INTO eval_cases({cols}) SELECT {cols} FROM _repair_tmp_eval_cases"
+                )
+                c.execute("DROP TABLE _repair_tmp_eval_cases")
+                c.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_eval_cases_order ON eval_cases(suite_id, sort_order, case_id)"
+                )
+                c.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_eval_cases_archived ON eval_cases(suite_id, archived_at, sort_order, case_id)"
+                )
+
+            if "eval_runs" in broken_tables:
+                cols = (
+                    "job_id, project_id, env, suite_id, name, run_number, status, exit_code, "
+                    "endpoint, command_json, summary_json, runs_requested, case_ids_filter, "
+                    "pinned, git_sha, triggered_by, config_snapshot_json, rubric_snapshot_md, "
+                    "started_at, finished_at"
+                )
+                c.execute("DROP TABLE IF EXISTS _repair_tmp_eval_runs")
+                c.execute("ALTER TABLE eval_runs RENAME TO _repair_tmp_eval_runs")
+                c.execute(
+                    """
+                    CREATE TABLE eval_runs (
+                        job_id TEXT PRIMARY KEY,
+                        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                        env TEXT NOT NULL CHECK(env IN ('sbx','dev','uat','prod')),
+                        suite_id TEXT NOT NULL REFERENCES eval_suites(id) ON DELETE CASCADE,
+                        name TEXT NOT NULL DEFAULT '',
+                        run_number INTEGER NOT NULL DEFAULT 0,
+                        status TEXT NOT NULL DEFAULT 'running',
+                        exit_code INTEGER,
+                        endpoint TEXT NOT NULL DEFAULT '',
+                        command_json TEXT NOT NULL DEFAULT '[]',
+                        summary_json TEXT NOT NULL DEFAULT '{}',
+                        runs_requested INTEGER NOT NULL DEFAULT 1,
+                        case_ids_filter TEXT NOT NULL DEFAULT '',
+                        pinned INTEGER NOT NULL DEFAULT 0,
+                        git_sha TEXT NOT NULL DEFAULT '',
+                        triggered_by TEXT NOT NULL DEFAULT '',
+                        config_snapshot_json TEXT NOT NULL DEFAULT '{}',
+                        rubric_snapshot_md TEXT NOT NULL DEFAULT '',
+                        started_at REAL NOT NULL,
+                        finished_at REAL
+                    )
+                    """
+                )
+                c.execute(
+                    f"INSERT INTO eval_runs({cols}) SELECT {cols} FROM _repair_tmp_eval_runs"
+                )
+                c.execute("DROP TABLE _repair_tmp_eval_runs")
+                c.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_eval_runs_suite ON eval_runs(suite_id, started_at DESC)"
+                )
+
+            if "eval_run_results" in broken_tables:
+                cols = "job_id, run_index, suite_id, case_id, status, score, notes, result_json, updated_at"
+                c.execute("DROP TABLE IF EXISTS _repair_tmp_eval_run_results")
+                c.execute("ALTER TABLE eval_run_results RENAME TO _repair_tmp_eval_run_results")
+                c.execute(
+                    """
+                    CREATE TABLE eval_run_results (
+                        job_id TEXT NOT NULL REFERENCES eval_runs(job_id) ON DELETE CASCADE,
+                        run_index INTEGER NOT NULL DEFAULT 1,
+                        suite_id TEXT NOT NULL REFERENCES eval_suites(id) ON DELETE CASCADE,
+                        case_id TEXT NOT NULL,
+                        status TEXT NOT NULL DEFAULT 'PENDING_REVIEW',
+                        score REAL NOT NULL DEFAULT 0.0,
+                        notes TEXT NOT NULL DEFAULT '',
+                        result_json TEXT NOT NULL DEFAULT '{}',
+                        updated_at REAL NOT NULL,
+                        PRIMARY KEY (job_id, run_index, case_id)
+                    )
+                    """
+                )
+                c.execute(
+                    f"INSERT INTO eval_run_results({cols}) SELECT {cols} FROM _repair_tmp_eval_run_results"
+                )
+                c.execute("DROP TABLE _repair_tmp_eval_run_results")
+                c.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_eval_run_results_job_case ON eval_run_results(job_id, case_id, run_index)"
+                )
+
+            if "eval_latest_results" in broken_tables:
+                cols = "suite_id, env, case_id, job_id, status, score, notes, result_json, updated_at"
+                c.execute("DROP TABLE IF EXISTS _repair_tmp_eval_latest_results")
+                c.execute("ALTER TABLE eval_latest_results RENAME TO _repair_tmp_eval_latest_results")
+                c.execute(
+                    """
+                    CREATE TABLE eval_latest_results (
+                        suite_id TEXT NOT NULL REFERENCES eval_suites(id) ON DELETE CASCADE,
+                        env TEXT NOT NULL DEFAULT 'dev' CHECK(env IN ('sbx','dev','uat','prod')),
+                        case_id TEXT NOT NULL,
+                        job_id TEXT,
+                        status TEXT NOT NULL DEFAULT 'PENDING_REVIEW',
+                        score REAL NOT NULL DEFAULT 0.0,
+                        notes TEXT NOT NULL DEFAULT '',
+                        result_json TEXT NOT NULL DEFAULT '{}',
+                        updated_at REAL NOT NULL,
+                        PRIMARY KEY (suite_id, env, case_id)
+                    )
+                    """
+                )
+                c.execute(
+                    f"INSERT INTO eval_latest_results({cols}) SELECT {cols} FROM _repair_tmp_eval_latest_results"
+                )
+                c.execute("DROP TABLE _repair_tmp_eval_latest_results")
+                c.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_eval_latest_status ON eval_latest_results(suite_id, env, status, case_id)"
+                )
+
+            if "eval_run_logs" in broken_tables:
+                cols = "id, job_id, seq, line"
+                c.execute("DROP TABLE IF EXISTS _repair_tmp_eval_run_logs")
+                c.execute("ALTER TABLE eval_run_logs RENAME TO _repair_tmp_eval_run_logs")
+                c.execute(
+                    """
+                    CREATE TABLE eval_run_logs (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        job_id TEXT NOT NULL REFERENCES eval_runs(job_id) ON DELETE CASCADE,
+                        seq INTEGER NOT NULL,
+                        line TEXT NOT NULL
+                    )
+                    """
+                )
+                c.execute(
+                    f"INSERT INTO eval_run_logs({cols}) SELECT {cols} FROM _repair_tmp_eval_run_logs"
+                )
+                c.execute("DROP TABLE _repair_tmp_eval_run_logs")
+                c.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_eval_run_logs_job_seq ON eval_run_logs(job_id, seq)"
+                )
+
+        self._run_legacy_alter_rebuild_locked(conn, _rebuild_broken)
 
     def migrate_simplified_eval_data(self) -> dict[str, int]:
         """Publicly trigger idempotent migration stripping assertions/checks and normalizing notes."""
