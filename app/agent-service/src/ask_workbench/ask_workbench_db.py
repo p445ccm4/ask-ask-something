@@ -21,6 +21,21 @@ SCORE_BY_STATUS: dict[str, float] = {
     "FAIL": 0.0,
 }
 
+DEFAULT_EVAL_CONCURRENCY = 50
+MIN_EVAL_CONCURRENCY = 1
+MAX_EVAL_CONCURRENCY = 200
+VALID_THEMES: tuple[str, ...] = ("light", "dark", "system")
+DEFAULT_THEME = "system"
+
+
+def strip_suite_concurrency(config: dict[str, Any] | None) -> dict[str, Any]:
+    """Return a shallow copy of suite config with any legacy per-suite concurrency removed."""
+    if not isinstance(config, dict):
+        return {}
+    if "concurrency" not in config:
+        return dict(config)
+    return {k: v for k, v in config.items() if k != "concurrency"}
+
 
 def score_from_status(status: str) -> float:
     """Deterministically map PASS/PARTIAL/FAIL status to numeric score."""
@@ -758,8 +773,15 @@ class AskWorkbenchDB:
                 );
                 CREATE INDEX IF NOT EXISTS idx_eval_run_logs_job_seq
                     ON eval_run_logs(job_id, seq);
+
+                CREATE TABLE IF NOT EXISTS app_settings (
+                    key TEXT PRIMARY KEY,
+                    value_json TEXT NOT NULL,
+                    updated_at REAL NOT NULL
+                );
                 """
             )
+            self._seed_default_app_settings_locked(conn)
             self._migrate_existing_tables_locked(conn)
 
     def _migrate_existing_tables_locked(self, conn: sqlite3.Connection) -> None:
@@ -1083,6 +1105,18 @@ class AskWorkbenchDB:
             "CREATE INDEX IF NOT EXISTS idx_eval_latest_status ON eval_latest_results(suite_id, env, status, case_id)"
         )
 
+        suite_cfg_rows = conn.execute(
+            "SELECT id, config_json FROM eval_suites WHERE config_json LIKE '%concurrency%'"
+        ).fetchall()
+        for sr in suite_cfg_rows:
+            cfg = self._safe_json_obj(sr["config_json"])
+            if "concurrency" in cfg:
+                cleaned_cfg = strip_suite_concurrency(cfg)
+                conn.execute(
+                    "UPDATE eval_suites SET config_json = ? WHERE id = ?",
+                    (json.dumps(cleaned_cfg, ensure_ascii=False), sr["id"]),
+                )
+
     def _run_legacy_alter_rebuild_locked(
         self,
         conn: sqlite3.Connection,
@@ -1284,6 +1318,90 @@ class AskWorkbenchDB:
                 )
 
         self._run_legacy_alter_rebuild_locked(conn, _rebuild_broken)
+
+    def _seed_default_app_settings_locked(self, conn: sqlite3.Connection) -> None:
+        now = time.time()
+        defaults = {
+            "eval_concurrency": DEFAULT_EVAL_CONCURRENCY,
+            "theme": DEFAULT_THEME,
+        }
+        for key, val in defaults.items():
+            conn.execute(
+                "INSERT OR IGNORE INTO app_settings(key, value_json, updated_at) VALUES (?, ?, ?)",
+                (key, json.dumps(val), now),
+            )
+
+    @staticmethod
+    def _validate_eval_concurrency(value: Any) -> int:
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ValueError(
+                f"eval_concurrency must be an integer between {MIN_EVAL_CONCURRENCY} and {MAX_EVAL_CONCURRENCY}."
+            )
+        if value < MIN_EVAL_CONCURRENCY or value > MAX_EVAL_CONCURRENCY:
+            raise ValueError(
+                f"eval_concurrency must be between {MIN_EVAL_CONCURRENCY} and {MAX_EVAL_CONCURRENCY}."
+            )
+        return value
+
+    @staticmethod
+    def _validate_theme(value: Any) -> str:
+        if not isinstance(value, str) or value not in VALID_THEMES:
+            raise ValueError(f"theme must be one of {VALID_THEMES}.")
+        return value
+
+    def get_app_settings(self) -> dict[str, Any]:
+        with self._connect() as conn:
+            rows = conn.execute("SELECT key, value_json FROM app_settings").fetchall()
+            raw_map = {r["key"]: r["value_json"] for r in rows}
+
+        eval_conc = DEFAULT_EVAL_CONCURRENCY
+        if "eval_concurrency" in raw_map:
+            try:
+                parsed = json.loads(raw_map["eval_concurrency"])
+                eval_conc = self._validate_eval_concurrency(int(parsed) if isinstance(parsed, (int, float)) and not isinstance(parsed, bool) else parsed)
+            except Exception:
+                eval_conc = DEFAULT_EVAL_CONCURRENCY
+
+        theme = DEFAULT_THEME
+        if "theme" in raw_map:
+            try:
+                parsed_theme = json.loads(raw_map["theme"])
+                theme = self._validate_theme(parsed_theme)
+            except Exception:
+                theme = DEFAULT_THEME
+
+        return {
+            "eval_concurrency": eval_conc,
+            "theme": theme,
+        }
+
+    def get_eval_concurrency(self) -> int:
+        return int(self.get_app_settings()["eval_concurrency"])
+
+    def update_app_settings(
+        self,
+        *,
+        eval_concurrency: int | None = None,
+        theme: str | None = None,
+    ) -> dict[str, Any]:
+        updates: dict[str, Any] = {}
+        if eval_concurrency is not None:
+            updates["eval_concurrency"] = self._validate_eval_concurrency(eval_concurrency)
+        if theme is not None:
+            updates["theme"] = self._validate_theme(theme)
+        if updates:
+            now = time.time()
+            with self._connect() as conn:
+                for key, val in updates.items():
+                    conn.execute(
+                        """
+                        INSERT INTO app_settings(key, value_json, updated_at)
+                        VALUES (?, ?, ?)
+                        ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at
+                        """,
+                        (key, json.dumps(val), now),
+                    )
+        return self.get_app_settings()
 
     def migrate_simplified_eval_data(self) -> dict[str, int]:
         """Publicly trigger idempotent migration stripping assertions/checks and normalizing notes."""
@@ -1905,7 +2023,7 @@ class AskWorkbenchDB:
                 next_name = name.strip() if name.strip() else existing_row["name"]
                 next_desc = description if description is not None else existing_row["description"]
                 next_cfg = (
-                    json.dumps(config, ensure_ascii=False)
+                    json.dumps(strip_suite_concurrency(config), ensure_ascii=False)
                     if config is not None
                     else existing_row["config_json"]
                 )
@@ -1978,7 +2096,7 @@ class AskWorkbenchDB:
                     final_slug,
                     name.strip() or final_slug,
                     description or "",
-                    json.dumps(config or {}, ensure_ascii=False),
+                    json.dumps(strip_suite_concurrency(config), ensure_ascii=False),
                     rubric_md or "",
                     json.dumps(excel_mapping or {}, ensure_ascii=False),
                     source_xlsx_name or "",
