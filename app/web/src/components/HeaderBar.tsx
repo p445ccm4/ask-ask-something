@@ -12,12 +12,11 @@ import {
   FolderPlus,
   GitBranch,
   LayoutGrid,
-  Monitor,
-  Moon,
+  Settings,
   Settings2,
   Sparkles,
-  Sun,
 } from "lucide-react";
+import { AppSettingsModal } from "@/components/AppSettingsModal";
 import { useOptionalProjects } from "@/components/ProjectsProvider";
 import {
   APP_UI_VERSION,
@@ -29,14 +28,6 @@ import {
   getNewProjectHref,
   getProjectHref,
 } from "@/lib/projectSelection";
-import {
-  applyThemeToDocument,
-  getSystemPrefersDark,
-  readStoredThemePreference,
-  resolveThemePreference,
-  writeStoredThemePreference,
-  type ThemePreference,
-} from "@/lib/theme";
 import {
   ENV_LABELS,
   ENV_ORDER,
@@ -63,16 +54,6 @@ function isPlainLeftClick(e: React.MouseEvent<HTMLAnchorElement>): boolean {
   );
 }
 
-const THEME_OPTIONS: Array<{
-  value: ThemePreference;
-  label: string;
-  Icon: typeof Sun;
-}> = [
-  { value: "light", label: "Light", Icon: Sun },
-  { value: "dark", label: "Dark", Icon: Moon },
-  { value: "system", label: "System", Icon: Monitor },
-];
-
 export function HeaderBar({
   currentRoute = "project",
   projects,
@@ -86,39 +67,8 @@ export function HeaderBar({
 }: HeaderBarProps) {
   const [switcherOpen, setSwitcherOpen] = useState(false);
   const switcherRef = useRef<HTMLDivElement | null>(null);
-  const [themeMenuOpen, setThemeMenuOpen] = useState(false);
-  const themeMenuRef = useRef<HTMLDivElement | null>(null);
+  const [settingsOpen, setSettingsOpen] = useState(false);
   const projectsCtx = useOptionalProjects();
-  const [fallbackThemePref, setFallbackThemePref] =
-    useState<ThemePreference>("system");
-  const [fallbackHydrated, setFallbackHydrated] = useState(false);
-  const [fallbackSystemDark, setFallbackSystemDark] = useState(false);
-
-  useEffect(() => {
-    if (projectsCtx) return;
-    setFallbackThemePref(readStoredThemePreference());
-    setFallbackSystemDark(getSystemPrefersDark());
-    setFallbackHydrated(true);
-  }, [projectsCtx]);
-
-  const themeHydrated = projectsCtx ? projectsCtx.themeHydrated : fallbackHydrated;
-  const themePreference = projectsCtx
-    ? projectsCtx.themePreference
-    : fallbackThemePref;
-  const resolvedTheme = projectsCtx
-    ? projectsCtx.resolvedTheme
-    : resolveThemePreference(fallbackThemePref, fallbackSystemDark);
-
-  const handleSelectTheme = (next: ThemePreference) => {
-    if (projectsCtx) {
-      projectsCtx.setThemePreference(next);
-    } else {
-      setFallbackThemePref(next);
-      writeStoredThemePreference(next);
-      applyThemeToDocument(resolveThemePreference(next, getSystemPrefersDark()));
-    }
-    setThemeMenuOpen(false);
-  };
 
   const resolvedHostVersion =
     hostVersion !== undefined ? hostVersion : projectsCtx?.hostVersion ?? null;
@@ -150,29 +100,6 @@ export function HeaderBar({
     };
   }, [switcherOpen]);
 
-  useEffect(() => {
-    if (!themeMenuOpen) return;
-    const handlePointerDown = (e: MouseEvent) => {
-      if (
-        themeMenuRef.current &&
-        !themeMenuRef.current.contains(e.target as Node)
-      ) {
-        setThemeMenuOpen(false);
-      }
-    };
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        setThemeMenuOpen(false);
-      }
-    };
-    document.addEventListener("mousedown", handlePointerDown);
-    document.addEventListener("keydown", handleKeyDown);
-    return () => {
-      document.removeEventListener("mousedown", handlePointerDown);
-      document.removeEventListener("keydown", handleKeyDown);
-    };
-  }, [themeMenuOpen]);
-
   const activeProject =
     projects.find((p) => p.id === activeProjectId) || null;
   const repoEnvs = getRepoEnvs(activeProject);
@@ -188,7 +115,8 @@ export function HeaderBar({
   const hasChanges = dirtyCount > 0 || unpushedCount > 0;
 
   return (
-    <header className="app-header flex-wrap px-5 py-2.5 shadow-2xs">
+    <>
+      <header className="app-header flex-wrap px-5 py-2.5 shadow-2xs">
       {/* Left: Brand + Route-Specific Controls */}
       <div className="flex flex-wrap items-center gap-3">
         {/* Brand lockup (links to Home Project Picker) */}
@@ -515,107 +443,38 @@ export function HeaderBar({
           </Link>
         )}
 
-        {/* Theme Selector (Light / Dark / System) */}
-        <div ref={themeMenuRef} className="relative">
-          {(() => {
-            const activeOption = themeHydrated
-              ? THEME_OPTIONS.find((opt) => opt.value === themePreference) ??
-                THEME_OPTIONS[2]
-              : null;
-            const TriggerIcon = activeOption ? activeOption.Icon : Monitor;
-            const triggerLabel = activeOption ? activeOption.label : "Theme";
-            const triggerTitle = !themeHydrated
-              ? "Change theme"
-              : themePreference === "system"
-              ? `Theme: System (${resolvedTheme === "dark" ? "Dark" : "Light"})`
-              : `Theme: ${triggerLabel}`;
-
-            return (
-              <>
-                <button
-                  type="button"
-                  aria-haspopup="menu"
-                  aria-expanded={themeMenuOpen}
-                  aria-label={triggerTitle}
-                  title={triggerTitle}
-                  onClick={() => {
-                    setSwitcherOpen(false);
-                    setThemeMenuOpen((prev) => !prev);
-                  }}
-                  className={`btn btn-sm gap-1.5 px-2 ${
-                    themeMenuOpen
-                      ? "border-solar-red bg-bea-canvas text-bea-text-strong"
-                      : "btn-secondary"
-                  }`}
-                >
-                  <TriggerIcon
-                    className={`size-3.5 shrink-0 ${
-                      themeHydrated && resolvedTheme === "dark"
-                        ? "text-solar-orange"
-                        : "text-bea-text-secondary"
-                    }`}
-                    aria-hidden="true"
-                  />
-                  <span className="hidden sm:inline">{triggerLabel}</span>
-                  <ChevronDown
-                    className={`size-3.5 shrink-0 text-bea-text-secondary transition-transform ${
-                      themeMenuOpen ? "rotate-180" : ""
-                    }`}
-                    aria-hidden="true"
-                  />
-                </button>
-
-                {themeMenuOpen && (
-                  <div
-                    role="menu"
-                    aria-label="Theme preference"
-                    className="dropdown-menu absolute right-0 z-40 mt-1.5 w-44 max-w-[calc(100vw-2rem)] p-1.5"
-                  >
-                    {THEME_OPTIONS.map(({ value, label, Icon }) => {
-                      const isSelected = themePreference === value;
-                      const itemTitle =
-                        value === "system"
-                          ? `Match OS appearance (currently ${
-                              resolvedTheme === "dark" ? "Dark" : "Light"
-                            })`
-                          : `Use ${label.toLowerCase()} theme`;
-                      return (
-                        <button
-                          key={value}
-                          type="button"
-                          role="menuitemradio"
-                          aria-checked={isSelected}
-                          title={itemTitle}
-                          onClick={() => handleSelectTheme(value)}
-                          className="dropdown-item cursor-pointer text-xs"
-                        >
-                          <span className="inline-flex min-w-0 items-center gap-2 leading-none">
-                            <Icon
-                              className={`size-3.5 shrink-0 ${
-                                isSelected
-                                  ? "text-solar-red"
-                                  : "text-bea-text-secondary"
-                              }`}
-                              aria-hidden="true"
-                            />
-                            <span className="truncate">{label}</span>
-                          </span>
-                          {isSelected && (
-                            <Check
-                              className="size-3.5 shrink-0 text-solar-red"
-                              aria-hidden="true"
-                            />
-                          )}
-                        </button>
-                      );
-                    })}
-                  </div>
-                )}
-              </>
-            );
-          })()}
-        </div>
+        {/* App-Wide Settings (Appearance & Eval Runner) */}
+        <button
+          type="button"
+          aria-haspopup="dialog"
+          aria-expanded={settingsOpen}
+          aria-label="App Settings"
+          title="App Settings (Appearance & Eval Concurrency)"
+          onClick={() => {
+            setSwitcherOpen(false);
+            setSettingsOpen(true);
+          }}
+          className={`btn btn-sm gap-1.5 px-2.5 ${
+            settingsOpen
+              ? "border-solar-red bg-bea-canvas text-bea-text-strong"
+              : "btn-secondary"
+          }`}
+        >
+          <Settings
+            className="size-3.5 shrink-0 text-bea-text-secondary"
+            aria-hidden="true"
+          />
+          <span className="hidden sm:inline">Settings</span>
+        </button>
       </div>
-    </header>
+      </header>
+
+      {settingsOpen && (
+        <AppSettingsModal
+          open={settingsOpen}
+          onClose={() => setSettingsOpen(false)}
+        />
+      )}
+    </>
   );
 }

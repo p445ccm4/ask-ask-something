@@ -31,6 +31,7 @@ const LEGACY_REMOVED_CONFIG_KEYS = [
   "response",
   "capture_session_state",
   "download_artifacts",
+  "concurrency",
 ] as const;
 
 interface SuiteModalProps {

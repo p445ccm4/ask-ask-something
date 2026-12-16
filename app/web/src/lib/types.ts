@@ -878,3 +878,8 @@ export type EvalJobSseEvent =
       message?: string;
       line?: string;
     };
+
+export interface AppSettings {
+  eval_concurrency: number;
+  theme: import("./theme").ThemePreference;
+}

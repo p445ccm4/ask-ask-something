@@ -5,8 +5,13 @@ import React, {
   useCallback,
   useContext,
   useEffect,
+  useRef,
   useState,
 } from "react";
+import {
+  DEFAULT_EVAL_CONCURRENCY,
+  normalizeAppSettings,
+} from "@/lib/appSettings";
 import { apiUrl } from "@/lib/basePath";
 import {
   THEME_STORAGE_KEY,
@@ -18,7 +23,11 @@ import {
   type ResolvedTheme,
   type ThemePreference,
 } from "@/lib/theme";
-import type { HostAppVersionInfo, ProjectSummary } from "@/lib/types";
+import type {
+  AppSettings,
+  HostAppVersionInfo,
+  ProjectSummary,
+} from "@/lib/types";
 
 interface ProjectsContextValue {
   projects: ProjectSummary[];
@@ -30,6 +39,9 @@ interface ProjectsContextValue {
   resolvedTheme: ResolvedTheme;
   themeHydrated: boolean;
   setThemePreference: (next: ThemePreference) => void;
+  evalConcurrency: number;
+  appSettingsLoading: boolean;
+  saveAppSettings: (patch: Partial<AppSettings>) => Promise<AppSettings>;
 }
 
 const ProjectsContext = createContext<ProjectsContextValue | null>(null);
@@ -47,8 +59,13 @@ export function ProjectsProvider({
   );
   const [themePreference, setThemePreferenceState] =
     useState<ThemePreference>("system");
+  const [evalConcurrency, setEvalConcurrency] = useState<number>(
+    DEFAULT_EVAL_CONCURRENCY
+  );
+  const [appSettingsLoading, setAppSettingsLoading] = useState(true);
   const [systemPrefersDark, setSystemPrefersDark] = useState(false);
   const [themeHydrated, setThemeHydrated] = useState(false);
+  const hasMutatedSettingsRef = useRef(false);
 
   const reloadProjects = useCallback(async (): Promise<
     ProjectSummary[] | null
@@ -127,7 +144,33 @@ export function ProjectsProvider({
     };
     window.addEventListener("storage", handleStorage);
 
+    const settingsController = new AbortController();
+    fetch(apiUrl("/api/settings"), { signal: settingsController.signal })
+      .then(async (res) => {
+        if (!res.ok) return;
+        const data = await res.json();
+        if (settingsController.signal.aborted || hasMutatedSettingsRef.current) {
+          return;
+        }
+        const normalized = normalizeAppSettings(data);
+        setEvalConcurrency(normalized.eval_concurrency);
+        setThemePreferenceState(normalized.theme);
+        writeStoredThemePreference(normalized.theme);
+        applyThemeToDocument(
+          resolveThemePreference(normalized.theme, getSystemPrefersDark())
+        );
+      })
+      .catch(() => {
+        // Fall back gracefully to localStorage theme & default concurrency if offline
+      })
+      .finally(() => {
+        if (!settingsController.signal.aborted) {
+          setAppSettingsLoading(false);
+        }
+      });
+
     return () => {
+      settingsController.abort();
       mediaQuery?.removeEventListener?.("change", handleMediaChange);
       window.removeEventListener("storage", handleStorage);
     };
@@ -144,12 +187,48 @@ export function ProjectsProvider({
   }, [themeHydrated, resolvedTheme]);
 
   const setThemePreference = useCallback((next: ThemePreference) => {
+    hasMutatedSettingsRef.current = true;
     setThemePreferenceState(next);
     writeStoredThemePreference(next);
     applyThemeToDocument(
       resolveThemePreference(next, getSystemPrefersDark())
     );
+    void fetch(apiUrl("/api/settings"), {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ theme: next }),
+    }).catch(() => {
+      // Local preference already applied; ignore transient API failure
+    });
   }, []);
+
+  const saveAppSettings = useCallback(
+    async (patch: Partial<AppSettings>): Promise<AppSettings> => {
+      hasMutatedSettingsRef.current = true;
+      const res = await fetch(apiUrl("/api/settings"), {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(patch),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        const msg =
+          typeof data?.detail === "string"
+            ? data.detail
+            : `Failed to save settings (${res.status})`;
+        throw new Error(msg);
+      }
+      const saved = normalizeAppSettings(data);
+      setEvalConcurrency(saved.eval_concurrency);
+      setThemePreferenceState(saved.theme);
+      writeStoredThemePreference(saved.theme);
+      applyThemeToDocument(
+        resolveThemePreference(saved.theme, getSystemPrefersDark())
+      );
+      return saved;
+    },
+    []
+  );
 
   return (
     <ProjectsContext.Provider
@@ -163,6 +242,9 @@ export function ProjectsProvider({
         resolvedTheme,
         themeHydrated,
         setThemePreference,
+        evalConcurrency,
+        appSettingsLoading,
+        saveAppSettings,
       }}
     >
       {children}
