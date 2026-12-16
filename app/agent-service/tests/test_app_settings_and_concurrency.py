@@ -4,6 +4,7 @@ import json
 import sqlite3
 import time
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -180,3 +181,126 @@ def test_upsert_suite_strips_per_suite_concurrency(tmp_path: Path) -> None:
         assert updated["config"]["timeout_seconds"] == 120
     finally:
         db.close()
+
+
+def test_settings_api_get_and_patch(tmp_path: Path) -> None:
+    from fastapi.testclient import TestClient
+
+    from ask_workbench.config import Settings
+    from ask_workbench.main import create_app
+
+    app = create_app(Settings(data_dir=tmp_path / "data"))
+    client = TestClient(app)
+
+    res = client.get("/settings")
+    assert res.status_code == 200
+    assert res.json() == {"eval_concurrency": 50, "theme": "system"}
+
+    res = client.patch("/settings", json={"eval_concurrency": 90, "theme": "dark"})
+    assert res.status_code == 200
+    assert res.json() == {"eval_concurrency": 90, "theme": "dark"}
+
+    # Invalid inputs rejected with 422
+    for bad_payload in (
+        {"eval_concurrency": 0},
+        {"eval_concurrency": 201},
+        {"eval_concurrency": True},
+        {"theme": "sepia"},
+    ):
+        bad_res = client.patch("/settings", json=bad_payload)
+        assert bad_res.status_code == 422
+
+    # Unchanged after rejected writes
+    res2 = client.get("/settings")
+    assert res2.status_code == 200
+    assert res2.json() == {"eval_concurrency": 90, "theme": "dark"}
+
+
+def test_load_suite_eval_config_uses_app_settings_concurrency(tmp_path: Path) -> None:
+    from ask_workbench import eval_runner
+
+    assert eval_runner.DEFAULT_CONCURRENCY == 50
+
+    db = AskWorkbenchDB(tmp_path / "app.db")
+    try:
+        db.create_project(
+            "Project 1",
+            {},
+            project_id="p1",
+            env_endpoints={"dev": {"endpoint": "https://example.invalid/chat", "auth": {"mode": "none"}}},
+        )
+        suite = db.upsert_suite("p1", "dev", "Suite 1", config={"judge": {"model": "gemini-4-argon"}})
+
+        # Even if raw DB somehow had a legacy concurrency key, loader ignores it and uses app_settings
+        with db._connect() as conn:  # noqa: SLF001
+            conn.execute(
+                "UPDATE eval_suites SET config_json = ? WHERE id = ?",
+                (json.dumps({"concurrency": 10, "judge": {"model": "gemini-4-argon"}}), suite["id"]),
+            )
+            conn.commit()
+
+        cfg, _ = eval_runner.load_suite_eval_config(db=db, suite_id=suite["id"])
+        assert cfg["concurrency"] == 50
+
+        db.update_app_settings(eval_concurrency=80)
+        cfg2, _ = eval_runner.load_suite_eval_config(db=db, suite_id=suite["id"])
+        assert cfg2["concurrency"] == 80
+
+        # Explicit one-off override (e.g. CLI --concurrency or run req) still honored
+        cfg3, _ = eval_runner.load_suite_eval_config(
+            db=db,
+            suite_id=suite["id"],
+            overrides={"concurrency": 25},
+        )
+        assert cfg3["concurrency"] == 25
+    finally:
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_agent_runner_run_eval_check_uses_app_settings_concurrency(tmp_path: Path) -> None:
+    from ask_workbench.agent_runner import build_host_tools
+    from ask_workbench.workspaces import ProjectEntry
+
+    db = AskWorkbenchDB(tmp_path / "app.db")
+    try:
+        db.create_project(
+            "Project 1",
+            {},
+            project_id="p1",
+            env_endpoints={"dev": {"endpoint": "https://example.invalid/chat", "auth": {"mode": "none"}}},
+        )
+        suite = db.upsert_suite("p1", "dev", "Suite 1", config={"judge": {"model": "gemini-4-argon"}})
+        proj = ProjectEntry(
+            id="p1",
+            name="Project 1",
+            active_env="dev",
+            environments={},
+            env_endpoints={"dev": {"endpoint": "https://example.invalid/chat"}},
+        )
+
+        captured_reqs: list[Any] = []
+
+        class _FakeEvalService:
+            def __init__(self, target_db: AskWorkbenchDB) -> None:
+                self.db = target_db
+
+            async def run_and_collect(self, _proj: Any, req: Any) -> dict[str, Any]:
+                captured_reqs.append(req)
+                return {"job_id": "job_fake", "runs_requested": req.runs, "summary": {}, "cases": []}
+
+        fake_svc = _FakeEvalService(db)
+        tools = {fn.__name__: fn for fn in build_host_tools(proj, fake_svc, "unsandboxed_auto")}  # type: ignore[arg-type]
+
+        # Even with runs >= 25, concurrency=None must NOT be overwritten to 25 (or 10)
+        await tools["run_eval_check"](case_ids="C-01", runs=30, suite_id=suite["id"])
+        assert len(captured_reqs) == 1
+        assert captured_reqs[0].concurrency is None
+
+        # Explicit per-call concurrency still passes through
+        await tools["run_eval_check"](case_ids="C-01", runs=30, concurrency=25, suite_id=suite["id"])
+        assert len(captured_reqs) == 2
+        assert captured_reqs[1].concurrency == 25
+    finally:
+        db.close()
+

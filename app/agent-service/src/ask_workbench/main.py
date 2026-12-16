@@ -11,7 +11,7 @@ from typing import Any, Literal
 from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, StreamingResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from ag_workbench.approval_broker import ApprovalBroker
 from ag_workbench.attachments import AttachmentStore
@@ -26,7 +26,14 @@ from ag_workbench.runner import (
 from ag_workbench.workspaces import browse_directories
 
 from .agent_runner import build_workbench_hooks
-from .ask_workbench_db import AskWorkbenchDB, EnvName, infer_mime_type, slugify_id
+from .ask_workbench_db import (
+    AskWorkbenchDB,
+    EnvName,
+    MAX_EVAL_CONCURRENCY,
+    MIN_EVAL_CONCURRENCY,
+    infer_mime_type,
+    slugify_id,
+)
 from .config import Settings, get_settings
 from .deploy_service import (
     DeployMode,
@@ -171,6 +178,22 @@ class DeployExecuteRequest(BaseModel):
 class GitPullRequest(BaseModel):
     target_env: TargetEnv
     rebase_autostash: bool = False
+
+
+class UpdateAppSettingsRequest(BaseModel):
+    eval_concurrency: int | None = Field(
+        default=None,
+        ge=MIN_EVAL_CONCURRENCY,
+        le=MAX_EVAL_CONCURRENCY,
+    )
+    theme: Literal["light", "dark", "system"] | None = None
+
+    @field_validator("eval_concurrency", mode="before")
+    @classmethod
+    def _reject_bool_eval_concurrency(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError("eval_concurrency must be an integer, not a boolean.")
+        return value
 
 
 async def _read_upload_with_limit(
@@ -371,6 +394,24 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    # ------------------------------------------------------------------
+    # App-Wide Settings
+    # ------------------------------------------------------------------
+    @app.get("/settings")
+    async def get_app_settings() -> dict[str, Any]:
+        return await asyncio.to_thread(db.get_app_settings)
+
+    @app.patch("/settings")
+    async def update_app_settings(req: UpdateAppSettingsRequest) -> dict[str, Any]:
+        try:
+            return await asyncio.to_thread(
+                db.update_app_settings,
+                eval_concurrency=req.eval_concurrency,
+                theme=req.theme,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     # ------------------------------------------------------------------
     # Projects & Folder Browsing

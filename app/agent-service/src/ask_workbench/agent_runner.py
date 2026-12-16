@@ -769,29 +769,12 @@ def build_host_tools(
     ) -> dict[str, Any]:
         """Run Eval batch against the configured endpoint in SQLite for the active (or specified) environment. Pass case_ids (a JSON array string like '["ID 1", "ID 2"]' when IDs contain commas, a single exact case ID, or comma-separated IDs) for targeted debugging, runs=N (e.g. 100) for concurrent stability/behavior analysis, or leave case_ids empty for full suite regression."""
         proj = _current_project()
-        effective_concurrency = concurrency
-        if effective_concurrency is None and runs >= 25:
-            def _check_suite_conc() -> int | None:
-                try:
-                    target_env = env or proj.active_env
-                    s = (
-                        eval_service.db.get_suite(suite_id)
-                        if suite_id
-                        else eval_service.db.get_default_or_first_suite(proj.id, target_env)
-                    )
-                    cur_c = int(float((s or {}).get("config", {}).get("concurrency") or 10))
-                    return 25 if cur_c < 25 else None
-                except Exception:
-                    return 25
-
-            effective_concurrency = await asyncio.to_thread(_check_suite_conc)
-
         req = EvalRunRequest(
             suite_id=suite_id,
             case_ids=case_ids,
             turn=turn,
             runs=runs,
-            concurrency=effective_concurrency,
+            concurrency=concurrency,
             limit=limit,
             env=env,
             triggered_by="AI Assistant",

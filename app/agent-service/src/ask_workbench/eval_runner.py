@@ -32,6 +32,7 @@ import httpx
 
 from .ask_workbench_db import (
     AskWorkbenchDB,
+    DEFAULT_EVAL_CONCURRENCY,
     _EVALUATED_STATUSES,
     infer_mime_type,
     merge_env_endpoint_into_config,
@@ -41,6 +42,7 @@ from .ask_workbench_db import (
     score_from_status,
     serialize_case_ids_filter,
     slugify_id,
+    strip_suite_concurrency,
 )
 from .config import get_settings
 from .endpoint_resolver import detect_endpoint_target, resolve_endpoint_target_async
@@ -79,7 +81,7 @@ def _cached_getaddrinfo(*args: Any, **kwargs: Any) -> Any:
 
 socket.getaddrinfo = _cached_getaddrinfo  # type: ignore[assignment]
 
-DEFAULT_CONCURRENCY = 100
+DEFAULT_CONCURRENCY = DEFAULT_EVAL_CONCURRENCY
 DEFAULT_JUDGE_MODEL = "gemini-4-argon"
 DEFAULT_JUDGE_LOCATION = "global"
 DEFAULT_TIMEOUT_SECONDS = 180.0
@@ -2544,13 +2546,18 @@ def load_suite_eval_config(
         suite = resolved_db.get_suite(suite_id)
         target_env = str(env or suite["env"]).strip().lower() or "dev"
         env_ep_cfg = resolved_db.get_env_endpoint_config(suite["project_id"], target_env)
-        user_cfg = merge_env_endpoint_into_config(env_ep_cfg, suite.get("config") or {})
+        user_cfg = merge_env_endpoint_into_config(
+            env_ep_cfg,
+            strip_suite_concurrency(suite.get("config") or {}),
+        )
         if isinstance(user_cfg, dict):
+            user_cfg = strip_suite_concurrency(user_cfg)
             for key, val in user_cfg.items():
                 if isinstance(val, dict) and isinstance(cfg.get(key), dict):
                     cfg[key].update(val)
                 else:
                     cfg[key] = val
+        cfg["concurrency"] = resolved_db.get_eval_concurrency()
         if not cfg.get("agent_name") or cfg["agent_name"] == "AI Agent":
             cfg["agent_name"] = suite.get("name") or "AI Agent"
         domain_rubric = str(suite.get("rubric_md") or "")
