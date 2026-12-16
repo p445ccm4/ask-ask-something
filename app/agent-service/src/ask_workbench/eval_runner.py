@@ -14,6 +14,8 @@ import argparse
 import asyncio
 import base64
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 import importlib.util
 import json
 import os
@@ -25,7 +27,7 @@ import statistics
 import subprocess
 import sys
 import time
-from typing import Any
+from typing import Any, TypeVar
 from urllib.parse import quote, unquote, urlparse
 
 import httpx
@@ -139,24 +141,143 @@ def _get_judge_lock() -> asyncio.Lock:
     return _judge_lock
 
 
-class _RateLimiter:
-    """Lightweight async RPS pacer when max requests/sec is explicitly configured."""
+_T = TypeVar("_T")
 
-    def __init__(self, rps: float) -> None:
+
+class _RetryableCallError(RuntimeError):
+    """Internal marker exception carrying optional Retry-After hint for _run_with_retry."""
+
+    def __init__(self, message: str, *, retry_after_s: float | None = None) -> None:
+        super().__init__(message)
+        self.retry_after_s = retry_after_s
+
+
+class _RateLimiter:
+    """Lightweight async RPS pacer and shared 429 cooldown gate."""
+
+    def __init__(self, rps: float = 0.0) -> None:
         self._min_interval = 1.0 / rps if rps > 0 else 0.0
         self._lock = asyncio.Lock()
         self._next_allowed = 0.0
+        self._cooldown_until = 0.0
+
+    def notify_cooldown(self, delay_seconds: float) -> None:
+        """Pause new dispatches across all callers briefly after any worker hits 429."""
+        if delay_seconds <= 0:
+            return
+        until = time.monotonic() + min(120.0, float(delay_seconds))
+        if until > self._cooldown_until:
+            self._cooldown_until = until
 
     async def acquire(self) -> None:
-        if self._min_interval <= 0:
-            return
-        async with self._lock:
+        while True:
             now = time.monotonic()
-            wait_s = self._next_allowed - now
+            if self._cooldown_until > now:
+                await asyncio.sleep(self._cooldown_until - now)
+                continue
+            if self._min_interval <= 0:
+                return
+            async with self._lock:
+                now = time.monotonic()
+                if self._cooldown_until > now:
+                    wait_s = self._cooldown_until - now
+                    need_retry = True
+                else:
+                    target = max(now, self._next_allowed)
+                    self._next_allowed = target + self._min_interval
+                    wait_s = target - now
+                    need_retry = False
             if wait_s > 0:
                 await asyncio.sleep(wait_s)
-                now = time.monotonic()
-            self._next_allowed = max(now, self._next_allowed) + self._min_interval
+            if not need_retry:
+                return
+
+
+def _is_retryable_error(error_message: str | None) -> bool:
+    if not error_message:
+        return False
+    return any(marker in error_message for marker in RETRYABLE_ERROR_MARKERS)
+
+
+def _is_rate_limit_error(
+    error_message: str | None, retry_after_s: float | None = None
+) -> bool:
+    if retry_after_s is not None:
+        return True
+    if not error_message:
+        return False
+    return "429" in error_message or "RESOURCE_EXHAUSTED" in error_message
+
+
+def _compute_backoff_delay(
+    attempt: int,
+    *,
+    base_seconds: float = 2.0,
+    cap_seconds: float = 45.0,
+    retry_after_s: float | None = None,
+) -> float:
+    """Compute exponential backoff with full jitter, honoring any Retry-After lower bound."""
+    exp_cap = max(0.5, min(cap_seconds, base_seconds * (2**max(0, attempt))))
+    floor = min(0.5, exp_cap)
+    backoff = random.uniform(floor, exp_cap)
+    if retry_after_s is not None:
+        backoff = max(backoff, retry_after_s)
+    return backoff
+
+
+def _extract_retry_after_from_exception(exc: BaseException) -> float | None:
+    explicit = getattr(exc, "retry_after_s", None)
+    if isinstance(explicit, (int, float)):
+        return float(explicit)
+    resp = getattr(exc, "response", None)
+    headers = getattr(resp, "headers", None) if resp is not None else None
+    if headers is not None:
+        return _parse_retry_after(headers)
+    return None
+
+
+async def _run_with_retry(
+    attempt_fn: Callable[[int], Awaitable[_T]],
+    *,
+    max_retries: int,
+    base_seconds: float = 2.0,
+    cap_seconds: float = 45.0,
+    rate_limiter: _RateLimiter | None = None,
+    semaphore: asyncio.Semaphore | None = None,
+) -> _T:
+    """Execute an async operation with shared rate-limit pacing, cooldown, and exponential full-jitter retries."""
+    attempts = max(1, int(max_retries))
+    for attempt in range(attempts):
+        if rate_limiter is not None:
+            await rate_limiter.acquire()
+        try:
+            if semaphore is not None:
+                async with semaphore:
+                    return await attempt_fn(attempt)
+            return await attempt_fn(attempt)
+        except Exception as exc:
+            err_msg = str(exc) or exc.__class__.__name__
+            retry_after_s = _extract_retry_after_from_exception(exc)
+            if _is_retryable_error(err_msg) and attempt < attempts - 1:
+                backoff = _compute_backoff_delay(
+                    attempt,
+                    base_seconds=base_seconds,
+                    cap_seconds=cap_seconds,
+                    retry_after_s=retry_after_s,
+                )
+                if rate_limiter is not None and _is_rate_limit_error(
+                    err_msg, retry_after_s
+                ):
+                    cooldown_s = (
+                        retry_after_s
+                        if retry_after_s is not None
+                        else min(15.0, max(1.0, backoff * 0.5))
+                    )
+                    rate_limiter.notify_cooldown(cooldown_s)
+                await asyncio.sleep(backoff)
+                continue
+            raise
+    raise RuntimeError("Max retries exceeded")
 
 
 def _extract_path(obj: Any, path: str | None) -> Any:
@@ -1086,51 +1207,66 @@ async def _create_adk_session(
     user_id: str,
     explicit_token: str | None = None,
     extra_headers: dict[str, Any] | None = None,
-    max_retries: int = 4,
+    max_retries: int = 6,
+    rate_limiter: _RateLimiter | None = None,
 ) -> str | None:
     query_url = _reasoning_engine_query_url(endpoint_url)
     auth_mode = str(auth_cfg.get("mode") or "none").lower()
-    last_err: str | None = None
 
-    for attempt in range(max_retries):
-        try:
-            headers = {"Content-Type": "application/json"}
-            headers.update(
-                await _build_auth_headers_async(auth_cfg, explicit_token=explicit_token)
-            )
-            if isinstance(extra_headers, dict):
-                headers.update({str(k): str(v) for k, v in extra_headers.items()})
+    async def _attempt(attempt: int) -> str:
+        headers = {"Content-Type": "application/json"}
+        headers.update(
+            await _build_auth_headers_async(auth_cfg, explicit_token=explicit_token)
+        )
+        if isinstance(extra_headers, dict):
+            headers.update({str(k): str(v) for k, v in extra_headers.items()})
 
-            resp = await client.post(
-                query_url,
-                headers=headers,
-                json={"class_method": "create_session", "input": {"user_id": user_id}},
-            )
-            if resp.status_code == 401 and auth_mode in ("gcloud-id-token", "gcloud-access-token") and not explicit_token:
-                await _build_auth_headers_async(auth_cfg, explicit_token=None, force_refresh=True)
-                if attempt < max_retries - 1:
-                    await asyncio.sleep(1.5 * (attempt + 1))
-                    continue
-            if resp.status_code != 200:
-                last_err = f"HTTP {resp.status_code}: {resp.text.strip()}"
-            else:
-                session_id = _extract_adk_session_id(resp.json())
-                if session_id:
-                    return session_id
-                last_err = f"create_session returned no session id: {resp.text.strip()[:300]}"
-        except Exception as exc:
-            last_err = str(exc) or exc.__class__.__name__
-
+        resp = await client.post(
+            query_url,
+            headers=headers,
+            json={"class_method": "create_session", "input": {"user_id": user_id}},
+        )
         if (
-            last_err
-            and any(marker in last_err for marker in RETRYABLE_ERROR_MARKERS)
-            and attempt < max_retries - 1
+            resp.status_code == 401
+            and auth_mode in ("gcloud-id-token", "gcloud-access-token")
+            and not explicit_token
         ):
-            await asyncio.sleep(min(20.0, 2.0 * (attempt + 1)))
-            continue
-        break
+            await _build_auth_headers_async(
+                auth_cfg, explicit_token=None, force_refresh=True
+            )
+            msg = f"HTTP 401: {resp.text.strip()}"
+            if attempt < max_retries - 1:
+                raise _RetryableCallError(msg)
+            raise RuntimeError(msg)
+        if resp.status_code != 200:
+            retry_after_s = (
+                _parse_retry_after(resp.headers)
+                if resp.status_code in (429, 503)
+                else None
+            )
+            msg = f"HTTP {resp.status_code}: {resp.text.strip()}"
+            if _is_retryable_error(msg):
+                raise _RetryableCallError(msg, retry_after_s=retry_after_s)
+            raise RuntimeError(msg)
+        session_id = _extract_adk_session_id(resp.json())
+        if session_id:
+            return session_id
+        raise RuntimeError(
+            f"create_session returned no session id: {resp.text.strip()[:300]}"
+        )
 
-    raise RuntimeError(last_err or "Failed to create ADK session")
+    try:
+        return await _run_with_retry(
+            _attempt,
+            max_retries=max_retries,
+            base_seconds=1.5,
+            cap_seconds=30.0,
+            rate_limiter=rate_limiter,
+        )
+    except Exception as exc:
+        if isinstance(exc, RuntimeError) and not isinstance(exc, _RetryableCallError):
+            raise
+        raise RuntimeError(str(exc) or "Failed to create ADK session") from exc
 
 
 async def _get_adk_session(
@@ -1142,10 +1278,14 @@ async def _get_adk_session(
     session_id: str,
     explicit_token: str | None = None,
     extra_headers: dict[str, Any] | None = None,
+    max_retries: int = 3,
+    rate_limiter: _RateLimiter | None = None,
 ) -> dict[str, Any] | None:
     """Best-effort fetch of ADK session state before session deletion."""
     query_url = _reasoning_engine_query_url(endpoint_url)
-    try:
+    auth_mode = str(auth_cfg.get("mode") or "none").lower()
+
+    async def _attempt(attempt: int) -> dict[str, Any] | None:
         headers = {"Content-Type": "application/json"}
         headers.update(
             await _build_auth_headers_async(auth_cfg, explicit_token=explicit_token)
@@ -1160,15 +1300,42 @@ async def _get_adk_session(
                 "input": {"user_id": user_id, "session_id": session_id},
             },
         )
+        if (
+            resp.status_code == 401
+            and auth_mode in ("gcloud-id-token", "gcloud-access-token")
+            and not explicit_token
+            and attempt < max_retries - 1
+        ):
+            await _build_auth_headers_async(
+                auth_cfg, explicit_token=None, force_refresh=True
+            )
+            raise _RetryableCallError(f"HTTP 401: {resp.text.strip()}")
         if resp.status_code != 200:
+            retry_after_s = (
+                _parse_retry_after(resp.headers)
+                if resp.status_code in (429, 503)
+                else None
+            )
+            msg = f"HTTP {resp.status_code}: {resp.text.strip()}"
+            if _is_retryable_error(msg):
+                raise _RetryableCallError(msg, retry_after_s=retry_after_s)
             return None
         data = resp.json()
         if isinstance(data, dict):
             out = data.get("output")
             return out if isinstance(out, dict) else data
+        return None
+
+    try:
+        return await _run_with_retry(
+            _attempt,
+            max_retries=max_retries,
+            base_seconds=1.0,
+            cap_seconds=15.0,
+            rate_limiter=rate_limiter,
+        )
     except Exception:
         return None
-    return None
 
 
 def _summarize_session_state(session_obj: dict[str, Any] | None) -> dict[str, Any]:
@@ -1279,10 +1446,23 @@ def _parse_retry_after(headers: httpx.Headers | None) -> float | None:
     raw = headers.get("Retry-After")
     if not raw:
         return None
-    try:
-        return max(0.5, min(60.0, float(raw.strip())))
-    except ValueError:
+    text = raw.strip()
+    if not text:
         return None
+    try:
+        return max(0.5, min(60.0, float(text)))
+    except ValueError:
+        pass
+    try:
+        dt = parsedate_to_datetime(text)
+    except (TypeError, ValueError):
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    delta_s = (dt - datetime.now(timezone.utc)).total_seconds()
+    if delta_s <= 0:
+        return None
+    return max(0.5, min(60.0, delta_s))
 
 
 def _safe_path_segment(value: str, fallback: str = "item") -> str:
@@ -1436,11 +1616,11 @@ async def _download_artifact_bytes(
     *,
     explicit_token: str | None = None,
     gcloud_account: str | None = None,
+    max_retries: int = 4,
 ) -> tuple[bytes, str]:
     """Download artifact bytes from local HTTP, signed GCS, gs://, or storage.cloud.google.com."""
     parsed = urlparse(url)
     download_url = url
-    headers: dict[str, str] = {}
     need_gcloud_bearer = False
 
     if url.startswith("gs://"):
@@ -1458,38 +1638,55 @@ async def _download_artifact_bytes(
         download_url = f"https://storage.googleapis.com/storage/v1/b/{bkt}/o/{quote(obj, safe='')}?alt=media"
         need_gcloud_bearer = True
 
-    if need_gcloud_bearer:
-        tok = await asyncio.to_thread(
-            get_gcloud_access_token,
-            explicit_token=explicit_token,
-            gcloud_account=gcloud_account,
-        )
-        headers["Authorization"] = f"Bearer {tok}"
+    async def _attempt(_attempt_idx: int) -> tuple[bytes, str]:
+        headers: dict[str, str] = {}
+        if need_gcloud_bearer:
+            tok = await asyncio.to_thread(
+                get_gcloud_access_token,
+                explicit_token=explicit_token,
+                gcloud_account=gcloud_account,
+            )
+            headers["Authorization"] = f"Bearer {tok}"
 
-    resp = await client.get(download_url, headers=headers, follow_redirects=True)
-    if (
-        not need_gcloud_bearer
-        and parsed.netloc == "storage.googleapis.com"
-        and resp.status_code in (401, 403)
-        and "Signature=" not in parsed.query
-        and "X-Goog-Signature=" not in parsed.query
-    ):
-        tok = await asyncio.to_thread(
-            get_gcloud_access_token,
-            explicit_token=explicit_token,
-            gcloud_account=gcloud_account,
-        )
-        resp = await client.get(
-            download_url,
-            headers={"Authorization": f"Bearer {tok}"},
-            follow_redirects=True,
-        )
+        resp = await client.get(download_url, headers=headers, follow_redirects=True)
+        if (
+            not need_gcloud_bearer
+            and parsed.netloc == "storage.googleapis.com"
+            and resp.status_code in (401, 403)
+            and "Signature=" not in parsed.query
+            and "X-Goog-Signature=" not in parsed.query
+        ):
+            tok = await asyncio.to_thread(
+                get_gcloud_access_token,
+                explicit_token=explicit_token,
+                gcloud_account=gcloud_account,
+            )
+            resp = await client.get(
+                download_url,
+                headers={"Authorization": f"Bearer {tok}"},
+                follow_redirects=True,
+            )
 
-    if resp.status_code != 200:
-        raise RuntimeError(f"HTTP {resp.status_code} downloading {url}")
+        if resp.status_code != 200:
+            retry_after_s = (
+                _parse_retry_after(resp.headers)
+                if resp.status_code in (429, 503)
+                else None
+            )
+            msg = f"HTTP {resp.status_code} downloading {url}"
+            if _is_retryable_error(msg):
+                raise _RetryableCallError(msg, retry_after_s=retry_after_s)
+            raise RuntimeError(msg)
 
-    ctype = (resp.headers.get("content-type") or "").split(";", 1)[0].strip()
-    return resp.content, ctype
+        ctype = (resp.headers.get("content-type") or "").split(";", 1)[0].strip()
+        return resp.content, ctype
+
+    return await _run_with_retry(
+        _attempt,
+        max_retries=max_retries,
+        base_seconds=1.5,
+        cap_seconds=20.0,
+    )
 
 
 async def _download_and_inspect_artifacts(
@@ -1645,7 +1842,7 @@ async def execute_turn(
         attachments=attachments,
     )
 
-    for attempt in range(max_retries):
+    async def _attempt(attempt: int) -> dict[str, Any]:
         if attempt > 0 and on_stream_event is not None:
             await _invoke_hook(on_stream_event, {"type": "reset"})
         answer_parts: list[str] = []
@@ -1663,8 +1860,6 @@ async def execute_turn(
         saw_partial = False
 
         try:
-            if rate_limiter is not None:
-                await rate_limiter.acquire()
             headers = {"Content-Type": "application/json"}
             headers.update(
                 await _build_auth_headers_async(auth_cfg, explicit_token=explicit_token)
@@ -1681,9 +1876,8 @@ async def execute_turn(
                 ):
                     await _build_auth_headers_async(auth_cfg, explicit_token=None, force_refresh=True)
                     if attempt < max_retries - 1:
-                        await asyncio.sleep(2.0 * (attempt + 1))
-                        continue
-                if response.status_code == 429:
+                        raise _RetryableCallError(f"HTTP 401: {response.text.strip()}")
+                if response.status_code in (429, 503):
                     retry_after_s = _parse_retry_after(response.headers)
                 if response.status_code != 200:
                     stream_error = f"HTTP {response.status_code}: {response.text.strip()}"
@@ -1742,9 +1936,9 @@ async def execute_turn(
                     ):
                         await _build_auth_headers_async(auth_cfg, explicit_token=None, force_refresh=True)
                         if attempt < max_retries - 1:
-                            await asyncio.sleep(2.0 * (attempt + 1))
-                            continue
-                    if response.status_code == 429:
+                            err_body = (await response.aread()).decode("utf-8", errors="replace")
+                            raise _RetryableCallError(f"HTTP 401: {err_body.strip()}")
+                    if response.status_code in (429, 503):
                         retry_after_s = _parse_retry_after(response.headers)
                     if response.status_code != 200:
                         err_body = (await response.aread()).decode("utf-8", errors="replace")
@@ -1851,19 +2045,17 @@ async def execute_turn(
                                 if parsed.get("text"):
                                     await _invoke_hook(on_stream_event, {"type": "delta", "text": str(parsed["text"])})
                             return {"raw_response": parsed, "error": parsed.get("error")}
+        except _RetryableCallError:
+            raise
         except Exception as exc:
             stream_error = str(exc) or exc.__class__.__name__
 
         if (
             stream_error
-            and any(marker in stream_error for marker in RETRYABLE_ERROR_MARKERS)
+            and _is_retryable_error(stream_error)
             and attempt < max_retries - 1
         ):
-            backoff = min(45.0, 4.0 * (attempt + 1) + random.uniform(1.0, 4.0))
-            if retry_after_s is not None:
-                backoff = max(backoff, retry_after_s)
-            await asyncio.sleep(backoff)
-            continue
+            raise _RetryableCallError(stream_error, retry_after_s=retry_after_s)
 
         if resp_mode in ("adk-stream", "adk-json"):
             if adk_final_parts:
@@ -1893,10 +2085,13 @@ async def execute_turn(
             raw_response["error"] = stream_error
         return {"raw_response": raw_response, "error": stream_error}
 
-    return {
-        "raw_response": {"text": "", "sources": [], "error": "Max retries exceeded"},
-        "error": "Max retries exceeded",
-    }
+    return await _run_with_retry(
+        _attempt,
+        max_retries=max_retries,
+        base_seconds=2.0,
+        cap_seconds=45.0,
+        rate_limiter=rate_limiter,
+    )
 
 
 def _normalize_item_turns(item: dict[str, Any]) -> list[dict[str, Any]]:
@@ -2290,11 +2485,7 @@ Return a JSON object with keys: `status` ("PASS", "PARTIAL", or "FAIL") and `not
             contents_payload.append(img_part)
     else:
         contents_payload = eval_prompt
-    last_err = ""
-
-    async def _call_judge() -> dict[str, Any]:
-        if judge_rate_limiter is not None:
-            await judge_rate_limiter.acquire()
+    async def _call_judge(_attempt: int) -> dict[str, Any]:
         resp = await client.aio.models.generate_content(
             model=judge_model,
             contents=contents_payload,
@@ -2314,18 +2505,17 @@ Return a JSON object with keys: `status` ("PASS", "PARTIAL", or "FAIL") and `not
             "notes": notes,
         }
 
-    for attempt in range(max_retries):
-        try:
-            if judge_semaphore is not None:
-                async with judge_semaphore:
-                    return await _call_judge()
-            return await _call_judge()
-        except Exception as exc:
-            last_err = str(exc) or exc.__class__.__name__
-            if any(m in last_err for m in RETRYABLE_ERROR_MARKERS) and attempt < max_retries - 1:
-                await asyncio.sleep(min(45.0, 4.0 * (attempt + 1) + random.uniform(1.0, 4.0)))
-                continue
-            break
+    try:
+        return await _run_with_retry(
+            _call_judge,
+            max_retries=max_retries,
+            base_seconds=2.0,
+            cap_seconds=45.0,
+            rate_limiter=judge_rate_limiter,
+            semaphore=judge_semaphore,
+        )
+    except Exception as exc:
+        last_err = str(exc) or exc.__class__.__name__
 
     return {
         "status": "FAIL",
@@ -2456,9 +2646,7 @@ Return JSON with key `notes`."""
         "required": ["notes"],
     }
 
-    async def _call_synth() -> str | None:
-        if judge_rate_limiter is not None:
-            await judge_rate_limiter.acquire()
+    async def _call_synth(_attempt: int) -> str | None:
         resp = await client.aio.models.generate_content(
             model=judge_model,
             contents=synth_prompt,
@@ -2472,20 +2660,17 @@ Return JSON with key `notes`."""
         text = str(parsed.get("notes") or "").strip()
         return text or None
 
-    for attempt in range(max_retries):
-        try:
-            if judge_semaphore is not None:
-                async with judge_semaphore:
-                    return await _call_synth()
-            return await _call_synth()
-        except Exception as exc:
-            last_err = str(exc) or exc.__class__.__name__
-            if any(m in last_err for m in RETRYABLE_ERROR_MARKERS) and attempt < max_retries - 1:
-                await asyncio.sleep(min(30.0, 3.0 * (attempt + 1) + random.uniform(0.5, 2.5)))
-                continue
-            return None
-
-    return None
+    try:
+        return await _run_with_retry(
+            _call_synth,
+            max_retries=max_retries,
+            base_seconds=1.5,
+            cap_seconds=30.0,
+            rate_limiter=judge_rate_limiter,
+            semaphore=judge_semaphore,
+        )
+    except Exception:
+        return None
 
 
 def _load_cached_turns(
@@ -2979,7 +3164,7 @@ async def judge_conversation_turns(
     await _get_judge_client_async(judge_cfg)
     judge_rps = float(judge_cfg.get("rps") or 0.0)
     judge_conc = int(judge_cfg.get("concurrency") or 0)
-    judge_limiter = _RateLimiter(judge_rps) if judge_rps > 0 else None
+    judge_limiter = _RateLimiter(judge_rps)
     judge_semaphore = asyncio.Semaphore(max(1, judge_conc)) if judge_conc > 0 else None
 
     async def _eval_one(idx: int, rec: dict[str, Any]) -> dict[str, Any]:
@@ -3157,9 +3342,10 @@ async def run_eval_batch(
     judge_rps = float(judge_cfg.get("rps") or config.get("judge_rps") or 0.0)
     judge_conc = int(judge_cfg.get("concurrency") or 0)
 
-    agent_limiter = _RateLimiter(agent_rps) if agent_rps > 0 else None
-    judge_limiter = _RateLimiter(judge_rps) if judge_rps > 0 else None
-    judge_semaphore = asyncio.Semaphore(max(1, judge_conc)) if judge_conc > 0 else None
+    agent_limiter = _RateLimiter(agent_rps)
+    judge_limiter = _RateLimiter(judge_rps)
+    eff_judge_conc = judge_conc if judge_conc > 0 else concurrency
+    judge_semaphore = asyncio.Semaphore(max(1, eff_judge_conc))
 
     total_cases = len(questions_data)
     total_iterations = total_cases * total_runs
@@ -3282,6 +3468,7 @@ async def run_eval_batch(
                             user_id=adk_user_id,
                             explicit_token=explicit_token,
                             extra_headers=req_cfg.get("extra_headers"),
+                            rate_limiter=agent_limiter,
                         )
                     except Exception as exc:
                         session_error = f"ADK create_session failed: {exc}"
@@ -3557,6 +3744,7 @@ async def run_eval_batch(
                                 session_id=adk_session_id,
                                 explicit_token=explicit_token,
                                 extra_headers=req_cfg.get("extra_headers"),
+                                rate_limiter=agent_limiter,
                             )
                             sess_summary = _summarize_session_state(sess_obj)
                             if sess_summary:
