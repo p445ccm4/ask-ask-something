@@ -493,10 +493,12 @@ export function EvalDashboard({
   const [exportMenuOpen, setExportMenuOpen] = useState(false);
   const [runMenuOpen, setRunMenuOpen] = useState(false);
   const [batchRunMenuOpen, setBatchRunMenuOpen] = useState(false);
+  const [batchOverflowMenuOpen, setBatchOverflowMenuOpen] = useState(false);
   const [sidebarFilterOpen, setSidebarFilterOpen] = useState(false);
   const [detailRunMenuOpen, setDetailRunMenuOpen] = useState(false);
   const [detailExportMenuOpen, setDetailExportMenuOpen] = useState(false);
   const [draftActionMenuOpen, setDraftActionMenuOpen] = useState(false);
+  const [draftOverflowMenuOpen, setDraftOverflowMenuOpen] = useState(false);
   const [showCommentsColumn, setShowCommentsColumn] = useState(true);
 
   useEffect(() => {
@@ -534,10 +536,12 @@ export function EvalDashboard({
   const exportMenuRef = useRef<HTMLDivElement | null>(null);
   const runMenuRef = useRef<HTMLDivElement | null>(null);
   const batchRunMenuRef = useRef<HTMLDivElement | null>(null);
+  const batchOverflowMenuRef = useRef<HTMLDivElement | null>(null);
   const sidebarFilterRef = useRef<HTMLDivElement | null>(null);
   const detailRunMenuRef = useRef<HTMLDivElement | null>(null);
   const detailExportMenuRef = useRef<HTMLDivElement | null>(null);
   const draftActionMenuRef = useRef<HTMLDivElement | null>(null);
+  const draftOverflowMenuRef = useRef<HTMLDivElement | null>(null);
 
   // Unsaved client-side Draft Cases (Playground mode)
   const [draftCases, setDraftCases] = useState<DraftCaseRecord[]>([]);
@@ -772,7 +776,9 @@ export function EvalDashboard({
     setDetailRunMenuOpen(false);
     setDetailExportMenuOpen(false);
     setDraftActionMenuOpen(false);
+    setDraftOverflowMenuOpen(false);
     setBatchRunMenuOpen(false);
+    setBatchOverflowMenuOpen(false);
   }, []);
 
   // Outside-click & Escape dismissal for all dropdowns/popovers
@@ -784,7 +790,9 @@ export function EvalDashboard({
       detailRunMenuOpen ||
       detailExportMenuOpen ||
       draftActionMenuOpen ||
-      batchRunMenuOpen;
+      draftOverflowMenuOpen ||
+      batchRunMenuOpen ||
+      batchOverflowMenuOpen;
     if (!anyOpen) return;
 
     const refs = [
@@ -794,7 +802,9 @@ export function EvalDashboard({
       detailRunMenuRef,
       detailExportMenuRef,
       draftActionMenuRef,
+      draftOverflowMenuRef,
       batchRunMenuRef,
+      batchOverflowMenuRef,
     ];
 
     const onDocMouseDown = (e: MouseEvent) => {
@@ -818,7 +828,9 @@ export function EvalDashboard({
     detailRunMenuOpen,
     detailExportMenuOpen,
     draftActionMenuOpen,
+    draftOverflowMenuOpen,
     batchRunMenuOpen,
+    batchOverflowMenuOpen,
     closeAllMenus,
   ]);
 
@@ -3802,8 +3814,21 @@ export function EvalDashboard({
         <div className="flex flex-wrap items-center justify-between gap-4 lg:flex-nowrap">
           {activeDraft ? (
             <>
-              {/* Morphed Draft Hero Left: Draft Score + Draft ID/Metadata + <- Suite */}
+              {/* Morphed Draft Hero Left: Back icon + Draft Score + Draft ID/Metadata */}
               <div className="flex min-w-0 flex-1 flex-wrap items-center gap-3.5 sm:flex-nowrap">
+                <button
+                  type="button"
+                  onClick={() => {
+                    closeAllMenus();
+                    selectCase("", null);
+                  }}
+                  title="Return to Test Set Overview"
+                  aria-label="Back to Test Set Overview"
+                  className="btn btn-sm btn-icon btn-ghost shrink-0 text-bea-text-secondary hover:text-bea-text-strong"
+                >
+                  <ArrowLeft className="size-4 shrink-0" aria-hidden="true" />
+                </button>
+
                 {/* Draft Score Hero */}
                 <div className="shrink-0 sm:w-[136px]">
                   <div className="flex items-center gap-1.5 text-[10px] font-semibold tracking-wide text-bea-text-secondary uppercase">
@@ -3891,23 +3916,9 @@ export function EvalDashboard({
                     </span>
                   </div>
                 </div>
-
-                <button
-                  type="button"
-                  onClick={() => {
-                    closeAllMenus();
-                    selectCase("", null);
-                  }}
-                  title="Return to Test Set Overview"
-                  aria-label="Back to Test Set Overview"
-                  className="btn btn-sm btn-secondary shrink-0"
-                >
-                  <ArrowLeft className="size-3.5 shrink-0" aria-hidden="true" />
-                  <span>Test Set</span>
-                </button>
               </div>
 
-              {/* Morphed Draft Hero Right: Dynamic Continuous White-on-Solar Split CTA (AI Review / Save) + Discard */}
+              {/* Morphed Draft Hero Right: Dynamic Split CTA (AI Review / Save) + Far-Right Overflow (⋮) */}
               <div className="flex shrink-0 flex-wrap items-center gap-2 lg:flex-nowrap">
                 {(() => {
                   const isDraftReviewed = Boolean(activeDraft.review);
@@ -4069,16 +4080,51 @@ export function EvalDashboard({
                   );
                 })()}
 
-                <button
-                  type="button"
-                  onClick={() => handleDiscardDraftCase(activeDraft.draftId)}
-                  title={`Discard ${activeDraft.draftId}`}
-                  aria-label={`Discard ${activeDraft.draftId}`}
-                  className="btn btn-sm btn-secondary text-solar-red hover:border-solar-red/50"
-                >
-                  <Trash2 className="size-3.5 shrink-0" aria-hidden="true" />
-                  <span>Discard</span>
-                </button>
+                {/* Far-right Draft Overflow Menu (⋮ Discard Draft) */}
+                <div className="relative" ref={draftOverflowMenuRef}>
+                  <button
+                    type="button"
+                    aria-haspopup="menu"
+                    aria-expanded={draftOverflowMenuOpen}
+                    onClick={() => {
+                      const next = !draftOverflowMenuOpen;
+                      closeAllMenus();
+                      setDraftOverflowMenuOpen(next);
+                    }}
+                    title={`More actions for ${activeDraft.draftId}`}
+                    aria-label={`More actions for ${activeDraft.draftId}`}
+                    className={`btn btn-sm btn-icon ${
+                      draftOverflowMenuOpen
+                        ? "border-solar-red/60 bg-bea-surface-subtle text-solar-red"
+                        : "btn-secondary"
+                    }`}
+                  >
+                    <MoreVertical
+                      className={`size-3.5 shrink-0 ${
+                        draftOverflowMenuOpen ? "" : "text-bea-text-secondary"
+                      }`}
+                      aria-hidden="true"
+                    />
+                  </button>
+
+                  {draftOverflowMenuOpen && (
+                    <div className="dropdown-menu absolute right-0 z-30 mt-1.5 w-52 p-1.5">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setDraftOverflowMenuOpen(false);
+                          handleDiscardDraftCase(activeDraft.draftId);
+                        }}
+                        className="dropdown-item text-xs text-solar-red"
+                      >
+                        <span className="inline-flex items-center gap-2">
+                          <Trash2 className="size-3.5 shrink-0" aria-hidden="true" />
+                          <span>Discard Draft...</span>
+                        </span>
+                      </button>
+                    </div>
+                  )}
+                </div>
               </div>
             </>
           ) : !isCaseHeroActive ? (
@@ -4210,121 +4256,8 @@ export function EvalDashboard({
                 </div>
               </div>
 
-              {/* Right: Test Set Toolbar (Overflow Menu ⋮ + Run/Rerun Tests + Ask) */}
+              {/* Right: Test Set Toolbar (Run/Rerun Tests + Ask + Overflow Menu ⋮) */}
               <div className="flex shrink-0 flex-wrap items-center gap-2 lg:flex-nowrap">
-                {/* Consolidated Overflow Menu (History + Export + Import) */}
-                <div className="relative" ref={exportMenuRef}>
-                  <button
-                    type="button"
-                    disabled={!projectId}
-                    aria-haspopup="menu"
-                    aria-expanded={exportMenuOpen}
-                    onClick={() => {
-                      const next = !exportMenuOpen;
-                      closeAllMenus();
-                      setExportMenuOpen(next);
-                    }}
-                    title="History, Export & Import"
-                    aria-label="More test set actions"
-                    className={`btn btn-sm btn-icon ${
-                      exportMenuOpen
-                        ? "border-solar-red/60 bg-bea-surface-subtle text-solar-red"
-                        : "btn-secondary"
-                    }`}
-                  >
-                    <MoreVertical
-                      className={`size-3.5 shrink-0 ${
-                        exportMenuOpen ? "" : "text-bea-text-secondary"
-                      }`}
-                      aria-hidden="true"
-                    />
-                  </button>
-
-                  {exportMenuOpen && (
-                    <div className="dropdown-menu absolute right-0 z-30 mt-1.5 w-64 p-1.5">
-                      <button
-                        type="button"
-                        disabled={!projectId}
-                        onClick={() => {
-                          setExportMenuOpen(false);
-                          openRunHistoryModal("logs");
-                        }}
-                        className="dropdown-item text-xs disabled:cursor-not-allowed disabled:opacity-45"
-                      >
-                        <span className="inline-flex items-center gap-2">
-                          <History
-                            className="size-3.5 shrink-0 text-bea-blue"
-                            aria-hidden="true"
-                          />
-                          <span>Run History &amp; Compare...</span>
-                        </span>
-                      </button>
-                      <div className="my-1 border-t border-bea-border" />
-                      <button
-                        type="button"
-                        disabled={!resolvedSuiteId || !overview?.has_template_xlsx}
-                        onClick={() => {
-                          setExportMenuOpen(false);
-                          triggerExportDownload("xlsx");
-                        }}
-                        className="dropdown-item text-xs disabled:cursor-not-allowed disabled:opacity-45"
-                      >
-                        <span className="inline-flex items-center gap-2">
-                          <FileSpreadsheet
-                            className="size-3.5 shrink-0 text-bea-teal"
-                            aria-hidden="true"
-                          />
-                          <span>
-                            Export as Excel (.xlsx)
-                            {selectedIterRun && isMultiRunSummary
-                              ? ` · R${selectedIterRun}`
-                              : ""}
-                          </span>
-                        </span>
-                      </button>
-                      <button
-                        type="button"
-                        disabled={!resolvedSuiteId}
-                        onClick={() => {
-                          setExportMenuOpen(false);
-                          triggerExportDownload("csv");
-                        }}
-                        className="dropdown-item text-xs disabled:cursor-not-allowed disabled:opacity-45"
-                      >
-                        <span className="inline-flex items-center gap-2">
-                          <Download
-                            className="size-3.5 shrink-0 text-bea-text-secondary"
-                            aria-hidden="true"
-                          />
-                          <span>
-                            Export as CSV (.csv)
-                            {selectedJobId || isMultiRunSummary
-                              ? " (All Runs)"
-                              : ""}
-                          </span>
-                        </span>
-                      </button>
-                      <div className="my-1 border-t border-bea-border" />
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setExportMenuOpen(false);
-                          onOpenImportXlsx();
-                        }}
-                        className="dropdown-item text-xs"
-                      >
-                        <span className="inline-flex items-center gap-2">
-                          <FileSpreadsheet
-                            className="size-3.5 shrink-0 text-bea-emerald"
-                            aria-hidden="true"
-                          />
-                          <span>Import Excel (.xlsx)...</span>
-                        </span>
-                      </button>
-                    </div>
-                  )}
-                </div>
-
                 {/* Consolidated Run / Rerun Test Dropdown (includes Active Runs) */}
                 <div className="relative" ref={runMenuRef}>
                   <button
@@ -4573,12 +4506,138 @@ export function EvalDashboard({
                   />
                   <span>Ask</span>
                 </button>
+
+                {/* Consolidated Overflow Menu (History + Export + Import) */}
+                <div className="relative" ref={exportMenuRef}>
+                  <button
+                    type="button"
+                    disabled={!projectId}
+                    aria-haspopup="menu"
+                    aria-expanded={exportMenuOpen}
+                    onClick={() => {
+                      const next = !exportMenuOpen;
+                      closeAllMenus();
+                      setExportMenuOpen(next);
+                    }}
+                    title="History, Export & Import"
+                    aria-label="More test set actions"
+                    className={`btn btn-sm btn-icon ${
+                      exportMenuOpen
+                        ? "border-solar-red/60 bg-bea-surface-subtle text-solar-red"
+                        : "btn-secondary"
+                    }`}
+                  >
+                    <MoreVertical
+                      className={`size-3.5 shrink-0 ${
+                        exportMenuOpen ? "" : "text-bea-text-secondary"
+                      }`}
+                      aria-hidden="true"
+                    />
+                  </button>
+
+                  {exportMenuOpen && (
+                    <div className="dropdown-menu absolute right-0 z-30 mt-1.5 w-64 p-1.5">
+                      <button
+                        type="button"
+                        disabled={!projectId}
+                        onClick={() => {
+                          setExportMenuOpen(false);
+                          openRunHistoryModal("logs");
+                        }}
+                        className="dropdown-item text-xs disabled:cursor-not-allowed disabled:opacity-45"
+                      >
+                        <span className="inline-flex items-center gap-2">
+                          <History
+                            className="size-3.5 shrink-0 text-bea-blue"
+                            aria-hidden="true"
+                          />
+                          <span>Run History &amp; Compare...</span>
+                        </span>
+                      </button>
+                      <div className="my-1 border-t border-bea-border" />
+                      <button
+                        type="button"
+                        disabled={!resolvedSuiteId || !overview?.has_template_xlsx}
+                        onClick={() => {
+                          setExportMenuOpen(false);
+                          triggerExportDownload("xlsx");
+                        }}
+                        className="dropdown-item text-xs disabled:cursor-not-allowed disabled:opacity-45"
+                      >
+                        <span className="inline-flex items-center gap-2">
+                          <FileSpreadsheet
+                            className="size-3.5 shrink-0 text-bea-teal"
+                            aria-hidden="true"
+                          />
+                          <span>
+                            Export as Excel (.xlsx)
+                            {selectedIterRun && isMultiRunSummary
+                              ? ` · R${selectedIterRun}`
+                              : ""}
+                          </span>
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={!resolvedSuiteId}
+                        onClick={() => {
+                          setExportMenuOpen(false);
+                          triggerExportDownload("csv");
+                        }}
+                        className="dropdown-item text-xs disabled:cursor-not-allowed disabled:opacity-45"
+                      >
+                        <span className="inline-flex items-center gap-2">
+                          <Download
+                            className="size-3.5 shrink-0 text-bea-text-secondary"
+                            aria-hidden="true"
+                          />
+                          <span>
+                            Export as CSV (.csv)
+                            {selectedJobId || isMultiRunSummary
+                              ? " (All Runs)"
+                              : ""}
+                          </span>
+                        </span>
+                      </button>
+                      <div className="my-1 border-t border-bea-border" />
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setExportMenuOpen(false);
+                          onOpenImportXlsx();
+                        }}
+                        className="dropdown-item text-xs"
+                      >
+                        <span className="inline-flex items-center gap-2">
+                          <FileSpreadsheet
+                            className="size-3.5 shrink-0 text-bea-emerald"
+                            aria-hidden="true"
+                          />
+                          <span>Import Excel (.xlsx)...</span>
+                        </span>
+                      </button>
+                    </div>
+                  )}
+                </div>
               </div>
             </>
           ) : (
             <>
-              {/* Morphed Case Hero Left: Case Score + Case ID & Read-Only Metadata + <- Test Set */}
+              {/* Morphed Case Hero Left: Back icon + Case Score + Case ID & Read-Only Metadata */}
               <div className="flex min-w-0 flex-1 flex-wrap items-center gap-3.5 sm:flex-nowrap">
+                <button
+                  type="button"
+                  onClick={() => {
+                    closeAllMenus();
+                    selectCase("", null);
+                  }}
+                  title="Return to Test Set Overview"
+                  aria-label="Back to Test Set Overview"
+                  className="btn btn-sm btn-icon btn-ghost shrink-0 text-bea-text-secondary hover:text-bea-text-strong"
+                >
+                  <ArrowLeft className="size-4 shrink-0" aria-hidden="true" />
+                </button>
+
                 {/* Case Score Hero */}
                 <div className="shrink-0 sm:w-[136px]">
                   <div className="flex items-center gap-1.5 text-[10px] font-semibold tracking-wide text-bea-text-secondary uppercase">
@@ -4719,167 +4778,10 @@ export function EvalDashboard({
                       })()}
                   </div>
                 </div>
-
-                <button
-                  type="button"
-                  onClick={() => {
-                    closeAllMenus();
-                    selectCase("", null);
-                  }}
-                  title="Return to Test Set Overview"
-                  aria-label="Back to Test Set Overview"
-                  className="btn btn-sm btn-secondary shrink-0"
-                >
-                  <ArrowLeft className="size-3.5 shrink-0" aria-hidden="true" />
-                  <span>Test Set</span>
-                </button>
               </div>
 
-              {/* Morphed Case Hero Right: Overflow (⋮ History + Export) + Edit + Archive + Rerun/Restore + Ask */}
+              {/* Morphed Case Hero Right: Rerun/Restore + Ask + Overflow Menu (⋮ History, Edit, Export, Archive) */}
               <div className="flex shrink-0 flex-wrap items-center gap-2 lg:flex-nowrap">
-                {/* Consolidated Overflow Menu (Case Run History + Case Exports) */}
-                <div className="relative" ref={detailExportMenuRef}>
-                  <button
-                    type="button"
-                    disabled={!displayCaseDetail}
-                    aria-haspopup="menu"
-                    aria-expanded={detailExportMenuOpen}
-                    onClick={() => {
-                      const next = !detailExportMenuOpen;
-                      closeAllMenus();
-                      setDetailExportMenuOpen(next);
-                    }}
-                    title={`History & Export for ${selectedCaseId}`}
-                    aria-label={`More actions for ${selectedCaseId}`}
-                    className={`btn btn-sm btn-icon ${
-                      detailExportMenuOpen
-                        ? "border-solar-red/60 bg-bea-surface-subtle text-solar-red"
-                        : "btn-secondary"
-                    }`}
-                  >
-                    <MoreVertical
-                      className={`size-3.5 shrink-0 ${
-                        detailExportMenuOpen ? "" : "text-bea-text-secondary"
-                      }`}
-                      aria-hidden="true"
-                    />
-                  </button>
-
-                  {detailExportMenuOpen && displayCaseDetail && (
-                    <div className="dropdown-menu absolute right-0 z-30 mt-1.5 w-64 p-1.5">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setDetailExportMenuOpen(false);
-                          setCaseHistoryModalOpen(true);
-                        }}
-                        className="dropdown-item text-xs"
-                      >
-                        <span className="inline-flex items-center gap-2">
-                          <History
-                            className="size-3.5 shrink-0 text-bea-blue"
-                            aria-hidden="true"
-                          />
-                          <span>Case Run History...</span>
-                        </span>
-                      </button>
-                      <div className="my-1 border-t border-bea-border" />
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setDetailExportMenuOpen(false);
-                          triggerCaseExport("csv");
-                        }}
-                        className="dropdown-item text-xs"
-                      >
-                        <span className="inline-flex items-center gap-2">
-                          <FileSpreadsheet
-                            className="size-3.5 shrink-0 text-bea-teal"
-                            aria-hidden="true"
-                          />
-                          <span>Export Case CSV (.csv)</span>
-                        </span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setDetailExportMenuOpen(false);
-                          triggerCaseExport("md");
-                        }}
-                        className="dropdown-item text-xs"
-                      >
-                        <span className="inline-flex items-center gap-2">
-                          <FileCode2
-                            className="size-3.5 shrink-0 text-bea-blue"
-                            aria-hidden="true"
-                          />
-                          <span>
-                            Export Transcript (.md)
-                            {activeIteration && activeIterations.length > 1
-                              ? ` · R${activeIteration.run_index}`
-                              : ""}
-                          </span>
-                        </span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setDetailExportMenuOpen(false);
-                          triggerCaseExport("json");
-                        }}
-                        className="dropdown-item text-xs"
-                      >
-                        <span className="inline-flex items-center gap-2">
-                          <FileJson
-                            className="size-3.5 shrink-0 text-solar-orange"
-                            aria-hidden="true"
-                          />
-                          <span>
-                            Export Case JSON (.json)
-                            {activeIteration && activeIterations.length > 1
-                              ? ` · R${activeIteration.run_index}`
-                              : ""}
-                          </span>
-                        </span>
-                      </button>
-                    </div>
-                  )}
-                </div>
-
-                <button
-                  type="button"
-                  disabled={!displayCaseDetail}
-                  onClick={handleOpenCaseInPlayground}
-                  title={`Copy ${selectedCaseId} to Playground to edit`}
-                  aria-label={`Copy ${selectedCaseId} to Playground to edit`}
-                  className="btn btn-sm btn-icon btn-secondary"
-                >
-                  <Pencil
-                    className="size-3.5 shrink-0 text-bea-text-secondary"
-                    aria-hidden="true"
-                  />
-                </button>
-
-                {/* Single-case Archive icon button (Working view) */}
-                {!effectiveJobId &&
-                  !isViewingLiveRun &&
-                  displayCaseDetail &&
-                  !displayCaseDetail.archived && (
-                    <button
-                      type="button"
-                      disabled={mutatingArchive}
-                      onClick={() => openArchiveConfirm([displayCaseDetail.id])}
-                      title={`Archive ${displayCaseDetail.id}`}
-                      aria-label={`Archive ${displayCaseDetail.id}`}
-                      className="btn btn-sm btn-icon btn-secondary"
-                    >
-                      <Archive
-                        className="size-3.5 shrink-0 text-bea-text-secondary"
-                        aria-hidden="true"
-                      />
-                    </button>
-                  )}
-
                 {/* Restore Case CTA (Archived view) OR Rerun Case Dropdown (Working view) */}
                 {!effectiveJobId &&
                 !isViewingLiveRun &&
@@ -5085,6 +4987,155 @@ export function EvalDashboard({
                   />
                   <span>Ask</span>
                 </button>
+
+                {/* Consolidated Overflow Menu (Case Run History + Copy to Playground + Case Exports + Archive) */}
+                <div className="relative" ref={detailExportMenuRef}>
+                  <button
+                    type="button"
+                    disabled={!displayCaseDetail}
+                    aria-haspopup="menu"
+                    aria-expanded={detailExportMenuOpen}
+                    onClick={() => {
+                      const next = !detailExportMenuOpen;
+                      closeAllMenus();
+                      setDetailExportMenuOpen(next);
+                    }}
+                    title={`More actions for ${selectedCaseId}`}
+                    aria-label={`More actions for ${selectedCaseId}`}
+                    className={`btn btn-sm btn-icon ${
+                      detailExportMenuOpen
+                        ? "border-solar-red/60 bg-bea-surface-subtle text-solar-red"
+                        : "btn-secondary"
+                    }`}
+                  >
+                    <MoreVertical
+                      className={`size-3.5 shrink-0 ${
+                        detailExportMenuOpen ? "" : "text-bea-text-secondary"
+                      }`}
+                      aria-hidden="true"
+                    />
+                  </button>
+
+                  {detailExportMenuOpen && displayCaseDetail && (
+                    <div className="dropdown-menu absolute right-0 z-30 mt-1.5 w-64 p-1.5">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setDetailExportMenuOpen(false);
+                          setCaseHistoryModalOpen(true);
+                        }}
+                        className="dropdown-item text-xs"
+                      >
+                        <span className="inline-flex items-center gap-2">
+                          <History
+                            className="size-3.5 shrink-0 text-bea-blue"
+                            aria-hidden="true"
+                          />
+                          <span>Case Run History...</span>
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setDetailExportMenuOpen(false);
+                          handleOpenCaseInPlayground();
+                        }}
+                        className="dropdown-item text-xs"
+                      >
+                        <span className="inline-flex items-center gap-2">
+                          <Pencil
+                            className="size-3.5 shrink-0 text-bea-text-secondary"
+                            aria-hidden="true"
+                          />
+                          <span>Copy to Playground to Edit...</span>
+                        </span>
+                      </button>
+                      <div className="my-1 border-t border-bea-border" />
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setDetailExportMenuOpen(false);
+                          triggerCaseExport("csv");
+                        }}
+                        className="dropdown-item text-xs"
+                      >
+                        <span className="inline-flex items-center gap-2">
+                          <FileSpreadsheet
+                            className="size-3.5 shrink-0 text-bea-teal"
+                            aria-hidden="true"
+                          />
+                          <span>Export Case CSV (.csv)</span>
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setDetailExportMenuOpen(false);
+                          triggerCaseExport("md");
+                        }}
+                        className="dropdown-item text-xs"
+                      >
+                        <span className="inline-flex items-center gap-2">
+                          <FileCode2
+                            className="size-3.5 shrink-0 text-bea-blue"
+                            aria-hidden="true"
+                          />
+                          <span>
+                            Export Transcript (.md)
+                            {activeIteration && activeIterations.length > 1
+                              ? ` · R${activeIteration.run_index}`
+                              : ""}
+                          </span>
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setDetailExportMenuOpen(false);
+                          triggerCaseExport("json");
+                        }}
+                        className="dropdown-item text-xs"
+                      >
+                        <span className="inline-flex items-center gap-2">
+                          <FileJson
+                            className="size-3.5 shrink-0 text-solar-orange"
+                            aria-hidden="true"
+                          />
+                          <span>
+                            Export Case JSON (.json)
+                            {activeIteration && activeIterations.length > 1
+                              ? ` · R${activeIteration.run_index}`
+                              : ""}
+                          </span>
+                        </span>
+                      </button>
+                      {!effectiveJobId &&
+                        !isViewingLiveRun &&
+                        !displayCaseDetail.archived && (
+                          <>
+                            <div className="my-1 border-t border-bea-border" />
+                            <button
+                              type="button"
+                              disabled={mutatingArchive}
+                              onClick={() => {
+                                setDetailExportMenuOpen(false);
+                                openArchiveConfirm([displayCaseDetail.id]);
+                              }}
+                              className="dropdown-item text-xs text-solar-red disabled:cursor-not-allowed disabled:opacity-45"
+                            >
+                              <span className="inline-flex items-center gap-2">
+                                <Archive
+                                  className="size-3.5 shrink-0"
+                                  aria-hidden="true"
+                                />
+                                <span>Archive Case...</span>
+                              </span>
+                            </button>
+                          </>
+                        )}
+                    </div>
+                  )}
+                </div>
               </div>
             </>
           )}
@@ -5522,14 +5573,22 @@ export function EvalDashboard({
                 </div>
               </div>
 
-              {/* Select All & Contextual Batch Action Bar (visible once >=1 case is checked) */}
+              {/* Compact 1-Row Contextual Batch Selection Dock (visible once >=1 case is checked) */}
               {!effectiveJobId &&
                 !isViewingLiveRun &&
                 displayCases.length > 0 &&
                 checkedCaseIds.size > 0 && (
-                  <div className="border-b border-bea-border bg-bea-card/75 px-3 py-2">
-                    <div className="flex items-center justify-between gap-2">
-                      <label className="inline-flex cursor-pointer items-center gap-2 text-xs font-medium text-bea-text-primary select-none">
+                  <div className="flex items-center gap-1.5 border-b border-bea-border bg-bea-card/75 px-3 py-2">
+                    {/* Selection Chip [☑ N selected ×] */}
+                    <div className="inline-flex h-[var(--control-height-sm)] shrink-0 items-center overflow-hidden rounded-[var(--radius-control)] border border-bea-border bg-bea-surface-subtle text-xs text-bea-text-primary">
+                      <label
+                        title={
+                          selectionState.allVisibleSelected
+                            ? "Deselect all visible test cases"
+                            : `Select all ${visibleCaseIds.length} visible test cases`
+                        }
+                        className="inline-flex h-full cursor-pointer items-center gap-1.5 px-2 select-none hover:bg-bea-card"
+                      >
                         <input
                           ref={selectAllCheckboxRef}
                           type="checkbox"
@@ -5542,28 +5601,137 @@ export function EvalDashboard({
                           aria-label="Select all visible test cases"
                           className="checkbox"
                         />
-                        <span>
-                          Select all ({checkedCaseIds.size}/
-                          {displayCases.length})
+                        <span className="font-mono text-[11px] font-semibold tabular-nums">
+                          {checkedCaseIds.size}
+                        </span>
+                        <span className="text-[11px] text-bea-text-secondary">
+                          selected
                         </span>
                       </label>
                       <button
                         type="button"
                         onClick={() => setCheckedCaseIds(new Set())}
-                        className="btn btn-sm btn-ghost h-6 min-h-0 px-2 text-[11px]"
+                        title="Clear selection"
+                        aria-label="Clear selection"
+                        className="inline-flex h-full w-6 items-center justify-center border-l border-bea-border text-bea-text-secondary transition hover:bg-bea-card hover:text-bea-text-strong"
                       >
-                        <span>Clear</span>
+                        <X className="size-3 shrink-0" aria-hidden="true" />
                       </button>
                     </div>
 
-                    <div className="mt-2 flex flex-wrap items-center gap-1.5">
-                      {caseViewMode === "active" ? (
-                        <>
-                          {/* Consolidated Batch Run / Rerun Dropdown */}
+                    {/* Primary Batch CTA */}
+                    {caseViewMode === "active" ? (
+                      <div
+                        className="relative min-w-0 flex-1"
+                        ref={batchRunMenuRef}
+                      >
+                        <button
+                          type="button"
+                          disabled={
+                            Boolean(isStartingRun) ||
+                            !overview?.has_config ||
+                            selectedOrderedIds.length === 0
+                          }
+                          aria-haspopup="menu"
+                          aria-expanded={batchRunMenuOpen}
+                          onClick={() => {
+                            const next = !batchRunMenuOpen;
+                            closeAllMenus();
+                            setBatchRunMenuOpen(next);
+                          }}
+                          title={
+                            isStartingRun
+                              ? "Starting test run..."
+                              : selectedHasEvaluated
+                                ? "Rerun selected cases (1x, 5x, 10x, or custom N)"
+                                : "Run selected cases (1x, 5x, 10x, or custom N)"
+                          }
+                          aria-label={
+                            selectedHasEvaluated
+                              ? `Rerun ${selectedOrderedIds.length} selected cases`
+                              : `Run ${selectedOrderedIds.length} selected cases`
+                          }
+                          className="btn btn-sm btn-primary w-full px-2"
+                        >
+                          {isStartingRun ? (
+                            <Loader2
+                              className="size-3.5 shrink-0 animate-spin"
+                              aria-hidden="true"
+                            />
+                          ) : selectedHasEvaluated ? (
+                            <RotateCcw
+                              className="size-3.5 shrink-0"
+                              aria-hidden="true"
+                            />
+                          ) : (
+                            <Play
+                              className="size-3.5 shrink-0"
+                              aria-hidden="true"
+                            />
+                          )}
+                          <span className="truncate">
+                            {selectedHasEvaluated ? "Rerun" : "Run"} (
+                            {selectedOrderedIds.length})
+                          </span>
+                          <ChevronDown
+                            className={`size-3.5 shrink-0 transition-transform ${
+                              batchRunMenuOpen ? "rotate-180" : ""
+                            }`}
+                            aria-hidden="true"
+                          />
+                        </button>
+
+                        {batchRunMenuOpen && (
                           <div
-                            className="relative min-w-0 flex-1"
-                            ref={batchRunMenuRef}
+                            onClick={(e) => e.stopPropagation()}
+                            className="dropdown-menu absolute right-0 z-30 mt-1.5 w-[268px] p-2"
                           >
+                            {/* Arbitrary N-Run Selector */}
+                            <div className="mb-2 space-y-1.5 rounded-lg border border-bea-border bg-bea-surface-subtle p-2">
+                              <div className="flex items-center justify-between text-[11px] font-semibold text-bea-text-secondary">
+                                <span className="inline-flex items-center gap-1.5">
+                                  <FlaskConical
+                                    className="size-3.5 shrink-0 text-bea-teal"
+                                    aria-hidden="true"
+                                  />
+                                  <span>Repeat Runs (N)</span>
+                                </span>
+                                <span className="font-mono text-bea-text-strong">
+                                  {suiteRunCount}x
+                                </span>
+                              </div>
+                              <div className="flex items-center gap-1">
+                                {RUN_PRESETS.map((n) => (
+                                  <button
+                                    key={n}
+                                    type="button"
+                                    onClick={() => setSuiteRunCount(n)}
+                                    className={`btn btn-sm flex-1 px-1.5 font-mono ${
+                                      suiteRunCount === n
+                                        ? "border-solar-red/60 bg-bea-surface-subtle text-solar-red"
+                                        : "btn-secondary"
+                                    }`}
+                                  >
+                                    <span>{n}x</span>
+                                  </button>
+                                ))}
+                                <input
+                                  type="number"
+                                  min={1}
+                                  max={1000}
+                                  value={suiteRunCount}
+                                  aria-label="Custom batch run count"
+                                  onChange={(e) => {
+                                    const v = parseInt(e.target.value, 10);
+                                    setSuiteRunCount(
+                                      Number.isNaN(v) ? 1 : clampRunCount(v)
+                                    );
+                                  }}
+                                  className="input input-sm w-14 px-1.5 py-0.5 text-center font-mono text-[11px]"
+                                />
+                              </div>
+                            </div>
+
                             <button
                               type="button"
                               disabled={
@@ -5571,209 +5739,162 @@ export function EvalDashboard({
                                 !overview?.has_config ||
                                 selectedOrderedIds.length === 0
                               }
-                              aria-haspopup="menu"
-                              aria-expanded={batchRunMenuOpen}
                               onClick={() => {
-                                const next = !batchRunMenuOpen;
-                                closeAllMenus();
-                                setBatchRunMenuOpen(next);
+                                setBatchRunMenuOpen(false);
+                                requestStartRun(
+                                  {
+                                    suite_id: resolvedSuiteId,
+                                    case_ids: dedupeCaseIds(selectedOrderedIds),
+                                    runs: suiteRunCount,
+                                  },
+                                  `${selectedOrderedIds.length} selected ${
+                                    selectedOrderedIds.length === 1
+                                      ? "case"
+                                      : "cases"
+                                  }${
+                                    suiteRunCount > 1
+                                      ? ` · ${suiteRunCount}x`
+                                      : ""
+                                  }`
+                                );
                               }}
-                              title={
-                                isStartingRun
-                                  ? "Starting test run..."
-                                  : selectedHasEvaluated
-                                    ? "Rerun selected cases (1x, 5x, 10x, or custom N)"
-                                    : "Run selected cases (1x, 5x, 10x, or custom N)"
-                              }
-                              aria-label={
-                                selectedHasEvaluated
-                                  ? `Rerun ${selectedOrderedIds.length} selected cases`
-                                  : `Run ${selectedOrderedIds.length} selected cases`
-                              }
-                              className="btn btn-sm btn-primary w-full"
+                              className="dropdown-item text-xs disabled:cursor-not-allowed disabled:opacity-45"
                             >
-                              {isStartingRun ? (
-                                <Loader2
-                                  className="size-3.5 shrink-0 animate-spin"
-                                  aria-hidden="true"
-                                />
-                              ) : selectedHasEvaluated ? (
-                                <RotateCcw
-                                  className="size-3.5 shrink-0"
-                                  aria-hidden="true"
-                                />
-                              ) : (
-                                <Play
-                                  className="size-3.5 shrink-0"
-                                  aria-hidden="true"
-                                />
-                              )}
-                              <span className="truncate">
-                                {selectedHasEvaluated ? "Rerun" : "Run"} (
-                                {selectedOrderedIds.length})
+                              <span className="inline-flex items-center gap-2">
+                                {selectedHasEvaluated ? (
+                                  <RotateCcw
+                                    className="size-3.5 shrink-0 text-solar-red"
+                                    aria-hidden="true"
+                                  />
+                                ) : (
+                                  <Play
+                                    className="size-3.5 shrink-0 text-solar-red"
+                                    aria-hidden="true"
+                                  />
+                                )}
+                                <span>
+                                  {selectedHasEvaluated
+                                    ? "Rerun Selected Cases"
+                                    : "Run Selected Cases"}
+                                  {suiteRunCount > 1
+                                    ? ` (${suiteRunCount}x)`
+                                    : ""}
+                                </span>
                               </span>
-                              <ChevronDown
-                                className={`size-3.5 shrink-0 transition-transform ${
-                                  batchRunMenuOpen ? "rotate-180" : ""
-                                }`}
-                                aria-hidden="true"
-                              />
+                              <span className="font-mono text-[11px] text-bea-text-secondary tabular-nums">
+                                {selectedOrderedIds.length * suiteRunCount}
+                              </span>
                             </button>
-
-                            {batchRunMenuOpen && (
-                              <div
-                                onClick={(e) => e.stopPropagation()}
-                                className="dropdown-menu absolute left-0 z-30 mt-1.5 w-72 p-2"
-                              >
-                                {/* Arbitrary N-Run Selector */}
-                                <div className="mb-2 space-y-1.5 rounded-lg border border-bea-border bg-bea-surface-subtle p-2">
-                                  <div className="flex items-center justify-between text-[11px] font-semibold text-bea-text-secondary">
-                                    <span className="inline-flex items-center gap-1.5">
-                                      <FlaskConical
-                                        className="size-3.5 shrink-0 text-bea-teal"
-                                        aria-hidden="true"
-                                      />
-                                      <span>Repeat Runs (N)</span>
-                                    </span>
-                                    <span className="font-mono text-bea-text-strong">
-                                      {suiteRunCount}x
-                                    </span>
-                                  </div>
-                                  <div className="flex items-center gap-1">
-                                    {RUN_PRESETS.map((n) => (
-                                      <button
-                                        key={n}
-                                        type="button"
-                                        onClick={() => setSuiteRunCount(n)}
-                                        className={`btn btn-sm flex-1 px-1.5 font-mono ${
-                                          suiteRunCount === n
-                                            ? "border-solar-red/60 bg-bea-surface-subtle text-solar-red"
-                                            : "btn-secondary"
-                                        }`}
-                                      >
-                                        <span>{n}x</span>
-                                      </button>
-                                    ))}
-                                    <input
-                                      type="number"
-                                      min={1}
-                                      max={1000}
-                                      value={suiteRunCount}
-                                      aria-label="Custom batch run count"
-                                      onChange={(e) => {
-                                        const v = parseInt(e.target.value, 10);
-                                        setSuiteRunCount(
-                                          Number.isNaN(v)
-                                            ? 1
-                                            : clampRunCount(v)
-                                        );
-                                      }}
-                                      className="input input-sm w-16 px-1.5 py-0.5 text-center font-mono text-[11px]"
-                                    />
-                                  </div>
-                                </div>
-
-                                <button
-                                  type="button"
-                                  disabled={
-                                    Boolean(isStartingRun) ||
-                                    !overview?.has_config ||
-                                    selectedOrderedIds.length === 0
-                                  }
-                                  onClick={() => {
-                                    setBatchRunMenuOpen(false);
-                                    requestStartRun(
-                                      {
-                                        suite_id: resolvedSuiteId,
-                                        case_ids:
-                                          dedupeCaseIds(
-                                            selectedOrderedIds
-                                          ),
-                                        runs: suiteRunCount,
-                                      },
-                                      `${selectedOrderedIds.length} selected ${
-                                        selectedOrderedIds.length === 1
-                                          ? "case"
-                                          : "cases"
-                                      }${
-                                        suiteRunCount > 1
-                                          ? ` · ${suiteRunCount}x`
-                                          : ""
-                                      }`
-                                    );
-                                  }}
-                                  className="dropdown-item text-xs disabled:cursor-not-allowed disabled:opacity-45"
-                                >
-                                  <span className="inline-flex items-center gap-2">
-                                    {selectedHasEvaluated ? (
-                                      <RotateCcw
-                                        className="size-3.5 shrink-0 text-solar-red"
-                                        aria-hidden="true"
-                                      />
-                                    ) : (
-                                      <Play
-                                        className="size-3.5 shrink-0 text-solar-red"
-                                        aria-hidden="true"
-                                      />
-                                    )}
-                                    <span>
-                                      {selectedHasEvaluated
-                                        ? "Rerun Selected Cases"
-                                        : "Run Selected Cases"}
-                                      {suiteRunCount > 1
-                                        ? ` (${suiteRunCount}x)`
-                                        : ""}
-                                    </span>
-                                  </span>
-                                  <span className="font-mono text-[11px] text-bea-text-secondary tabular-nums">
-                                    {selectedOrderedIds.length * suiteRunCount}
-                                  </span>
-                                </button>
-                              </div>
-                            )}
                           </div>
+                        )}
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={
+                          mutatingArchive || selectedOrderedIds.length === 0
+                        }
+                        onClick={() =>
+                          void handleRestoreCases(selectedOrderedIds)
+                        }
+                        className="btn btn-sm btn-primary min-w-0 flex-1 px-2"
+                      >
+                        {mutatingArchive ? (
+                          <Loader2
+                            className="size-3.5 shrink-0 animate-spin"
+                            aria-hidden="true"
+                          />
+                        ) : (
+                          <ArchiveRestore
+                            className="size-3.5 shrink-0"
+                            aria-hidden="true"
+                          />
+                        )}
+                        <span className="truncate">
+                          Restore ({selectedOrderedIds.length})
+                        </span>
+                      </button>
+                    )}
 
+                    {/* Far-Right Batch Overflow Menu (⋮ Select all visible + Archive Selected) */}
+                    <div className="relative shrink-0" ref={batchOverflowMenuRef}>
+                      <button
+                        type="button"
+                        aria-haspopup="menu"
+                        aria-expanded={batchOverflowMenuOpen}
+                        onClick={() => {
+                          const next = !batchOverflowMenuOpen;
+                          closeAllMenus();
+                          setBatchOverflowMenuOpen(next);
+                        }}
+                        title="More selection actions"
+                        aria-label="More selection actions"
+                        className={`btn btn-sm btn-icon ${
+                          batchOverflowMenuOpen
+                            ? "border-solar-red/60 bg-bea-surface-subtle text-solar-red"
+                            : "btn-secondary"
+                        }`}
+                      >
+                        <MoreVertical
+                          className={`size-3.5 shrink-0 ${
+                            batchOverflowMenuOpen ? "" : "text-bea-text-secondary"
+                          }`}
+                          aria-hidden="true"
+                        />
+                      </button>
+
+                      {batchOverflowMenuOpen && (
+                        <div className="dropdown-menu absolute right-0 z-30 mt-1.5 w-56 p-1.5">
                           <button
                             type="button"
-                            disabled={
-                              mutatingArchive || selectedOrderedIds.length === 0
-                            }
-                            onClick={() =>
-                              openArchiveConfirm(selectedOrderedIds)
-                            }
-                            className="btn btn-sm btn-secondary shrink-0"
+                            onClick={() => {
+                              setBatchOverflowMenuOpen(false);
+                              setCheckedCaseIds((prev) =>
+                                toggleSelectAllVisible(visibleCaseIds, prev)
+                              );
+                            }}
+                            className="dropdown-item text-xs"
                           >
-                            <Archive
-                              className="size-3.5 shrink-0 text-bea-text-secondary"
-                              aria-hidden="true"
-                            />
-                            <span>Archive ({selectedOrderedIds.length})</span>
+                            <span className="inline-flex items-center gap-2">
+                              <Check
+                                className="size-3.5 shrink-0 text-bea-text-secondary"
+                                aria-hidden="true"
+                              />
+                              <span>
+                                {selectionState.allVisibleSelected
+                                  ? `Deselect all visible (${visibleCaseIds.length})`
+                                  : `Select all visible (${visibleCaseIds.length})`}
+                              </span>
+                            </span>
                           </button>
-                        </>
-                      ) : (
-                        <button
-                          type="button"
-                          disabled={
-                            mutatingArchive || selectedOrderedIds.length === 0
-                          }
-                          onClick={() =>
-                            void handleRestoreCases(selectedOrderedIds)
-                          }
-                          className="btn btn-sm btn-primary w-full"
-                        >
-                          {mutatingArchive ? (
-                            <Loader2
-                              className="size-3.5 shrink-0 animate-spin"
-                              aria-hidden="true"
-                            />
-                          ) : (
-                            <ArchiveRestore
-                              className="size-3.5 shrink-0"
-                              aria-hidden="true"
-                            />
+                          {caseViewMode === "active" && (
+                            <>
+                              <div className="my-1 border-t border-bea-border" />
+                              <button
+                                type="button"
+                                disabled={
+                                  mutatingArchive ||
+                                  selectedOrderedIds.length === 0
+                                }
+                                onClick={() => {
+                                  setBatchOverflowMenuOpen(false);
+                                  openArchiveConfirm(selectedOrderedIds);
+                                }}
+                                className="dropdown-item text-xs text-solar-red disabled:cursor-not-allowed disabled:opacity-45"
+                              >
+                                <span className="inline-flex items-center gap-2">
+                                  <Archive
+                                    className="size-3.5 shrink-0"
+                                    aria-hidden="true"
+                                  />
+                                  <span>
+                                    Archive Selected ({selectedOrderedIds.length})...
+                                  </span>
+                                </span>
+                              </button>
+                            </>
                           )}
-                          <span>Restore ({selectedOrderedIds.length})</span>
-                        </button>
+                        </div>
                       )}
                     </div>
                   </div>
@@ -6174,7 +6295,7 @@ export function EvalDashboard({
                               {showCheckboxAndActions && (
                                 <div
                                   onClick={(e) => e.stopPropagation()}
-                                  className="flex shrink-0 items-center gap-0.5"
+                                  className="inline-flex h-6 shrink-0 items-center divide-x divide-bea-border overflow-hidden rounded-md border border-bea-border bg-bea-surface-subtle/80 opacity-0 transition-opacity group-hover/case-card:opacity-100 group-focus-within/case-card:opacity-100 [@media(hover:none)]:opacity-100"
                                 >
                                   {!isArchivedCase ? (
                                     <>
@@ -6200,7 +6321,7 @@ export function EvalDashboard({
                                         }
                                         title={`Run ${c.id}${suiteRunCount > 1 ? ` (${suiteRunCount}x)` : ""}`}
                                         aria-label={`Run ${c.id}`}
-                                        className="btn btn-sm btn-icon btn-ghost h-6 min-h-0 w-6 text-bea-text-secondary opacity-0 transition-opacity hover:text-solar-red group-hover/case-card:opacity-100 group-focus-within/case-card:opacity-100 [@media(hover:none)]:opacity-100"
+                                        className="inline-flex h-6 w-6 items-center justify-center text-bea-text-secondary transition hover:bg-bea-card hover:text-solar-red disabled:cursor-not-allowed disabled:opacity-45"
                                       >
                                         <Play
                                           className="size-3.5 shrink-0"
@@ -6215,7 +6336,7 @@ export function EvalDashboard({
                                         }
                                         title={`Archive ${c.id}`}
                                         aria-label={`Archive ${c.id}`}
-                                        className="btn btn-sm btn-icon btn-ghost h-6 min-h-0 w-6 text-bea-text-secondary opacity-0 transition-opacity hover:text-solar-red group-hover/case-card:opacity-100 group-focus-within/case-card:opacity-100 [@media(hover:none)]:opacity-100"
+                                        className="inline-flex h-6 w-6 items-center justify-center text-bea-text-secondary transition hover:bg-bea-card hover:text-solar-red disabled:cursor-not-allowed disabled:opacity-45"
                                       >
                                         <Archive
                                           className="size-3.5 shrink-0"
@@ -6232,7 +6353,7 @@ export function EvalDashboard({
                                       }
                                       title={`Restore ${c.id} to Working Cases`}
                                       aria-label={`Restore ${c.id}`}
-                                      className="btn btn-sm btn-icon btn-ghost h-6 min-h-0 w-6 text-bea-text-secondary opacity-0 transition-opacity hover:text-bea-emerald group-hover/case-card:opacity-100 group-focus-within/case-card:opacity-100 [@media(hover:none)]:opacity-100"
+                                      className="inline-flex h-6 w-6 items-center justify-center text-bea-text-secondary transition hover:bg-bea-card hover:text-bea-emerald disabled:cursor-not-allowed disabled:opacity-45"
                                     >
                                       <ArchiveRestore
                                         className="size-3.5 shrink-0"
@@ -7055,102 +7176,111 @@ export function EvalDashboard({
 
                           <div
                             onClick={(e) => e.stopPropagation()}
-                            className="flex items-center gap-1"
+                            className="flex items-center gap-1.5"
                           >
-                            {r.status !== "running" &&
-                              (isConfirmingDelete ? (
-                                <span className="inline-flex h-7 items-center overflow-hidden rounded-md border border-bea-border bg-bea-card">
-                                  <button
-                                    type="button"
-                                    disabled={isMutating}
-                                    onClick={() => {
-                                      setConfirmDeleteJobId(null);
-                                      void handleDeleteRun(r);
-                                    }}
-                                    title="Confirm delete run"
-                                    aria-label="Confirm delete run"
-                                    className="inline-flex h-7 w-7 items-center justify-center bg-solar-red text-white transition hover:bg-solar-red-orange disabled:opacity-50"
-                                  >
-                                    <Check className="size-3.5 shrink-0" aria-hidden="true" />
-                                  </button>
-                                  <button
-                                    type="button"
-                                    disabled={isMutating}
-                                    onClick={() => setConfirmDeleteJobId(null)}
-                                    title="Cancel delete"
-                                    aria-label="Cancel delete"
-                                    className="inline-flex h-7 w-7 items-center justify-center border-l border-bea-border bg-bea-card text-bea-text-secondary transition hover:bg-bea-surface-subtle hover:text-bea-text-strong disabled:opacity-50"
-                                  >
-                                    <X className="size-3.5 shrink-0" aria-hidden="true" />
-                                  </button>
-                                </span>
-                              ) : (
+                            {r.status !== "running" && isConfirmingDelete && (
+                              <span className="inline-flex h-7 items-center divide-x divide-bea-border overflow-hidden rounded-md border border-bea-border bg-bea-card">
+                                <button
+                                  type="button"
+                                  disabled={isMutating}
+                                  onClick={() => {
+                                    setConfirmDeleteJobId(null);
+                                    void handleDeleteRun(r);
+                                  }}
+                                  title="Confirm delete run"
+                                  aria-label="Confirm delete run"
+                                  className="inline-flex h-7 w-7 items-center justify-center bg-solar-red text-white transition hover:bg-solar-red-orange disabled:opacity-50"
+                                >
+                                  <Check className="size-3.5 shrink-0" aria-hidden="true" />
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={isMutating}
+                                  onClick={() => setConfirmDeleteJobId(null)}
+                                  title="Cancel delete"
+                                  aria-label="Cancel delete"
+                                  className="inline-flex h-7 w-7 items-center justify-center bg-bea-card text-bea-text-secondary transition hover:bg-bea-surface-subtle hover:text-bea-text-strong disabled:opacity-50"
+                                >
+                                  <X className="size-3.5 shrink-0" aria-hidden="true" />
+                                </button>
+                              </span>
+                            )}
+
+                            <div
+                              className={`inline-flex h-7 items-center divide-x divide-bea-border overflow-hidden rounded-md border border-bea-border bg-bea-surface-subtle/80 transition-opacity ${
+                                r.pinned || isViewingSnapshot
+                                  ? "opacity-100"
+                                  : "opacity-0 group-hover/run-card:opacity-100 group-focus-within/run-card:opacity-100 [@media(hover:none)]:opacity-100"
+                              }`}
+                            >
+                              {r.status !== "running" && !isConfirmingDelete && (
                                 <button
                                   type="button"
                                   disabled={isMutating}
                                   onClick={() => setConfirmDeleteJobId(r.job_id)}
                                   title="Delete past run"
                                   aria-label="Delete run"
-                                  className="btn btn-sm btn-icon btn-ghost h-7 min-h-0 w-7 text-bea-text-secondary opacity-0 transition-opacity hover:text-solar-red group-hover/run-card:opacity-100 group-focus-within/run-card:opacity-100 [@media(hover:none)]:opacity-100"
+                                  className="inline-flex h-7 w-7 items-center justify-center text-bea-text-secondary transition hover:bg-bea-card hover:text-solar-red disabled:cursor-not-allowed disabled:opacity-45"
                                 >
                                   <Trash2 className="size-3.5 shrink-0" aria-hidden="true" />
                                 </button>
-                              ))}
-
-                            <button
-                              type="button"
-                              disabled={isMutating}
-                              onClick={() => void handleTogglePinRun(r)}
-                              title={
-                                r.pinned
-                                  ? "Pinned — click to unpin (allow auto-pruning)"
-                                  : "Pin run (exempt from auto-pruning)"
-                              }
-                              aria-label={r.pinned ? "Unpin run" : "Pin run"}
-                              className={`btn btn-sm btn-icon h-7 min-h-0 w-7 transition-opacity ${
-                                r.pinned
-                                  ? "border-solar-red/60 bg-bea-surface-subtle text-solar-red opacity-100"
-                                  : "btn-ghost text-bea-text-secondary opacity-0 group-hover/run-card:opacity-100 group-focus-within/run-card:opacity-100 [@media(hover:none)]:opacity-100"
-                              }`}
-                            >
-                              {r.pinned ? (
-                                <PinOff className="size-3.5 shrink-0" aria-hidden="true" />
-                              ) : (
-                                <Pin className="size-3.5 shrink-0" aria-hidden="true" />
                               )}
-                            </button>
 
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setViewPriorDuringRun(false);
-                                onSelectJobId?.(
-                                  isViewingSnapshot ? "" : r.job_id
-                                );
-                                setLogsModalOpen(false);
-                              }}
-                              title={
-                                isViewingSnapshot
-                                  ? "Viewing this run in dashboard (click to return to latest)"
-                                  : r.status === "running"
-                                    ? `View live ${formatRunDisplayName(r)} in dashboard`
-                                    : `Open ${formatRunDisplayName(r)} in dashboard`
-                              }
-                              aria-label={
-                                isViewingSnapshot
-                                  ? `Return from ${formatRunDisplayName(r)}`
-                                  : r.status === "running"
-                                    ? `View live ${formatRunDisplayName(r)}`
-                                    : `Open ${formatRunDisplayName(r)}`
-                              }
-                              className={`btn btn-sm btn-icon h-7 min-h-0 w-7 transition-opacity ${
-                                isViewingSnapshot
-                                  ? "border-solar-red/60 bg-bea-surface-subtle text-solar-red opacity-100"
-                                  : "btn-ghost text-bea-text-secondary opacity-0 group-hover/run-card:opacity-100 group-focus-within/run-card:opacity-100 [@media(hover:none)]:opacity-100"
-                              }`}
-                            >
-                              <History className="size-3.5 shrink-0" aria-hidden="true" />
-                            </button>
+                              <button
+                                type="button"
+                                disabled={isMutating}
+                                onClick={() => void handleTogglePinRun(r)}
+                                title={
+                                  r.pinned
+                                    ? "Pinned — click to unpin (allow auto-pruning)"
+                                    : "Pin run (exempt from auto-pruning)"
+                                }
+                                aria-label={r.pinned ? "Unpin run" : "Pin run"}
+                                className={`inline-flex h-7 w-7 items-center justify-center transition disabled:cursor-not-allowed disabled:opacity-45 ${
+                                  r.pinned
+                                    ? "bg-solar-red/10 text-solar-red hover:bg-solar-red/15"
+                                    : "text-bea-text-secondary hover:bg-bea-card hover:text-bea-text-strong"
+                                }`}
+                              >
+                                {r.pinned ? (
+                                  <PinOff className="size-3.5 shrink-0" aria-hidden="true" />
+                                ) : (
+                                  <Pin className="size-3.5 shrink-0" aria-hidden="true" />
+                                )}
+                              </button>
+
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setViewPriorDuringRun(false);
+                                  onSelectJobId?.(
+                                    isViewingSnapshot ? "" : r.job_id
+                                  );
+                                  setLogsModalOpen(false);
+                                }}
+                                title={
+                                  isViewingSnapshot
+                                    ? "Viewing this run in dashboard (click to return to latest)"
+                                    : r.status === "running"
+                                      ? `View live ${formatRunDisplayName(r)} in dashboard`
+                                      : `Open ${formatRunDisplayName(r)} in dashboard`
+                                }
+                                aria-label={
+                                  isViewingSnapshot
+                                    ? `Return from ${formatRunDisplayName(r)}`
+                                    : r.status === "running"
+                                      ? `View live ${formatRunDisplayName(r)}`
+                                      : `Open ${formatRunDisplayName(r)}`
+                                }
+                                className={`inline-flex h-7 w-7 items-center justify-center transition ${
+                                  isViewingSnapshot
+                                    ? "bg-solar-red/10 text-solar-red hover:bg-solar-red/15"
+                                    : "text-bea-text-secondary hover:bg-bea-card hover:text-bea-text-strong"
+                                }`}
+                              >
+                                <History className="size-3.5 shrink-0" aria-hidden="true" />
+                              </button>
+                            </div>
                           </div>
                         </div>
                       </div>

@@ -8,6 +8,7 @@ import {
   Bot,
   ExternalLink,
   Loader2,
+  MoreVertical,
   RotateCcw,
   Scale,
   Search,
@@ -278,8 +279,36 @@ export function CompareRunsPanel({
   const [detailError, setDetailError] = useState<string | null>(null);
   const [baseDetail, setBaseDetail] = useState<EvalCaseDetail | null>(null);
   const [targetDetail, setTargetDetail] = useState<EvalCaseDetail | null>(null);
+  const [actionsMenuOpen, setActionsMenuOpen] = useState(false);
 
   const snapshotCacheRef = useRef<Map<string, EvalCaseDetail>>(new Map());
+  const actionsMenuRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!actionsMenuOpen) return;
+    const onDocMouseDown = (e: MouseEvent) => {
+      if (
+        actionsMenuRef.current &&
+        actionsMenuRef.current.contains(e.target as Node)
+      ) {
+        return;
+      }
+      setActionsMenuOpen(false);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setActionsMenuOpen(false);
+    };
+    document.addEventListener("mousedown", onDocMouseDown);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", onDocMouseDown);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [actionsMenuOpen]);
+
+  useEffect(() => {
+    setActionsMenuOpen(false);
+  }, [selectedCaseId, compareResult]);
 
   // Pick initial category & selected case whenever compareResult changes
   useEffect(() => {
@@ -1066,42 +1095,21 @@ export function CompareRunsPanel({
                         </div>
                       </div>
 
-                      {/* Quick Actions */}
+                      {/* Quick Actions: [Ask Maintainer] [Re-run] [⋮] */}
                       <div className="flex flex-wrap items-center gap-1.5">
-                        {selectedEntry.category !== "only_target" && (
+                        {onAskReference && (
                           <button
                             type="button"
                             onClick={() =>
-                              onJumpToCaseSnapshot(
-                                activeCaseId,
-                                compareResult.base_run.job_id
-                              )
+                              onAskReference(`@case:${activeCaseId}`)
                             }
-                            className="btn btn-sm btn-secondary text-[11px]"
+                            className="btn btn-sm btn-solar text-[11px]"
                           >
-                            <ExternalLink
+                            <Sparkles
                               className="size-3.5 shrink-0"
                               aria-hidden="true"
                             />
-                            <span>Open Before</span>
-                          </button>
-                        )}
-                        {selectedEntry.category !== "only_base" && (
-                          <button
-                            type="button"
-                            onClick={() =>
-                              onJumpToCaseSnapshot(
-                                activeCaseId,
-                                compareResult.target_run.job_id
-                              )
-                            }
-                            className="btn btn-sm btn-secondary text-[11px]"
-                          >
-                            <ExternalLink
-                              className="size-3.5 shrink-0"
-                              aria-hidden="true"
-                            />
-                            <span>Open After</span>
+                            <span>Ask Maintainer</span>
                           </button>
                         )}
                         {hasConfig && onRunCases && (
@@ -1118,21 +1126,75 @@ export function CompareRunsPanel({
                             <span>Re-run</span>
                           </button>
                         )}
-                        {onAskReference && (
+                        <div className="relative" ref={actionsMenuRef}>
                           <button
                             type="button"
-                            onClick={() =>
-                              onAskReference(`@case:${activeCaseId}`)
-                            }
-                            className="btn btn-sm btn-solar text-[11px]"
+                            aria-haspopup="menu"
+                            aria-expanded={actionsMenuOpen}
+                            onClick={() => setActionsMenuOpen((prev) => !prev)}
+                            title={`Open snapshots for ${activeCaseId}`}
+                            aria-label={`More actions for ${activeCaseId}`}
+                            className={`btn btn-sm btn-icon ${
+                              actionsMenuOpen
+                                ? "border-solar-red/60 bg-bea-surface-subtle text-solar-red"
+                                : "btn-secondary"
+                            }`}
                           >
-                            <Sparkles
-                              className="size-3.5 shrink-0"
+                            <MoreVertical
+                              className={`size-3.5 shrink-0 ${
+                                actionsMenuOpen ? "" : "text-bea-text-secondary"
+                              }`}
                               aria-hidden="true"
                             />
-                            <span>Ask Maintainer</span>
                           </button>
-                        )}
+
+                          {actionsMenuOpen && (
+                            <div className="dropdown-menu absolute right-0 z-30 mt-1.5 w-52 p-1.5">
+                              {selectedEntry.category !== "only_target" && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setActionsMenuOpen(false);
+                                    onJumpToCaseSnapshot(
+                                      activeCaseId,
+                                      compareResult.base_run.job_id
+                                    );
+                                  }}
+                                  className="dropdown-item text-xs"
+                                >
+                                  <span className="inline-flex items-center gap-2">
+                                    <ExternalLink
+                                      className="size-3.5 shrink-0 text-bea-text-secondary"
+                                      aria-hidden="true"
+                                    />
+                                    <span>Open Before Snapshot</span>
+                                  </span>
+                                </button>
+                              )}
+                              {selectedEntry.category !== "only_base" && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setActionsMenuOpen(false);
+                                    onJumpToCaseSnapshot(
+                                      activeCaseId,
+                                      compareResult.target_run.job_id
+                                    );
+                                  }}
+                                  className="dropdown-item text-xs"
+                                >
+                                  <span className="inline-flex items-center gap-2">
+                                    <ExternalLink
+                                      className="size-3.5 shrink-0 text-bea-text-secondary"
+                                      aria-hidden="true"
+                                    />
+                                    <span>Open After Snapshot</span>
+                                  </span>
+                                </button>
+                              )}
+                            </div>
+                          )}
+                        </div>
                       </div>
                     </div>
 
