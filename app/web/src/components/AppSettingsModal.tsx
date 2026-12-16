@@ -7,7 +7,6 @@ import {
   Gauge,
   Info,
   Loader2,
-  Monitor,
   Moon,
   Palette,
   Settings,
@@ -26,7 +25,6 @@ import {
 import { apiUrl } from "@/lib/basePath";
 import {
   applyThemeToDocument,
-  getSystemPrefersDark,
   readStoredThemePreference,
   resolveThemePreference,
   writeStoredThemePreference,
@@ -41,32 +39,6 @@ interface AppSettingsModalProps {
   onClose: () => void;
 }
 
-const THEME_OPTIONS: Array<{
-  value: ThemePreference;
-  label: string;
-  description: string;
-  Icon: typeof Sun;
-}> = [
-  {
-    value: "light",
-    label: "Light",
-    description: "Bright surface palette for well-lit environments.",
-    Icon: Sun,
-  },
-  {
-    value: "dark",
-    label: "Dark",
-    description: "Low-glare dark surface palette.",
-    Icon: Moon,
-  },
-  {
-    value: "system",
-    label: "System",
-    description: "Automatically match your operating system appearance.",
-    Icon: Monitor,
-  },
-];
-
 export function AppSettingsModal({
   open,
   initialTab = "appearance",
@@ -78,11 +50,10 @@ export function AppSettingsModal({
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const [draftTheme, setDraftTheme] = useState<ThemePreference>("system");
+  const [draftTheme, setDraftTheme] = useState<ThemePreference>("light");
   const [draftConcurrencyInput, setDraftConcurrencyInput] = useState<string>(
     String(DEFAULT_EVAL_CONCURRENCY)
   );
-  const [systemDark, setSystemDark] = useState(false);
 
   const ctxLoading = projectsCtx?.appSettingsLoading ?? false;
   const ctxTheme = projectsCtx?.themePreference;
@@ -92,7 +63,6 @@ export function AppSettingsModal({
     if (!open) return;
     setActiveTab(initialTab);
     setError(null);
-    setSystemDark(getSystemPrefersDark());
 
     if (projectsCtx) {
       if (ctxLoading) {
@@ -100,7 +70,7 @@ export function AppSettingsModal({
         return;
       }
       setLoading(false);
-      setDraftTheme(ctxTheme ?? "system");
+      setDraftTheme(ctxTheme ?? "light");
       setDraftConcurrencyInput(
         String(ctxConcurrency ?? DEFAULT_EVAL_CONCURRENCY)
       );
@@ -185,9 +155,7 @@ export function AppSettingsModal({
         }
         const saved = normalizeAppSettings(data);
         writeStoredThemePreference(saved.theme);
-        applyThemeToDocument(
-          resolveThemePreference(saved.theme, getSystemPrefersDark())
-        );
+        applyThemeToDocument(resolveThemePreference(saved.theme));
       }
       onClose();
     } catch (err) {
@@ -339,69 +307,47 @@ export function AppSettingsModal({
               {/* Right Content Panel */}
               <div className="min-h-0 flex-1 overflow-y-auto p-5">
                 {activeTab === "appearance" && (
-                  <div className="space-y-5">
-                    <section>
-                      <h4 className="text-sm font-semibold text-bea-text-strong">
-                        Theme
-                      </h4>
-                      <p className="mt-0.5 text-xs text-bea-text-secondary">
-                        Choose how AskAsk* Workbench looks. Syncs with the AI Assistant drawer and persists across sessions.
-                      </p>
+                  <div className="space-y-6">
+                    <section aria-labelledby="app-setting-theme-heading">
+                      <div className="mb-2">
+                        <h4
+                          id="app-setting-theme-heading"
+                          className="text-sm font-semibold text-bea-text-strong"
+                        >
+                          Theme
+                        </h4>
+                        <p className="text-xs text-bea-text-secondary">
+                          Choose light or dark color scheme for the workbench.
+                        </p>
+                      </div>
 
-                      <div
-                        role="radiogroup"
-                        aria-label="Theme preference"
-                        className="mt-3.5 space-y-2.5"
-                      >
-                        {THEME_OPTIONS.map(({ value, label, description, Icon }) => {
-                          const selected = draftTheme === value;
-                          const descText =
-                            value === "system"
-                              ? `${description} (currently ${
-                                  systemDark ? "Dark" : "Light"
-                                })`
-                              : description;
+                      <div className="grid grid-cols-2 gap-2">
+                        {(["light", "dark"] as ThemePreference[]).map((t) => {
+                          const active = draftTheme === t;
                           return (
                             <button
-                              key={value}
+                              key={t}
                               type="button"
-                              role="radio"
-                              aria-checked={selected}
-                              onClick={() => setDraftTheme(value)}
-                              className={`flex w-full cursor-pointer items-start gap-3 rounded-xl border p-3.5 text-left transition ${
-                                selected
-                                  ? "border-solar-red bg-bea-surface-subtle ring-1 ring-solar-red/30"
-                                  : "border-bea-border bg-bea-card hover:bg-bea-surface-subtle/60"
+                              aria-pressed={active}
+                              onClick={() => setDraftTheme(t)}
+                              className={`flex cursor-pointer items-center justify-center gap-2 rounded-xl border px-3 py-2.5 text-sm font-medium transition ${
+                                active
+                                  ? "border-solar-red bg-solar-red/10 text-solar-red"
+                                  : "border-bea-border bg-bea-surface-subtle/40 text-bea-text-strong hover:bg-bea-surface-subtle"
                               }`}
                             >
-                              <div
-                                className={`mt-0.5 flex size-8 shrink-0 items-center justify-center rounded-lg border ${
-                                  selected
-                                    ? "border-solar-red/30 bg-bea-card text-solar-red"
-                                    : "border-bea-border bg-bea-surface-subtle text-bea-text-secondary"
-                                }`}
-                              >
-                                <Icon
+                              {t === "light" ? (
+                                <Sun
                                   className="size-4 shrink-0"
                                   aria-hidden="true"
                                 />
-                              </div>
-                              <div className="min-w-0 flex-1">
-                                <div className="flex items-center justify-between gap-2">
-                                  <span className="text-sm font-semibold text-bea-text-strong">
-                                    {label}
-                                  </span>
-                                  {selected && (
-                                    <Check
-                                      className="size-4 shrink-0 text-solar-red"
-                                      aria-hidden="true"
-                                    />
-                                  )}
-                                </div>
-                                <p className="mt-0.5 text-xs text-bea-text-secondary">
-                                  {descText}
-                                </p>
-                              </div>
+                              ) : (
+                                <Moon
+                                  className="size-4 shrink-0"
+                                  aria-hidden="true"
+                                />
+                              )}
+                              <span className="capitalize">{t}</span>
                             </button>
                           );
                         })}

@@ -16,7 +16,6 @@ import { apiUrl } from "@/lib/basePath";
 import {
   THEME_STORAGE_KEY,
   applyThemeToDocument,
-  getSystemPrefersDark,
   readStoredThemePreference,
   resolveThemePreference,
   writeStoredThemePreference,
@@ -58,12 +57,11 @@ export function ProjectsProvider({
     null
   );
   const [themePreference, setThemePreferenceState] =
-    useState<ThemePreference>("system");
+    useState<ThemePreference>("light");
   const [evalConcurrency, setEvalConcurrency] = useState<number>(
     DEFAULT_EVAL_CONCURRENCY
   );
   const [appSettingsLoading, setAppSettingsLoading] = useState(true);
-  const [systemPrefersDark, setSystemPrefersDark] = useState(false);
   const [themeHydrated, setThemeHydrated] = useState(false);
   const hasMutatedSettingsRef = useRef(false);
 
@@ -122,20 +120,9 @@ export function ProjectsProvider({
 
   useEffect(() => {
     const initialPref = readStoredThemePreference();
-    const initialSystemDark = getSystemPrefersDark();
     setThemePreferenceState(initialPref);
-    setSystemPrefersDark(initialSystemDark);
     setThemeHydrated(true);
-    applyThemeToDocument(resolveThemePreference(initialPref, initialSystemDark));
-
-    const mediaQuery =
-      typeof window.matchMedia === "function"
-        ? window.matchMedia("(prefers-color-scheme: dark)")
-        : null;
-    const handleMediaChange = (e: MediaQueryListEvent) => {
-      setSystemPrefersDark(e.matches);
-    };
-    mediaQuery?.addEventListener?.("change", handleMediaChange);
+    applyThemeToDocument(resolveThemePreference(initialPref));
 
     const handleStorage = (e: StorageEvent) => {
       if (e.key === null || e.key === THEME_STORAGE_KEY) {
@@ -156,9 +143,7 @@ export function ProjectsProvider({
         setEvalConcurrency(normalized.eval_concurrency);
         setThemePreferenceState(normalized.theme);
         writeStoredThemePreference(normalized.theme);
-        applyThemeToDocument(
-          resolveThemePreference(normalized.theme, getSystemPrefersDark())
-        );
+        applyThemeToDocument(resolveThemePreference(normalized.theme));
       })
       .catch(() => {
         // Fall back gracefully to localStorage theme & default concurrency if offline
@@ -171,15 +156,11 @@ export function ProjectsProvider({
 
     return () => {
       settingsController.abort();
-      mediaQuery?.removeEventListener?.("change", handleMediaChange);
       window.removeEventListener("storage", handleStorage);
     };
   }, []);
 
-  const resolvedTheme = resolveThemePreference(
-    themePreference,
-    systemPrefersDark
-  );
+  const resolvedTheme = resolveThemePreference(themePreference);
 
   useEffect(() => {
     if (!themeHydrated) return;
@@ -190,9 +171,7 @@ export function ProjectsProvider({
     hasMutatedSettingsRef.current = true;
     setThemePreferenceState(next);
     writeStoredThemePreference(next);
-    applyThemeToDocument(
-      resolveThemePreference(next, getSystemPrefersDark())
-    );
+    applyThemeToDocument(resolveThemePreference(next));
     void fetch(apiUrl("/api/settings"), {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
@@ -222,9 +201,7 @@ export function ProjectsProvider({
       setEvalConcurrency(saved.eval_concurrency);
       setThemePreferenceState(saved.theme);
       writeStoredThemePreference(saved.theme);
-      applyThemeToDocument(
-        resolveThemePreference(saved.theme, getSystemPrefersDark())
-      );
+      applyThemeToDocument(resolveThemePreference(saved.theme));
       return saved;
     },
     []

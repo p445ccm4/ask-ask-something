@@ -1,25 +1,21 @@
 export const THEME_STORAGE_KEY = "ag-workbench-theme";
 
-export type ThemePreference = "light" | "dark" | "system";
+export type ThemePreference = "light" | "dark";
 export type ResolvedTheme = "light" | "dark";
 
 export function normalizeThemePreference(
   raw: string | null | undefined
 ): ThemePreference {
-  if (raw === "light" || raw === "dark") {
-    return raw;
+  if (raw === "dark") {
+    return "dark";
   }
-  return "system";
+  return "light";
 }
 
 export function resolveThemePreference(
-  preference: ThemePreference,
-  systemPrefersDark: boolean
+  preference: ThemePreference
 ): ResolvedTheme {
-  if (preference === "light" || preference === "dark") {
-    return preference;
-  }
-  return systemPrefersDark ? "dark" : "light";
+  return preference === "dark" ? "dark" : "light";
 }
 
 export function readStoredThemePreference(
@@ -31,11 +27,11 @@ export function readStoredThemePreference(
       : typeof window !== "undefined"
       ? window.localStorage
       : null;
-  if (!target) return "system";
+  if (!target) return "light";
   try {
     return normalizeThemePreference(target.getItem(THEME_STORAGE_KEY));
   } catch {
-    return "system";
+    return "light";
   }
 }
 
@@ -51,24 +47,9 @@ export function writeStoredThemePreference(
       : null;
   if (!target) return;
   try {
-    if (preference === "system") {
-      target.removeItem(THEME_STORAGE_KEY);
-    } else {
-      target.setItem(THEME_STORAGE_KEY, preference);
-    }
+    target.setItem(THEME_STORAGE_KEY, normalizeThemePreference(preference));
   } catch {
     // Ignore storage write errors in restricted environments
-  }
-}
-
-export function getSystemPrefersDark(): boolean {
-  if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
-    return false;
-  }
-  try {
-    return window.matchMedia("(prefers-color-scheme: dark)").matches;
-  } catch {
-    return false;
   }
 }
 

@@ -17,7 +17,7 @@ def test_app_settings_defaults_and_persistence(tmp_path: Path) -> None:
     try:
         assert db.get_app_settings() == {
             "eval_concurrency": 50,
-            "theme": "system",
+            "theme": "light",
         }
         assert db.get_eval_concurrency() == 50
 
@@ -48,13 +48,14 @@ def test_app_settings_validation_rejects_invalid_values(tmp_path: Path) -> None:
             with pytest.raises(ValueError):
                 db.update_app_settings(eval_concurrency=bad_conc)  # type: ignore[arg-type]
 
-        with pytest.raises(ValueError):
-            db.update_app_settings(theme="sepia")
+        for bad_theme in ("sepia", "system"):
+            with pytest.raises(ValueError):
+                db.update_app_settings(theme=bad_theme)
 
         # Unchanged after rejected writes
         assert db.get_app_settings() == {
             "eval_concurrency": 50,
-            "theme": "system",
+            "theme": "light",
         }
     finally:
         db.close()
@@ -96,7 +97,16 @@ def test_legacy_migration_strips_suite_concurrency_and_seeds_app_settings(tmp_pa
             created_at REAL NOT NULL,
             updated_at REAL NOT NULL
         );
+        CREATE TABLE app_settings (
+            key TEXT PRIMARY KEY,
+            value_json TEXT NOT NULL,
+            updated_at REAL NOT NULL
+        );
         """
+    )
+    conn.execute(
+        "INSERT INTO app_settings(key, value_json, updated_at) VALUES (?, ?, ?)",
+        ("theme", json.dumps("system"), now),
     )
     conn.execute(
         "INSERT INTO projects(id, name, active_env, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
@@ -147,7 +157,7 @@ def test_legacy_migration_strips_suite_concurrency_and_seeds_app_settings(tmp_pa
         assert "concurrency" not in suite["config"]
         assert suite["config"]["agent_name"] == "AskHR"
         assert suite["config"]["judge"]["model"] == "gemini-4-carbon"
-        assert db.get_app_settings() == {"eval_concurrency": 50, "theme": "system"}
+        assert db.get_app_settings() == {"eval_concurrency": 50, "theme": "light"}
     finally:
         db.close()
 
@@ -194,7 +204,7 @@ def test_settings_api_get_and_patch(tmp_path: Path) -> None:
 
     res = client.get("/settings")
     assert res.status_code == 200
-    assert res.json() == {"eval_concurrency": 50, "theme": "system"}
+    assert res.json() == {"eval_concurrency": 50, "theme": "light"}
 
     res = client.patch("/settings", json={"eval_concurrency": 90, "theme": "dark"})
     assert res.status_code == 200
@@ -206,6 +216,7 @@ def test_settings_api_get_and_patch(tmp_path: Path) -> None:
         {"eval_concurrency": 201},
         {"eval_concurrency": True},
         {"theme": "sepia"},
+        {"theme": "system"},
     ):
         bad_res = client.patch("/settings", json=bad_payload)
         assert bad_res.status_code == 422

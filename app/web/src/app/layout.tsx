@@ -12,7 +12,7 @@ const THEME_INIT_SCRIPT = `
 (function() {
   try {
     var stored = localStorage.getItem("ag-workbench-theme");
-    var isDark = stored === "dark" || (stored !== "light" && window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches);
+    var isDark = stored === "dark";
     document.documentElement.classList.toggle("dark", isDark);
     document.documentElement.style.colorScheme = isDark ? "dark" : "light";
   } catch (e) {}

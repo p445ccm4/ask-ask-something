@@ -24,8 +24,8 @@ SCORE_BY_STATUS: dict[str, float] = {
 DEFAULT_EVAL_CONCURRENCY = 50
 MIN_EVAL_CONCURRENCY = 1
 MAX_EVAL_CONCURRENCY = 200
-VALID_THEMES: tuple[str, ...] = ("light", "dark", "system")
-DEFAULT_THEME = "system"
+VALID_THEMES: tuple[str, ...] = ("light", "dark")
+DEFAULT_THEME = "light"
 
 
 def strip_suite_concurrency(config: dict[str, Any] | None) -> dict[str, Any]:
@@ -1115,6 +1115,20 @@ class AskWorkbenchDB:
                 conn.execute(
                     "UPDATE eval_suites SET config_json = ? WHERE id = ?",
                     (json.dumps(cleaned_cfg, ensure_ascii=False), sr["id"]),
+                )
+
+        theme_row = conn.execute(
+            "SELECT value_json FROM app_settings WHERE key = 'theme'"
+        ).fetchone()
+        if theme_row is not None:
+            try:
+                parsed_theme = json.loads(theme_row["value_json"])
+            except Exception:
+                parsed_theme = None
+            if parsed_theme not in VALID_THEMES:
+                conn.execute(
+                    "UPDATE app_settings SET value_json = ?, updated_at = ? WHERE key = 'theme'",
+                    (json.dumps(DEFAULT_THEME), time.time()),
                 )
 
     def _run_legacy_alter_rebuild_locked(

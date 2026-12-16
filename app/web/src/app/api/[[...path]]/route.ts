@@ -8,4 +8,5 @@ export const { GET, POST, PATCH, DELETE } = createScopedProxyHandlers([
   "projects",
   "eval",
   "workspaces",
+  "settings",
 ]);

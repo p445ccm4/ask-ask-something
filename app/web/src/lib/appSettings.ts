@@ -7,7 +7,7 @@ export const DEFAULT_EVAL_CONCURRENCY = 50;
 export const MIN_EVAL_CONCURRENCY = 1;
 export const MAX_EVAL_CONCURRENCY = 200;
 export const CONCURRENCY_PRESETS = [10, 25, 50, 100] as const;
-export const DEFAULT_THEME: ThemePreference = "system";
+export const DEFAULT_THEME: ThemePreference = "light";
 
 export interface AppSettingsData {
   eval_concurrency: number;

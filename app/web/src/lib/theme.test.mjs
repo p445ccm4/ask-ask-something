@@ -9,25 +9,21 @@ import {
   writeStoredThemePreference,
 } from "./theme.ts";
 
-test("normalizeThemePreference recognizes light/dark and defaults unknown values to system", () => {
+test("normalizeThemePreference recognizes light/dark and defaults unknown or system values to light", () => {
   assert.equal(normalizeThemePreference("light"), "light");
   assert.equal(normalizeThemePreference("dark"), "dark");
-  assert.equal(normalizeThemePreference("system"), "system");
-  assert.equal(normalizeThemePreference(null), "system");
-  assert.equal(normalizeThemePreference(undefined), "system");
-  assert.equal(normalizeThemePreference("auto"), "system");
+  assert.equal(normalizeThemePreference("system"), "light");
+  assert.equal(normalizeThemePreference(null), "light");
+  assert.equal(normalizeThemePreference(undefined), "light");
+  assert.equal(normalizeThemePreference("auto"), "light");
 });
 
-test("resolveThemePreference resolves explicit overrides and system preference", () => {
-  assert.equal(resolveThemePreference("light", true), "light");
-  assert.equal(resolveThemePreference("light", false), "light");
-  assert.equal(resolveThemePreference("dark", true), "dark");
-  assert.equal(resolveThemePreference("dark", false), "dark");
-  assert.equal(resolveThemePreference("system", true), "dark");
-  assert.equal(resolveThemePreference("system", false), "light");
+test("resolveThemePreference resolves light and dark preferences", () => {
+  assert.equal(resolveThemePreference("light"), "light");
+  assert.equal(resolveThemePreference("dark"), "dark");
 });
 
-test("readStoredThemePreference and writeStoredThemePreference persist light/dark and clear on system", () => {
+test("readStoredThemePreference and writeStoredThemePreference persist light/dark", () => {
   const store = new Map();
   const mockStorage = {
     getItem: (key) => (store.has(key) ? store.get(key) : null),
@@ -39,7 +35,7 @@ test("readStoredThemePreference and writeStoredThemePreference persist light/dar
     },
   };
 
-  assert.equal(readStoredThemePreference(mockStorage), "system");
+  assert.equal(readStoredThemePreference(mockStorage), "light");
 
   writeStoredThemePreference("dark", mockStorage);
   assert.equal(store.get(THEME_STORAGE_KEY), "dark");
@@ -48,10 +44,6 @@ test("readStoredThemePreference and writeStoredThemePreference persist light/dar
   writeStoredThemePreference("light", mockStorage);
   assert.equal(store.get(THEME_STORAGE_KEY), "light");
   assert.equal(readStoredThemePreference(mockStorage), "light");
-
-  writeStoredThemePreference("system", mockStorage);
-  assert.equal(store.has(THEME_STORAGE_KEY), false);
-  assert.equal(readStoredThemePreference(mockStorage), "system");
 });
 
 test("applyThemeToDocument toggles dark class and colorScheme", () => {

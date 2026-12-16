@@ -186,7 +186,7 @@ class UpdateAppSettingsRequest(BaseModel):
         ge=MIN_EVAL_CONCURRENCY,
         le=MAX_EVAL_CONCURRENCY,
     )
-    theme: Literal["light", "dark", "system"] | None = None
+    theme: Literal["light", "dark"] | None = None
 
     @field_validator("eval_concurrency", mode="before")
     @classmethod

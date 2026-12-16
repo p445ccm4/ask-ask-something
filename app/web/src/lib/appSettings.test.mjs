@@ -56,7 +56,7 @@ test("normalizeEvalConcurrency handles valid ints and falls back safely", () => 
 test("normalizeAppSettings normalizes both eval_concurrency and theme", () => {
   assert.deepEqual(normalizeAppSettings(null), {
     eval_concurrency: 50,
-    theme: "system",
+    theme: "light",
   });
   assert.deepEqual(
     normalizeAppSettings({ eval_concurrency: 75, theme: "dark" }),
@@ -69,7 +69,14 @@ test("normalizeAppSettings normalizes both eval_concurrency and theme", () => {
     normalizeAppSettings({ eval_concurrency: 999, theme: "sepia" }),
     {
       eval_concurrency: 50,
-      theme: "system",
+      theme: "light",
+    }
+  );
+  assert.deepEqual(
+    normalizeAppSettings({ eval_concurrency: 50, theme: "system" }),
+    {
+      eval_concurrency: 50,
+      theme: "light",
     }
   );
 });
