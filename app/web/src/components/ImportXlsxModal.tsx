@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useEffect, useState } from "react";
-import { AlertTriangle, FileSpreadsheet, Upload, X } from "lucide-react";
+import { AlertTriangle, FileSpreadsheet, Loader2, Upload, X } from "lucide-react";
 import { apiUrl } from "@/lib/basePath";
 import type { EnvName, InspectXlsxResponse } from "@/lib/types";
 
@@ -250,7 +250,7 @@ export function ImportXlsxModal({
           <div className="text-xs font-bold text-bea-text-strong">
             {file ? file.name : "Choose an .xlsx workbook to inspect"}
           </div>
-          <div className="hint-text text-[11px]">
+          <div className="hint-text">
             {inspecting
               ? "Inspecting workbook sheets and columns..."
               : "Original file is stored in workbench .data/templates/ for formatted .xlsx export"}
@@ -335,23 +335,23 @@ export function ImportXlsxModal({
               </div>
               <div className="flex items-end pb-2 sm:col-span-3">
                 <div className="flex flex-wrap gap-4">
-                  <label className="flex cursor-pointer items-center gap-1.5 text-xs font-medium text-bea-text-strong">
+                  <label className="flex cursor-pointer items-start gap-2 text-xs font-medium text-bea-text-strong">
                     <input
                       type="checkbox"
                       checked={groupBlankId}
                       onChange={(e) => setGroupBlankId(e.target.checked)}
-                      className="checkbox"
+                      className="checkbox mt-0.5 shrink-0"
                     />
-                    Group blank ID rows as multi-turn follow-ups
+                    <span>Group blank ID rows as multi-turn follow-ups</span>
                   </label>
-                  <label className="flex cursor-pointer items-center gap-1.5 text-xs font-medium text-bea-text-strong">
+                  <label className="flex cursor-pointer items-start gap-2 text-xs font-medium text-bea-text-strong">
                     <input
                       type="checkbox"
                       checked={replaceAll}
                       onChange={(e) => setReplaceAll(e.target.checked)}
-                      className="checkbox"
+                      className="checkbox mt-0.5 shrink-0"
                     />
-                    Replace existing test cases
+                    <span>Replace existing test cases</span>
                   </label>
                 </div>
               </div>
@@ -390,7 +390,7 @@ export function ImportXlsxModal({
                 </div>
               ))}
             </div>
-            <p className="hint-text text-[11px]">
+            <p className="hint-text">
               Non-empty Expected Answer, Expected Behavior, Expected Source, and Remarks values automatically merge into each turn&apos;s Expected Answer field.
             </p>
 
@@ -437,17 +437,21 @@ export function ImportXlsxModal({
             type="button"
             onClick={onClose}
             disabled={importing}
-            className="btn btn-sm btn-secondary"
+            className="btn btn-secondary"
           >
-            <X className="size-3.5 shrink-0 text-bea-text-secondary" aria-hidden="true" />
+            <X className="size-4 shrink-0 text-bea-text-secondary" aria-hidden="true" />
             <span>Cancel</span>
           </button>
           <button
             type="submit"
             disabled={importing || inspecting || !file || !inspectData}
-            className="btn btn-sm btn-solar"
+            className="btn btn-solar"
           >
-            <Upload className="size-3.5 shrink-0" aria-hidden="true" />
+            {importing ? (
+              <Loader2 className="size-4 shrink-0 animate-spin" aria-hidden="true" />
+            ) : (
+              <Upload className="size-4 shrink-0" aria-hidden="true" />
+            )}
             <span>
               {importing ? "Importing..." : "Import Test Cases"}
             </span>

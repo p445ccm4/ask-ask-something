@@ -198,22 +198,20 @@ export function AppSettingsModal({
         aria-labelledby="app-settings-modal-title"
         onClick={(e) => e.stopPropagation()}
         onSubmit={handleSubmit}
-        className="flex h-[min(86vh,580px)] max-h-[88vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl border border-bea-border bg-bea-card text-bea-text-primary shadow-xl"
+        className="modal-panel flex h-[min(86vh,580px)] max-h-[88vh] max-w-3xl flex-col overflow-hidden p-0 text-bea-text-primary"
       >
         {/* Header */}
-        <div className="flex items-center justify-between gap-3 border-b border-bea-border px-5 py-4">
-          <div className="flex min-w-0 items-center gap-3">
-            <div className="flex size-9 shrink-0 items-center justify-center rounded-xl border border-bea-border bg-bea-surface-subtle text-solar-red">
-              <Settings className="size-4 shrink-0" aria-hidden="true" />
-            </div>
+        <div className="flex items-center justify-between gap-3 border-b border-bea-border px-5 py-3.5">
+          <div className="flex min-w-0 items-center gap-2.5">
+            <Settings className="size-4 shrink-0 text-solar-red" aria-hidden="true" />
             <div className="min-w-0">
               <h3
                 id="app-settings-modal-title"
-                className="truncate text-base font-bold text-bea-text-strong"
+                className="text-section-title truncate"
               >
                 App Settings
               </h3>
-              <p className="text-xs text-bea-text-secondary">
+              <p className="hint-text">
                 Global preferences shared across all projects, test sets, and environments.
               </p>
             </div>
@@ -224,7 +222,7 @@ export function AppSettingsModal({
             disabled={saving}
             aria-label="Close app settings"
             title="Close app settings"
-            className="inline-flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-lg border border-bea-border bg-bea-card text-bea-text-secondary transition hover:bg-bea-surface-subtle hover:text-bea-text-strong disabled:opacity-50"
+            className="btn btn-sm btn-icon btn-ghost shrink-0"
           >
             <X className="size-4 shrink-0" aria-hidden="true" />
           </button>
@@ -252,17 +250,19 @@ export function AppSettingsModal({
         )}
 
         {/* Mobile Tabs */}
-        <div className="flex gap-1 border-b border-bea-border bg-bea-surface-subtle/60 px-4 py-2 sm:hidden">
+        <div
+          role="tablist"
+          aria-label="App settings sections"
+          className="tabs-list bg-bea-surface-subtle/60 px-4 sm:hidden"
+        >
           {tabs.map((tab) => (
             <button
               key={tab.id}
               type="button"
+              role="tab"
+              aria-selected={activeTab === tab.id}
               onClick={() => setActiveTab(tab.id)}
-              className={`inline-flex flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-semibold transition ${
-                activeTab === tab.id
-                  ? "bg-bea-card text-bea-text-strong shadow-2xs ring-1 ring-bea-border"
-                  : "text-bea-text-secondary hover:text-bea-text-strong"
-              }`}
+              className="tab-item flex-1 px-2.5 py-2 text-xs"
             >
               {tab.icon}
               <span className="truncate">{tab.label}</span>
@@ -271,19 +271,38 @@ export function AppSettingsModal({
         </div>
 
         {loading ? (
-          <div className="flex flex-1 items-center justify-center p-10 text-xs text-bea-text-secondary">
-            <Loader2
-              className="mr-2 size-4 shrink-0 animate-spin text-solar-red"
+          <div
+            aria-busy="true"
+            className="flex min-h-0 flex-1 overflow-hidden"
+          >
+            <span className="sr-only" role="status">
+              Loading settings...
+            </span>
+            <div
               aria-hidden="true"
-            />
-            <span>Loading settings...</span>
+              className="hidden w-52 shrink-0 flex-col gap-2 border-r border-bea-border bg-bea-surface-subtle/50 p-3 sm:flex"
+            >
+              <div className="skeleton skeleton-control rounded-lg" />
+              <div className="skeleton skeleton-control rounded-lg" />
+            </div>
+            <div aria-hidden="true" className="flex-1 space-y-4 p-5">
+              <div className="skeleton skeleton-title w-48" />
+              <div className="skeleton skeleton-text w-3/4" />
+              <div className="grid grid-cols-2 gap-2 pt-2">
+                <div className="skeleton h-11 rounded-lg" />
+                <div className="skeleton h-11 rounded-lg" />
+              </div>
+              <div className="skeleton h-20 rounded-lg" />
+            </div>
           </div>
         ) : (
           <>
             {/* Body: Left Sidebar + Right Content */}
             <div className="flex min-h-0 flex-1 overflow-hidden">
               {/* Desktop Left Nav */}
-              <nav
+              <div
+                role="tablist"
+                aria-orientation="vertical"
                 aria-label="App settings sections"
                 className="hidden w-52 shrink-0 flex-col gap-1 border-r border-bea-border bg-bea-surface-subtle/50 p-3 sm:flex"
               >
@@ -291,18 +310,20 @@ export function AppSettingsModal({
                   <button
                     key={tab.id}
                     type="button"
+                    role="tab"
+                    aria-selected={activeTab === tab.id}
                     onClick={() => setActiveTab(tab.id)}
-                    className={`flex w-full cursor-pointer items-center gap-2.5 rounded-xl px-3 py-2 text-left text-sm font-medium transition ${
+                    className={`tab-item w-full justify-start rounded-lg border-b-0 border-l-2 px-3 py-2 text-left text-sm ${
                       activeTab === tab.id
-                        ? "bg-bea-card font-semibold text-bea-text-strong shadow-2xs ring-1 ring-bea-border"
-                        : "text-bea-text-secondary hover:bg-bea-card/60 hover:text-bea-text-strong"
+                        ? "border-l-solar-red bg-bea-card shadow-2xs ring-1 ring-bea-border"
+                        : "border-l-transparent hover:bg-bea-card/60"
                     }`}
                   >
                     {tab.icon}
                     <span className="flex-1 truncate">{tab.label}</span>
                   </button>
                 ))}
-              </nav>
+              </div>
 
               {/* Right Content Panel */}
               <div className="min-h-0 flex-1 overflow-y-auto p-5">
@@ -316,7 +337,7 @@ export function AppSettingsModal({
                         >
                           Theme
                         </h4>
-                        <p className="text-xs text-bea-text-secondary">
+                        <p className="hint-text">
                           Choose light or dark color scheme for the workbench.
                         </p>
                       </div>
@@ -330,7 +351,7 @@ export function AppSettingsModal({
                               type="button"
                               aria-pressed={active}
                               onClick={() => setDraftTheme(t)}
-                              className={`flex cursor-pointer items-center justify-center gap-2 rounded-xl border px-3 py-2.5 text-sm font-medium transition ${
+                              className={`flex cursor-pointer items-center justify-center gap-2 rounded-lg border px-3 py-2.5 text-sm font-medium transition ${
                                 active
                                   ? "border-solar-red bg-solar-red/10 text-solar-red"
                                   : "border-bea-border bg-bea-surface-subtle/40 text-bea-text-strong hover:bg-bea-surface-subtle"
@@ -362,7 +383,7 @@ export function AppSettingsModal({
                       <h4 className="text-sm font-semibold text-bea-text-strong">
                         Default Eval Concurrency
                       </h4>
-                      <p className="mt-0.5 text-xs text-bea-text-secondary">
+                      <p className="hint-text mt-0.5">
                         Maximum number of parallel case/iteration workers per Eval run across all projects and test sets.
                       </p>
 
@@ -411,14 +432,14 @@ export function AppSettingsModal({
                                     }}
                                     className={`btn btn-sm font-mono tabular-nums ${
                                       isActive
-                                        ? "border-solar-red bg-bea-surface-subtle text-bea-text-strong ring-1 ring-solar-red/30"
+                                        ? "border-solar-red/60 bg-bea-surface-subtle text-solar-red"
                                         : "btn-secondary"
                                     }`}
                                   >
                                     <span>{preset}</span>
                                     {preset === DEFAULT_EVAL_CONCURRENCY && (
-                                      <span className="font-sans text-[10px] text-bea-text-secondary">
-                                        Default
+                                      <span className="tag tag-neutral font-sans font-normal">
+                                        <span>Default</span>
                                       </span>
                                     )}
                                   </button>
@@ -434,12 +455,12 @@ export function AppSettingsModal({
                           </p>
                         )}
 
-                        <div className="flex items-start gap-2.5 rounded-xl border border-bea-border bg-bea-surface-subtle/60 p-3 text-xs text-bea-text-secondary">
+                        <div className="alert alert-info items-start gap-3 text-xs">
                           <Info
-                            className="mt-0.5 size-4 shrink-0 text-solar-red"
+                            className="mt-0.5 size-4 shrink-0 text-bea-blue"
                             aria-hidden="true"
                           />
-                          <div className="space-y-1">
+                          <div className="min-w-0 flex-1 space-y-1">
                             <p>
                               Applies to all newly started Eval runs (including{" "}
                               <span className="font-semibold text-bea-text-strong">

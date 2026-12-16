@@ -638,7 +638,11 @@ export function GitDeployModal({
                     <span className="font-semibold text-bea-text-secondary">
                       From:
                     </span>
-                    <div className="inline-flex flex-wrap items-center gap-1">
+                    <div
+                      role="tablist"
+                      aria-label="Source environment"
+                      className="tabs-list w-auto border-b-0"
+                    >
                       {availSources.map((src) => {
                         const srcDirty =
                           gitInfoByEnv[src]?.changed_files.length ??
@@ -653,21 +657,19 @@ export function GitDeployModal({
                           <button
                             key={src}
                             type="button"
+                            role="tab"
+                            aria-selected={isSelected}
                             onClick={() => {
                               setSourceEnv(src);
                               setFocusedFile(null);
                               commitMessageTouchedRef.current = false;
                             }}
-                            className={`btn btn-sm uppercase ${
-                              isSelected ? "btn-primary" : "btn-secondary"
-                            }`}
+                            className="tab-item h-[var(--control-height-sm)] gap-1.5 px-2.5 py-0 text-xs uppercase"
                           >
                             <span>{src}</span>
                             {(srcDirty > 0 || srcUnpushed > 0) && (
                               <span
-                                className={`size-1.5 shrink-0 rounded-full ${
-                                  isSelected ? "bg-white" : "bg-solar-orange"
-                                }`}
+                                className="size-1.5 shrink-0 rounded-full bg-solar-orange"
                                 title={`Local ${src.toUpperCase()}: ${srcDirty} modified, ${srcUnpushed} unpushed`}
                               />
                             )}
@@ -686,7 +688,11 @@ export function GitDeployModal({
                     <span className="font-semibold text-bea-text-secondary">
                       To:
                     </span>
-                    <div className="inline-flex flex-wrap items-center gap-1">
+                    <div
+                      role="tablist"
+                      aria-label="Target environment"
+                      className="tabs-list w-auto border-b-0"
+                    >
                       {orderedTargetEnvs.map((env) => {
                         const dirty =
                           gitInfoByEnv[env]?.changed_files.length ??
@@ -701,6 +707,8 @@ export function GitDeployModal({
                           <button
                             key={env}
                             type="button"
+                            role="tab"
+                            aria-selected={isSelected}
                             onClick={() => {
                               setTargetEnv(env);
                               setSourceEnv("");
@@ -708,16 +716,12 @@ export function GitDeployModal({
                               setFocusedFile(null);
                               commitMessageTouchedRef.current = false;
                             }}
-                            className={`btn btn-sm uppercase ${
-                              isSelected ? "btn-primary" : "btn-secondary"
-                            }`}
+                            className="tab-item h-[var(--control-height-sm)] gap-1.5 px-2.5 py-0 text-xs uppercase"
                           >
                             <span>{env}</span>
                             {(dirty > 0 || unpushed > 0) && (
                               <span
-                                className={`size-1.5 shrink-0 rounded-full ${
-                                  isSelected ? "bg-white" : "bg-solar-orange"
-                                }`}
+                                className="size-1.5 shrink-0 rounded-full bg-solar-orange"
                                 title={`Local ${env.toUpperCase()}: ${dirty} modified, ${unpushed} unpushed`}
                               />
                             )}
@@ -732,7 +736,11 @@ export function GitDeployModal({
                   <span className="font-semibold text-bea-text-secondary">
                     Environment:
                   </span>
-                  <div className="inline-flex flex-wrap items-center gap-1">
+                  <div
+                    role="tablist"
+                    aria-label="Repository environment"
+                    className="tabs-list w-auto border-b-0"
+                  >
                     {orderedTargetEnvs.map((env) => {
                       const dirty =
                         gitInfoByEnv[env]?.changed_files.length ??
@@ -747,22 +755,20 @@ export function GitDeployModal({
                         <button
                           key={env}
                           type="button"
+                          role="tab"
+                          aria-selected={isSelected}
                           onClick={() => {
                             setTargetEnv(env);
                             setFocusedFile(null);
                             setRebaseAutostash(false);
                             commitMessageTouchedRef.current = false;
                           }}
-                          className={`btn btn-sm uppercase ${
-                            isSelected ? "btn-primary" : "btn-secondary"
-                          }`}
+                          className="tab-item h-[var(--control-height-sm)] gap-1.5 px-2.5 py-0 text-xs uppercase"
                         >
                           <span>{env}</span>
                           {(dirty > 0 || unpushed > 0) && (
                             <span
-                              className={`size-1.5 shrink-0 rounded-full ${
-                                isSelected ? "bg-white" : "bg-solar-orange"
-                              }`}
+                              className="size-1.5 shrink-0 rounded-full bg-solar-orange"
                               title={`Local ${env.toUpperCase()}: ${dirty} modified, ${unpushed} unpushed`}
                             />
                           )}
@@ -1453,7 +1459,7 @@ export function GitDeployModal({
               type="button"
               onClick={onClose}
               disabled={executing}
-              className="btn btn-sm btn-secondary"
+              className="btn btn-secondary"
             >
               <span>{hasAnyResult ? "Close" : "Cancel"}</span>
             </button>
@@ -1471,25 +1477,25 @@ export function GitDeployModal({
                     ? preview.blocking_reason
                     : undefined
                 }
-                className="btn btn-sm btn-primary"
+                className="btn btn-solar"
               >
                 {executing ? (
                   <Loader2
-                    className="size-3.5 shrink-0 animate-spin"
+                    className="size-4 shrink-0 animate-spin"
                     aria-hidden="true"
                   />
                 ) : isPull ? (
                   <ArrowDownToLine
-                    className="size-3.5 shrink-0"
+                    className="size-4 shrink-0"
                     aria-hidden="true"
                   />
                 ) : isPromote ? (
                   <ArrowLeftRight
-                    className="size-3.5 shrink-0"
+                    className="size-4 shrink-0"
                     aria-hidden="true"
                   />
                 ) : (
-                  <Rocket className="size-3.5 shrink-0" aria-hidden="true" />
+                  <Rocket className="size-4 shrink-0" aria-hidden="true" />
                 )}
                 <span>
                   {isPull

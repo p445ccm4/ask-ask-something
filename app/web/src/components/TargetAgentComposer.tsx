@@ -727,8 +727,8 @@ export function TargetAgentComposer({
                               {opt.uri}
                             </span>
                           </span>
-                          <span className="tag tag-neutral shrink-0 py-0 text-[10px]">
-                            Attach URI
+                          <span className="tag tag-neutral shrink-0">
+                            <span>Attach URI</span>
                           </span>
                         </button>
                       );

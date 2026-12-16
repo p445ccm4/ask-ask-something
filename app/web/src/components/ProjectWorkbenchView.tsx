@@ -8,7 +8,6 @@ import {
   AlertTriangle,
   FolderPlus,
   LayoutGrid,
-  Loader2,
 } from "lucide-react";
 import { AuthLoginModal } from "@ag-workbench/components/AuthLoginModal";
 import { useAgentWorkbench } from "@ag-workbench/hooks/useAgentWorkbench";
@@ -1160,13 +1159,34 @@ export function ProjectWorkbenchView({
       />
 
       {projectsLoading ? (
-        <div className="flex flex-1 items-center justify-center p-6">
-          <div className="flex items-center gap-2 text-sm text-bea-text-secondary">
-            <Loader2
-              className="size-4 shrink-0 animate-spin text-solar-red"
-              aria-hidden="true"
-            />
-            <span>Loading project...</span>
+        <div aria-busy="true" className="flex min-h-0 flex-1 overflow-hidden">
+          <span className="sr-only" role="status">
+            Loading project...
+          </span>
+          <div
+            aria-hidden="true"
+            className="hidden w-72 shrink-0 space-y-3 border-r border-bea-border bg-bea-surface-subtle p-4 md:block"
+          >
+            <div className="skeleton skeleton-control w-full" />
+            <div className="skeleton skeleton-control w-full" />
+            {Array.from({ length: 4 }).map((_, idx) => (
+              <div
+                key={idx}
+                className="space-y-2 rounded-xl border border-bea-border bg-bea-card p-3"
+              >
+                <div className="skeleton skeleton-text w-20" />
+                <div className="skeleton skeleton-text w-full" />
+                <div className="skeleton skeleton-text w-2/3" />
+              </div>
+            ))}
+          </div>
+          <div aria-hidden="true" className="flex-1 space-y-4 bg-bea-canvas p-6">
+            <div className="flex items-center justify-between gap-4">
+              <div className="skeleton skeleton-title w-56" />
+              <div className="skeleton skeleton-control w-32" />
+            </div>
+            <div className="skeleton h-36 w-full rounded-xl" />
+            <div className="skeleton h-52 w-full rounded-xl" />
           </div>
         </div>
       ) : !activeProject ? (

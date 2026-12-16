@@ -182,7 +182,7 @@ function AgentChatResponseBubble({
           <Bot className="size-3.5 shrink-0 text-bea-text-secondary" aria-hidden="true" />
           <span>{label}</span>
         </span>
-        <span className={`tag py-0 text-[10px] ${getStatusBadgeClass(st)}`}>
+        <span className={`tag ${getStatusBadgeClass(st)}`}>
           <span>
             {st}
             {scoreStr}
@@ -545,15 +545,63 @@ export function CompareRunsPanel({
         )}
 
         {!compareResult ? (
-          <div className="p-5">
-            <div className="card border-dashed p-8 text-center text-xs text-bea-text-secondary">
-              {completedRuns.length < 2
-                ? "Run the test set at least twice to compare past runs."
-                : compareLoading
-                ? "Comparing selected runs..."
-                : "Choose two different runs above to compare results."}
+          compareLoading ? (
+            <div
+              aria-busy="true"
+              className="flex min-h-0 flex-1 flex-col overflow-hidden"
+            >
+              <span className="sr-only" role="status">
+                Comparing selected runs...
+              </span>
+              <div
+                aria-hidden="true"
+                className="grid grid-cols-2 gap-2.5 border-b border-bea-border bg-bea-card px-5 py-3 sm:grid-cols-5"
+              >
+                {Array.from({ length: 5 }).map((_, idx) => (
+                  <div
+                    key={idx}
+                    className="space-y-2 rounded-lg border border-bea-border bg-bea-surface-subtle px-3 py-2.5"
+                  >
+                    <div className="skeleton skeleton-text w-20" />
+                    <div className="skeleton skeleton-title w-14" />
+                    <div className="skeleton skeleton-text w-24" />
+                  </div>
+                ))}
+              </div>
+              <div
+                aria-hidden="true"
+                className="grid min-h-0 flex-1 grid-cols-1 divide-y divide-bea-border lg:grid-cols-12 lg:divide-x lg:divide-y-0"
+              >
+                <div className="space-y-2 bg-bea-surface-subtle p-3 lg:col-span-4">
+                  <div className="skeleton skeleton-control w-full" />
+                  {Array.from({ length: 4 }).map((_, idx) => (
+                    <div
+                      key={idx}
+                      className="space-y-2 rounded-lg border border-bea-border bg-bea-card p-3"
+                    >
+                      <div className="skeleton skeleton-text w-24" />
+                      <div className="skeleton skeleton-text w-full" />
+                    </div>
+                  ))}
+                </div>
+                <div className="space-y-4 bg-bea-card p-5 lg:col-span-8">
+                  <div className="skeleton skeleton-title w-48" />
+                  <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                    <div className="skeleton h-32 w-full rounded-xl" />
+                    <div className="skeleton h-32 w-full rounded-xl" />
+                  </div>
+                </div>
+              </div>
             </div>
-          </div>
+          ) : (
+            <div className="p-5">
+              <div className="card border-dashed p-8 text-center text-xs text-bea-text-secondary">
+                {completedRuns.length < 2
+                  ? "Run the test set at least twice to compare past runs."
+                  : "Choose two different runs above to compare results."}
+              </div>
+            </div>
+          )
         ) : (
           <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
             {/* Compact Top Summary Strip */}
@@ -756,9 +804,9 @@ export function CompareRunsPanel({
                     <button
                       type="button"
                       onClick={() => setCategory("regressions")}
-                      className={`btn btn-sm h-7 min-h-0 px-2.5 text-[11px] ${
+                      className={`btn btn-sm px-2.5 text-[11px] ${
                         category === "regressions"
-                          ? "btn-primary"
+                          ? "border-solar-red/60 bg-bea-surface-subtle text-solar-red"
                           : "btn-secondary"
                       }`}
                     >
@@ -767,9 +815,9 @@ export function CompareRunsPanel({
                     <button
                       type="button"
                       onClick={() => setCategory("improvements")}
-                      className={`btn btn-sm h-7 min-h-0 px-2.5 text-[11px] ${
+                      className={`btn btn-sm px-2.5 text-[11px] ${
                         category === "improvements"
-                          ? "btn-primary"
+                          ? "border-solar-red/60 bg-bea-surface-subtle text-solar-red"
                           : "btn-secondary"
                       }`}
                     >
@@ -778,9 +826,9 @@ export function CompareRunsPanel({
                     <button
                       type="button"
                       onClick={() => setCategory("unchanged")}
-                      className={`btn btn-sm h-7 min-h-0 px-2.5 text-[11px] ${
+                      className={`btn btn-sm px-2.5 text-[11px] ${
                         category === "unchanged"
-                          ? "btn-primary"
+                          ? "border-solar-red/60 bg-bea-surface-subtle text-solar-red"
                           : "btn-secondary"
                       }`}
                     >
@@ -790,9 +838,9 @@ export function CompareRunsPanel({
                       <button
                         type="button"
                         onClick={() => setCategory("subset")}
-                        className={`btn btn-sm h-7 min-h-0 px-2.5 text-[11px] ${
+                        className={`btn btn-sm px-2.5 text-[11px] ${
                           category === "subset"
-                            ? "btn-primary"
+                            ? "border-solar-red/60 bg-bea-surface-subtle text-solar-red"
                             : "btn-secondary"
                         }`}
                       >
@@ -885,17 +933,17 @@ export function CompareRunsPanel({
                                 {diff.case_id}
                               </span>
                               {diff.archived && (
-                                <span className="tag tag-warning py-0 text-[10px]">
+                                <span className="tag tag-warning">
                                   <span>Archived</span>
                                 </span>
                               )}
                               {itemCat === "only_base" && (
-                                <span className="tag tag-neutral py-0 text-[10px]">
+                                <span className="tag tag-neutral">
                                   <span>Before only</span>
                                 </span>
                               )}
                               {itemCat === "only_target" && (
-                                <span className="tag tag-neutral py-0 text-[10px]">
+                                <span className="tag tag-neutral">
                                   <span>After only</span>
                                 </span>
                               )}
@@ -980,13 +1028,13 @@ export function CompareRunsPanel({
                             {activeCaseId}
                           </span>
                           {selectedEntry.diff.archived && (
-                            <span className="tag tag-warning py-0 text-[10px]">
+                            <span className="tag tag-warning">
                               <span>Archived</span>
                             </span>
                           )}
                           {selectedEntry.category !== "only_target" && (
                             <span
-                              className={`tag py-0 text-[10px] ${getStatusBadgeClass(
+                              className={`tag ${getStatusBadgeClass(
                                 selectedEntry.diff.base_status
                               )}`}
                             >
@@ -1005,7 +1053,7 @@ export function CompareRunsPanel({
                             )}
                           {selectedEntry.category !== "only_base" && (
                             <span
-                              className={`tag py-0 text-[10px] ${getStatusBadgeClass(
+                              className={`tag ${getStatusBadgeClass(
                                 selectedEntry.diff.target_status
                               )}`}
                             >
@@ -1129,12 +1177,39 @@ export function CompareRunsPanel({
 
                     {/* Single Shared Chatbox Timeline with Dual Responses per Turn */}
                     {detailLoading ? (
-                      <div className="flex items-center justify-center gap-2 py-12 text-xs text-bea-text-secondary">
-                        <Loader2
-                          className="size-4 shrink-0 animate-spin"
-                          aria-hidden="true"
-                        />
-                        <span>Loading Before &amp; After conversation...</span>
+                      <div
+                        aria-busy="true"
+                        className="space-y-4 rounded-xl border border-bea-border bg-bea-canvas/55 p-3.5 sm:p-4"
+                      >
+                        <span className="sr-only" role="status">
+                          Loading Before &amp; After conversation...
+                        </span>
+                        <div aria-hidden="true" className="space-y-3">
+                          <div className="ml-auto w-2/3 space-y-2 rounded-xl border border-bea-border bg-bea-surface-subtle p-3">
+                            <div className="skeleton skeleton-text w-20" />
+                            <div className="skeleton skeleton-text w-full" />
+                          </div>
+                          <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                            <div className="space-y-2 rounded-xl border border-bea-border bg-bea-card p-3.5">
+                              <div className="flex items-center justify-between">
+                                <div className="skeleton skeleton-text w-16" />
+                                <div className="skeleton skeleton-text w-14" />
+                              </div>
+                              <div className="skeleton skeleton-text w-full" />
+                              <div className="skeleton skeleton-text w-5/6" />
+                              <div className="skeleton skeleton-text w-2/3" />
+                            </div>
+                            <div className="space-y-2 rounded-xl border border-bea-border bg-bea-card p-3.5">
+                              <div className="flex items-center justify-between">
+                                <div className="skeleton skeleton-text w-16" />
+                                <div className="skeleton skeleton-text w-14" />
+                              </div>
+                              <div className="skeleton skeleton-text w-full" />
+                              <div className="skeleton skeleton-text w-4/5" />
+                              <div className="skeleton skeleton-text w-3/4" />
+                            </div>
+                          </div>
+                        </div>
                       </div>
                     ) : detailError ? (
                       <div className="alert alert-danger items-start gap-3 text-xs">

@@ -260,22 +260,20 @@ export function SuiteModal({
         aria-labelledby="suite-modal-title"
         onClick={(e) => e.stopPropagation()}
         onSubmit={handleSubmit}
-        className="flex h-[min(86vh,620px)] max-h-[88vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl border border-bea-border bg-bea-card text-bea-text-primary shadow-xl"
+        className="modal-panel flex h-[min(86vh,620px)] max-h-[88vh] max-w-3xl flex-col overflow-hidden p-0 text-bea-text-primary"
       >
         {/* Header */}
-        <div className="flex items-center justify-between gap-3 border-b border-bea-border px-5 py-4">
-          <div className="flex min-w-0 items-center gap-3">
-            <div className="flex size-9 shrink-0 items-center justify-center rounded-xl border border-bea-border bg-bea-surface-subtle text-solar-red">
-              <Settings2 className="size-4 shrink-0" aria-hidden="true" />
-            </div>
+        <div className="flex items-center justify-between gap-3 border-b border-bea-border px-5 py-3.5">
+          <div className="flex min-w-0 items-center gap-2.5">
+            <Settings2 className="size-4 shrink-0 text-solar-red" aria-hidden="true" />
             <div className="min-w-0">
               <h3
                 id="suite-modal-title"
-                className="truncate text-base font-bold text-bea-text-strong"
+                className="text-section-title truncate"
               >
                 {mode === "edit" ? "Test Set Settings" : "Create Test Set"}
               </h3>
-              <p className="text-xs text-bea-text-secondary">
+              <p className="hint-text">
                 Shared across all environments in this project — configure AI Judge model and grading rules.
               </p>
             </div>
@@ -286,7 +284,7 @@ export function SuiteModal({
             disabled={saving}
             aria-label="Close settings"
             title="Close settings"
-            className="inline-flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-lg border border-bea-border bg-bea-card text-bea-text-secondary transition hover:bg-bea-surface-subtle hover:text-bea-text-strong disabled:opacity-50"
+            className="btn btn-sm btn-icon btn-ghost shrink-0"
           >
             <X className="size-4 shrink-0" aria-hidden="true" />
           </button>
@@ -311,17 +309,19 @@ export function SuiteModal({
         )}
 
         {/* Mobile Tabs */}
-        <div className="flex gap-1 border-b border-bea-border bg-bea-surface-subtle/60 px-4 py-2 sm:hidden">
+        <div
+          role="tablist"
+          aria-label="Test set settings sections"
+          className="tabs-list bg-bea-surface-subtle/60 px-4 sm:hidden"
+        >
           {tabs.map((tab) => (
             <button
               key={tab.id}
               type="button"
+              role="tab"
+              aria-selected={activeTab === tab.id}
               onClick={() => setActiveTab(tab.id)}
-              className={`inline-flex flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-semibold transition ${
-                activeTab === tab.id
-                  ? "bg-bea-card text-bea-text-strong shadow-2xs ring-1 ring-bea-border"
-                  : "text-bea-text-secondary hover:text-bea-text-strong"
-              }`}
+              className="tab-item flex-1 px-2.5 py-2 text-xs"
             >
               {tab.icon}
               <span className="truncate">{tab.label}</span>
@@ -330,19 +330,35 @@ export function SuiteModal({
         </div>
 
         {loading ? (
-          <div className="flex flex-1 items-center justify-center p-10 text-xs text-bea-text-secondary">
-            <Loader2
-              className="mr-2 size-4 shrink-0 animate-spin text-solar-red"
+          <div
+            aria-busy="true"
+            className="flex min-h-0 flex-1 overflow-hidden"
+          >
+            <span className="sr-only" role="status">
+              Loading test set configuration...
+            </span>
+            <div
               aria-hidden="true"
-            />
-            <span>Loading test set configuration...</span>
+              className="hidden w-52 shrink-0 flex-col gap-2 border-r border-bea-border bg-bea-surface-subtle/50 p-3 sm:flex"
+            >
+              <div className="skeleton skeleton-control rounded-lg" />
+              <div className="skeleton skeleton-control rounded-lg" />
+            </div>
+            <div aria-hidden="true" className="flex-1 space-y-4 p-5">
+              <div className="skeleton skeleton-title w-48" />
+              <div className="skeleton skeleton-text w-3/4" />
+              <div className="skeleton skeleton-control rounded-lg" />
+              <div className="skeleton skeleton-control rounded-lg" />
+            </div>
           </div>
         ) : (
           <>
             {/* Body: Left Sidebar + Right Content */}
             <div className="flex min-h-0 flex-1 overflow-hidden">
               {/* Desktop Left Nav */}
-              <nav
+              <div
+                role="tablist"
+                aria-orientation="vertical"
                 aria-label="Test set settings sections"
                 className="hidden w-52 shrink-0 flex-col gap-1 border-r border-bea-border bg-bea-surface-subtle/50 p-3 sm:flex"
               >
@@ -350,18 +366,20 @@ export function SuiteModal({
                   <button
                     key={tab.id}
                     type="button"
+                    role="tab"
+                    aria-selected={activeTab === tab.id}
                     onClick={() => setActiveTab(tab.id)}
-                    className={`flex w-full cursor-pointer items-center gap-2.5 rounded-xl px-3 py-2 text-left text-sm font-medium transition ${
+                    className={`tab-item w-full justify-start rounded-lg border-b-0 border-l-2 px-3 py-2 text-left text-sm ${
                       activeTab === tab.id
-                        ? "bg-bea-card font-semibold text-bea-text-strong shadow-2xs ring-1 ring-bea-border"
-                        : "text-bea-text-secondary hover:bg-bea-card/60 hover:text-bea-text-strong"
+                        ? "border-l-solar-red bg-bea-card shadow-2xs ring-1 ring-bea-border"
+                        : "border-l-transparent hover:bg-bea-card/60"
                     }`}
                   >
                     {tab.icon}
                     <span className="flex-1 truncate">{tab.label}</span>
                   </button>
                 ))}
-              </nav>
+              </div>
 
               {/* Right Content Panel */}
               <div className="min-h-0 flex-1 overflow-y-auto p-5">

@@ -149,8 +149,50 @@ export function CaseEvalHistoryModal({
 
         <div className="min-h-0 flex-1 overflow-auto bg-bea-canvas/35 p-5">
           {loading ? (
-            <div className="py-12 text-center text-xs text-bea-text-secondary">
-              Loading run history for {caseId}...
+            <div
+              aria-busy="true"
+              className="overflow-hidden rounded-xl border border-bea-border bg-bea-card"
+            >
+              <span className="sr-only" role="status">
+                Loading run history for {caseId}...
+              </span>
+              <table className="data-table">
+                <thead>
+                  <tr>
+                    <th>Run</th>
+                    <th>Date &amp; Time</th>
+                    <th>Status &amp; Score</th>
+                    <th>
+                      <span className="inline-flex items-center gap-1.5 leading-none">
+                        <Scale className="size-3.5 shrink-0" aria-hidden="true" />
+                        <span>AI Review</span>
+                      </span>
+                    </th>
+                    <th aria-label="Open snapshot" className="w-10" />
+                  </tr>
+                </thead>
+                <tbody aria-hidden="true">
+                  {Array.from({ length: 4 }).map((_, idx) => (
+                    <tr key={idx}>
+                      <td>
+                        <div className="skeleton skeleton-text w-20" />
+                      </td>
+                      <td>
+                        <div className="skeleton skeleton-text w-28" />
+                      </td>
+                      <td>
+                        <div className="skeleton skeleton-text w-24" />
+                      </td>
+                      <td>
+                        <div className="skeleton skeleton-text w-3/4" />
+                      </td>
+                      <td>
+                        <div className="skeleton ml-auto size-4" />
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
             </div>
           ) : error ? (
             <div className="alert alert-danger items-start gap-3 text-xs">

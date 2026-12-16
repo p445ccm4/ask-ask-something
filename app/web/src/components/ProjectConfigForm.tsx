@@ -682,7 +682,9 @@ export function ProjectConfigForm({
                           browserOpen ? "Hide folder browser" : "Browse folders"
                         }
                         className={`btn btn-sm btn-icon shrink-0 ${
-                          browserOpen ? "btn-primary" : "btn-secondary"
+                          browserOpen
+                            ? "border-solar-red/60 bg-bea-surface-subtle text-solar-red"
+                            : "btn-secondary"
                         }`}
                       >
                         <FolderOpen

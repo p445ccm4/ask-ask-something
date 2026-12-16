@@ -144,13 +144,13 @@ export const LiveRunBanner = React.memo(function LiveRunBanner({
             </span>
           </div>
 
-          <span className="rounded border border-bea-border bg-bea-card px-1.5 py-0.5 text-[11px] font-semibold text-bea-text-strong">
-            {displayRunName}
+          <span className="tag tag-neutral font-mono">
+            <span>{displayRunName}</span>
           </span>
 
           {isMultiRun && (
-            <span className="tag tag-neutral py-0 font-mono text-[10px]">
-              {snap.runsRequested}x runs
+            <span className="tag tag-neutral font-mono">
+              <span>{snap.runsRequested}x runs</span>
             </span>
           )}
 
@@ -253,7 +253,9 @@ export const LiveRunBanner = React.memo(function LiveRunBanner({
                   : "Temporarily view the last completed run while this job continues"
               }
               className={`btn btn-sm ${
-                viewPriorDuringRun ? "btn-primary" : "btn-secondary"
+                viewPriorDuringRun
+                  ? "border-solar-red/60 bg-bea-surface-subtle text-solar-red hover:border-solar-red"
+                  : "btn-secondary"
               }`}
             >
               <History className="size-3.5 shrink-0" aria-hidden="true" />
@@ -300,12 +302,12 @@ export const LiveRunBanner = React.memo(function LiveRunBanner({
       </div>
 
       {snap.status === "failed" && snap.errorMessage && (
-        <div className="mt-2 flex items-start gap-1.5 rounded-md border border-solar-red/30 bg-bea-card/90 px-2.5 py-1.5 text-[11px] text-bea-burgundy">
+        <div className="alert alert-danger mt-2 items-start gap-3 py-2 text-xs">
           <AlertTriangle
-            className="mt-0.5 size-3.5 shrink-0 text-solar-red"
+            className="mt-0.5 size-4 shrink-0"
             aria-hidden="true"
           />
-          <span className="min-w-0 break-words">{snap.errorMessage}</span>
+          <span className="min-w-0 flex-1 break-words">{snap.errorMessage}</span>
         </div>
       )}
     </div>

@@ -88,13 +88,42 @@ export function ProjectHomeView() {
 
   if (projectsLoading) {
     return (
-      <div className="flex flex-1 items-center justify-center p-6">
-        <div className="flex items-center gap-2 text-sm text-bea-text-secondary">
-          <Loader2
-            className="size-4 shrink-0 animate-spin text-solar-red"
-            aria-hidden="true"
-          />
-          <span>Loading projects...</span>
+      <div
+        aria-busy="true"
+        className="flex-1 overflow-y-auto px-4 py-8 sm:px-6"
+      >
+        <span className="sr-only" role="status">
+          Loading projects...
+        </span>
+        <div aria-hidden="true" className="mx-auto max-w-5xl space-y-6">
+          <div className="flex flex-wrap items-center justify-between gap-4">
+            <div className="space-y-2">
+              <div className="skeleton skeleton-title w-40" />
+              <div className="skeleton skeleton-text w-72" />
+            </div>
+            <div className="skeleton skeleton-control w-36 rounded-lg" />
+          </div>
+          <div className="grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-3">
+            {Array.from({ length: 3 }).map((_, idx) => (
+              <div key={idx} className="card space-y-4">
+                <div className="flex items-start justify-between gap-2">
+                  <div className="space-y-2">
+                    <div className="skeleton skeleton-title w-32" />
+                    <div className="skeleton skeleton-text w-24" />
+                  </div>
+                  <div className="skeleton size-8 rounded-lg" />
+                </div>
+                <div className="space-y-2">
+                  <div className="skeleton skeleton-text w-full" />
+                  <div className="skeleton skeleton-text w-2/3" />
+                </div>
+                <div className="flex gap-2 pt-1">
+                  <div className="skeleton h-6 w-14" />
+                  <div className="skeleton h-6 w-14" />
+                </div>
+              </div>
+            ))}
+          </div>
         </div>
       </div>
     );

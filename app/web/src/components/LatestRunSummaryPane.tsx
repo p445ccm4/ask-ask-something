@@ -5,7 +5,6 @@ import {
   AlertTriangle,
   ArrowUpRight,
   Layers,
-  Loader2,
   Search,
 } from "lucide-react";
 import { apiUrl } from "@/lib/basePath";
@@ -201,14 +200,46 @@ export const LatestRunSummaryPane = React.memo(function LatestRunSummaryPane({
       {/* Table Body */}
       <div className="min-h-0 flex-1 overflow-auto p-4">
         {loading ? (
-          <div className="flex items-center justify-center gap-2 py-12 text-xs text-bea-text-secondary">
-            <Loader2 className="size-4 shrink-0 animate-spin" aria-hidden="true" />
-            <span>Loading merged latest results...</span>
+          <div
+            aria-busy="true"
+            className="overflow-hidden rounded-xl border border-bea-border bg-bea-card"
+          >
+            <span className="sr-only" role="status">
+              Loading merged latest results...
+            </span>
+            <table className="data-table">
+              <thead>
+                <tr>
+                  <th>Case ID</th>
+                  <th>Status &amp; Score</th>
+                  <th>Source Run</th>
+                  <th>Updated</th>
+                </tr>
+              </thead>
+              <tbody aria-hidden="true">
+                {Array.from({ length: 4 }).map((_, idx) => (
+                  <tr key={idx}>
+                    <td>
+                      <div className="skeleton skeleton-text w-20" />
+                    </td>
+                    <td>
+                      <div className="skeleton skeleton-text w-24" />
+                    </td>
+                    <td>
+                      <div className="skeleton skeleton-text w-28" />
+                    </td>
+                    <td>
+                      <div className="skeleton skeleton-text w-20" />
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
           </div>
         ) : error ? (
-          <div className="alert alert-danger text-xs">
+          <div className="alert alert-danger items-start gap-3 text-xs">
             <AlertTriangle className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
-            <span>{error}</span>
+            <span className="min-w-0 flex-1">{error}</span>
           </div>
         ) : filteredCases.length === 0 ? (
           <div className="card border-dashed p-6 text-center text-xs text-bea-text-secondary">

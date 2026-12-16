@@ -409,12 +409,13 @@ export function HeaderBar({
                 : `Git Diff, Compare & Deploy (${activeEnv.toUpperCase()}) — Clean`
             }
             aria-label="Git & Deploy"
-            className="btn btn-sm btn-secondary gap-1.5 px-2 disabled:opacity-45"
+            className="btn btn-sm btn-secondary disabled:opacity-45"
           >
             <GitBranch
               className="size-3.5 shrink-0 text-solar-red"
               aria-hidden="true"
             />
+            <span>Git</span>
             {hasAnyRepo && (
               <span
                 aria-hidden="true"
@@ -454,7 +455,7 @@ export function HeaderBar({
             setSwitcherOpen(false);
             setSettingsOpen(true);
           }}
-          className={`btn btn-sm gap-1.5 px-2.5 ${
+          className={`btn btn-sm btn-icon ${
             settingsOpen
               ? "border-solar-red bg-bea-canvas text-bea-text-strong"
               : "btn-secondary"
@@ -464,7 +465,6 @@ export function HeaderBar({
             className="size-3.5 shrink-0 text-bea-text-secondary"
             aria-hidden="true"
           />
-          <span className="hidden sm:inline">Settings</span>
         </button>
       </div>
       </header>

@@ -261,12 +261,12 @@ export function RunResultsDetail({
             <span className="text-xs font-bold text-bea-text-strong">
               {formatRunDisplayName(activeRun)}
             </span>
-            <span className="tag tag-neutral py-0 text-[10px] capitalize">
-              {activeRun.status}
+            <span className="tag tag-neutral capitalize">
+              <span>{activeRun.status}</span>
             </span>
             {activeRun.runs_requested && activeRun.runs_requested > 1 && (
-              <span className="tag tag-neutral py-0 font-mono text-[10px]">
-                {activeRun.runs_requested}x runs
+              <span className="tag tag-neutral font-mono">
+                <span>{activeRun.runs_requested}x runs</span>
               </span>
             )}
           </div>
@@ -318,7 +318,9 @@ export function RunResultsDetail({
             type="button"
             onClick={() => onLoadInDashboard(activeRun)}
             className={`btn btn-sm text-[11px] ${
-              isLoadedInDashboard ? "btn-primary" : "btn-secondary"
+              isLoadedInDashboard
+                ? "border-solar-red/60 bg-bea-surface-subtle text-solar-red"
+                : "btn-secondary"
             }`}
           >
             <History className="size-3.5 shrink-0" aria-hidden="true" />
@@ -404,8 +406,10 @@ export function RunResultsDetail({
                   key={key}
                   type="button"
                   onClick={() => setStatusFilter(key)}
-                  className={`btn btn-sm h-7 min-h-0 px-2.5 text-[11px] ${
-                    statusFilter === key ? "btn-primary" : "btn-secondary"
+                  className={`btn btn-sm px-2.5 text-[11px] ${
+                    statusFilter === key
+                      ? "border-solar-red/60 bg-bea-surface-subtle text-solar-red"
+                      : "btn-secondary"
                   }`}
                 >
                   <span>{label}</span>
@@ -442,9 +446,29 @@ export function RunResultsDetail({
           {/* Test Cases Results List */}
           <div className="min-h-0 flex-1 space-y-2 overflow-y-auto p-4">
             {casesLoading ? (
-              <div className="flex items-center justify-center gap-2 py-12 text-xs text-bea-text-secondary">
-                <Loader2 className="size-4 shrink-0 animate-spin" aria-hidden="true" />
-                <span>Loading test case results...</span>
+              <div aria-busy="true" className="space-y-2">
+                <span className="sr-only" role="status">
+                  Loading test case results...
+                </span>
+                <div aria-hidden="true" className="space-y-2">
+                  {Array.from({ length: 4 }).map((_, idx) => (
+                    <div
+                      key={idx}
+                      className="space-y-2 rounded-xl border border-bea-border bg-bea-card p-3"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-2">
+                          <div className="skeleton skeleton-circle size-2" />
+                          <div className="skeleton skeleton-text w-16" />
+                          <div className="skeleton h-5 w-16" />
+                        </div>
+                        <div className="skeleton skeleton-text w-14" />
+                      </div>
+                      <div className="skeleton skeleton-text w-4/5" />
+                      <div className="skeleton h-12 rounded-lg" />
+                    </div>
+                  ))}
+                </div>
               </div>
             ) : casesError ? (
               <div className="alert alert-danger items-start gap-3 text-xs">
@@ -488,18 +512,14 @@ export function RunResultsDetail({
                         <span className="font-mono text-xs font-bold text-bea-text-strong">
                           {c.id}
                         </span>
-                        <span
-                          className={`tag py-0 text-[10px] ${getStatusBadgeClass(
-                            st
-                          )}`}
-                        >
+                        <span className={`tag ${getStatusBadgeClass(st)}`}>
                           <span>
                             {st}
                             {typeof c.score === "number" ? ` · ${c.score}` : ""}
                           </span>
                         </span>
                         {c.archived && (
-                          <span className="tag tag-warning py-0 text-[10px]">
+                          <span className="tag tag-warning">
                             <span>Archived</span>
                           </span>
                         )}
